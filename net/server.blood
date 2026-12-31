@@ -6,20 +6,36 @@
 ///
 /// An answer is only sent once its batch is safe on disk. A client that hears nothing, because
 /// the server or the network failed, sends the same events again: their ids make that harmless.
+///
+/// A server of a cluster does the same through its `Replica`: the batch is safe once most of the
+/// cluster has it on disk. The servers talk to each other on the same port as the clients. Each
+/// one connects to every other and sends on the connection that it made. Only the leader takes
+/// requests. The others answer `NotLeader` with the leader's address.
 namespace ledger_net
 
 pub const DEFAULT_PORT: u16 = 7171
 
-@derive(Copy)
 pub struct ServerOptions {
     /// Anyone who can connect can move money, so listen only where nobody else can.
     pub listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(DEFAULT_PORT)
     /// More are turned away. Each can use up to 3 MiB of memory.
     pub max_clients: u64 = 128
+    /// For a server of a cluster: the addresses of all its servers, in the order of their numbers,
+    /// its own among them. The ledger's directory says which number this one is. Empty for a
+    /// ledger on its own.
+    pub cluster: Vec<std.sys.SocketAddr> = []
+    /// How long the cluster does without a leader before it elects another one, at least. Give
+    /// every server the same.
+    pub election_ms: u64 = 1000
 }
 
 /// A client's requests are read up to this many bytes ahead. One frame always fits.
 priv const MAX_INBOX: u64 = 1 << 20
+/// The same for another server of the cluster, whose frames are a little longer.
+priv const MAX_PEER_INBOX: u64 = 4 << 20
+/// When this much waits to be sent to another server, it is not keeping up: more is not queued,
+/// and the replica sends it again later.
+priv const MAX_PEER_OUTBOX: u64 = 8 << 20
 /// A client with this many unread bytes of answers gets no more until it reads some.
 priv const MAX_OUTBOX: u64 = 1 << 20
 /// When a new client finds the server full, one that said nothing for this long makes way.
@@ -58,14 +74,40 @@ priv struct Conn {
     leaving: bool
     /// Hang up now.
     gone: bool
+    /// The server of the cluster at the other end, or `NOBODY` for a client.
+    peer: u64
+    /// This server made the connection, to send to that one. It is `dialing` until it stands.
+    dialed: bool
+    dialing: bool
+    /// The leader answers the reads that were whole within the first `covered` bytes of the inbox
+    /// once the replica allows it for `barrier`.
+    barrier: u64
+    covered: u64
 }
 
 /// Part of a batch: the events of one request.
 @derive(Copy)
 priv struct Part {
+    /// The client's token: it may be gone by the time the cluster has agreed.
     conn: u64
     id: u64
     count: u64
+}
+
+/// The batch that the replica has proposed and the cluster has not agreed on yet.
+priv struct Flight {
+    operation: Operation
+    parts: Vec<Part>
+}
+
+/// The way to another server of the cluster.
+@derive(Copy)
+priv struct Link {
+    address: std.sys.SocketAddr
+    /// Whether there is a connection to it, or one in the making.
+    busy: bool
+    /// When to try again.
+    retry_at: u64
 }
 
 /// Totals since the server started.
@@ -79,7 +121,11 @@ priv struct Totals {
 }
 
 pub linear struct Server {
-    priv db: ledger.Db
+    priv replica: Replica
+    /// One per server of the cluster. Empty for a ledger on its own.
+    priv links: Vec<Link>
+    priv election_ns: u64
+    priv flight: Option<Flight>
     priv poll: std.sys.Poller
     priv listener: std.os.Fd
     /// Each client's socket, and the rest of it at the same place in `conns`.
@@ -101,10 +147,13 @@ pub linear struct Server {
 
 /// Starts listening. The server owns the ledger until `Server.stop` gives it back.
 pub fn start(move db: ledger.Db, options: ServerOptions = .{}) -> Server
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, std.sys.IoError }
 {
-    let db = move db
-    errdefer ledger.abandon(move db)
+    let now = std.sys.Clock.now()
+    let replica = Replica.start(move db, ReplicaOptions { election_ms: options.election_ms, seed: now }, now)?
+    errdefer ledger.abandon(replica.stop())
+    // The directory and the addresses must tell of the same cluster.
+    if replica.count() != std.num.max<u64>(options.cluster.len(), 1) { fail ledger.Error.Replica }
     let listener = std.sys.Net.listen(options.listen, std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -112,7 +161,10 @@ pub fn start(move db: ledger.Db, options: ServerOptions = .{}) -> Server
     errdefer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, listener.borrow(), token(LISTENER), std.sys.Interest.of(.Readable))?
     Server {
-        db: move db
+        replica: move replica
+        links: options.cluster.map { address => Link { address, busy: false, retry_at: 0 } }
+        election_ns: std.num.max<u64>(options.election_ms, 1) * 1_000_000
+        flight: .None
         poll
         listener: move listener
         sockets: Vec.new_linear<Socket>()
@@ -122,7 +174,7 @@ pub fn start(move db: ledger.Db, options: ServerOptions = .{}) -> Server
         ready: Vec.with_capacity(std.sys.POLL_BATCH)
         work_left: true
         stopping: false
-        started: std.sys.Clock.now()
+        started: now
         totals: Totals.default()
         accounts: []
         transfers: []
@@ -150,7 +202,8 @@ pub fn serve(move db: ledger.Db, options: ServerOptions = .{})
             .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, s.port()?)
             .V6 { ip, scope_id, .. } => std.sys.SocketAddr.v6_scoped(ip, s.port()?, scope_id)
         }
-        std.sys.Stdio.eprintln("listening on ${address.text()} with $accounts accounts and $transfers transfers")
+        let role = if s.links.len() == 0 { "" } else { " as server ${s.replica.index()} of ${s.links.len()}" }
+        std.sys.Stdio.eprintln("listening on ${address.text()}$role with $accounts accounts and $transfers transfers")
         while !s.stopping { s.turn(REST)? }
         std.sys.Stdio.eprintln("stopping")
         s.say_goodbye()?
@@ -160,27 +213,32 @@ pub fn serve(move db: ledger.Db, options: ServerOptions = .{})
 
 /// Hangs up on everyone and gives the ledger back.
 pub fn Server.stop(move s: Server) -> ledger.Db needs { std.sys.Net, std.sys.Poll } {
-    let Server { db, poll, listener, sockets, .. } = move s
+    let Server { replica, poll, listener, sockets, .. } = move s
     Vec.drain_with<Socket>(move sockets, |move socket: Socket| {
         let Socket { fd } = move socket
         std.sys.Net.close_quiet(move fd)
     })
     std.sys.Net.close_quiet(move listener)
     std.sys.Poll.close(mut poll) ?? ()
-    move db
+    replica.stop()
 }
 
 /// The port the server listens on, for when `ServerOptions.listen` left it to the system.
 pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(s.listener)? }
 
+/// What the server's replica is in its cluster right now.
+pub fn Server.role(s: Server) -> Role { s.replica.role() }
+
 /// Waits up to `wait_ns` for clients and does all there is to do.
 pub fn Server.turn(mut s: Server, wait_ns: u64)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ledger.Error, std.sys.IoError }
 {
-    let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(if s.work_left { 0 } else { wait_ns }))?
+    // A replica has to look at the clock often enough to keep its cluster together.
+    let pause = if s.links.len() == 0 { wait_ns } else { std.num.min(wait_ns, s.election_ns / 20) }
+    let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(if s.work_left { 0 } else { pause }))?
     let start = std.sys.Clock.now()
     if s.ready.len() == 0 {
-        s.work_left = s.db.tick()?
+        s.work_left = s.replica.db.tick()?
         for conn in mut s.conns {
             // Quiet clients need no room for a big batch.
             if conn.inbox.is_empty() && conn.outbox.is_empty() {
@@ -196,20 +254,33 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
             LISTENER => accepting = true
             SIGNALS => s.stopping = true
             _ => if s.conns.find_index({ conn => conn.token == event.token.raw }) is .Some(i) {
+                if s.conns[i].dialing {
+                    finish_dial(mut s.conns[i], s.sockets.view_linear()[i].fd, s.replica)
+                    continue
+                }
                 if event.writable { send(mut s.conns[i], s.sockets.view_linear()[i].fd) }
                 if event.readable || event.hangup || event.error { receive(mut s.conns[i], s.sockets.view_linear()[i].fd, start) }
             }
         }
     }
+    hear_servers(mut s)?
+    s.replica.tick(start)?
     run_requests(mut s)?
+    dial(mut s, start)?
+    pass_on(mut s)
     for i in 0..s.conns.len() {
-        s.conns[i].inbox.consume(s.conns[i].done)
+        let done = s.conns[i].done
+        s.conns[i].inbox.consume(done)
         s.conns[i].done = 0
+        s.conns[i].covered = s.conns[i].covered.saturating_sub(done)
         if s.conns[i].ended && s.conns[i].next is .None { s.conns[i].leaving = true }
+        // Nothing comes back on a connection that this server made, except its end.
+        if s.conns[i].dialed && s.conns[i].ended { s.conns[i].gone = true }
         send(mut s.conns[i], s.sockets.view_linear()[i].fd)
         watch(mut s.poll, mut s.conns[i], s.sockets.view_linear()[i].fd)?
     }
     hang_up(mut s)
+    for note in s.replica.take_notes() { std.sys.Stdio.eprintln(note) }
     if accepting { accept(mut s, start)? }
     s.totals.busy_ns += std.sys.Clock.now() - start
 }
@@ -217,6 +288,28 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
 priv fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
 
 // --- Sockets ---
+
+priv fn conn_new(token: u64, now: u64) -> Conn {
+    Conn {
+        token
+        inbox: std.bytes.Bytes.new()
+        done: 0
+        next: .None
+        outbox: std.bytes.Bytes.new()
+        sent: 0
+        heard: now
+        reads: true
+        writes: false
+        ended: false
+        leaving: false
+        gone: false
+        peer: NOBODY
+        dialed: false
+        dialing: false
+        barrier: 0
+        covered: 0
+    }
+}
 
 priv fn accept(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     loop () {
@@ -230,22 +323,11 @@ priv fn accept(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.s
                 return
             }
         }
-        if s.conns.len() >= s.max_clients { make_way(mut s, now) }
-        let full = s.conns.len() >= s.max_clients
-        let conn = Conn {
-            token: s.next_token
-            inbox: std.bytes.Bytes.new()
-            done: 0
-            next: .None
-            outbox: std.bytes.Bytes.new()
-            sent: 0
-            heard: now
-            reads: true
-            writes: false
-            ended: false
-            leaving: false
-            gone: false
-        }
+        // The servers of the cluster come on top of the clients.
+        let limit = s.max_clients + s.links.len() * 2
+        if s.conns.len() >= limit { make_way(mut s, now) }
+        let full = s.conns.len() >= limit
+        let conn = conn_new(s.next_token, now)
         s.next_token += 1
         if full {
             // Tell it why, if it listens, and forget it.
@@ -269,8 +351,10 @@ priv fn accept(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.s
 
 /// Hangs up on the client that has been quiet for longest, if that is long enough.
 priv fn make_way(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    let quiet: u64 = 0
-    for i in 0..s.conns.len() { if s.conns[i].heard < s.conns[quiet].heard { quiet = i } }
+    let quiet = s.conns.len()
+    for i in 0..s.conns.len() {
+        if s.conns[i].peer == NOBODY && (quiet == s.conns.len() || s.conns[i].heard < s.conns[quiet].heard) { quiet = i }
+    }
     if quiet < s.conns.len() && now.saturating_sub(s.conns[quiet].heard) >= IDLE {
         s.conns[quiet].gone = true
         hang_up(mut s)
@@ -285,19 +369,25 @@ priv fn hang_up(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
             i += 1
             continue
         }
-        let _ = s.conns.swap_remove(i) catch { std.NotFound {} => return }
+        let conn = s.conns.swap_remove(i) catch { std.NotFound {} => return }
         let Socket { fd } = s.sockets.swap_remove(i) catch { std.NotFound {} => return }
         std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? ()
         std.sys.Net.close_quiet(move fd)
+        if conn.dialed {
+            // What was on its way to that server may be lost.
+            s.links[conn.peer].busy = false
+            s.replica.lost_touch(conn.peer)
+        }
     }
 }
 
 /// Reads what the client sent, as far as there is room.
 priv fn receive(mut conn: Conn, fd: std.os.Fd, now: u64) needs { std.sys.Net } {
+    let limit = if conn.peer == NOBODY { MAX_INBOX } else { MAX_PEER_INBOX }
     loop () {
         let have = conn.inbox.len()
-        if conn.ended || conn.leaving || conn.gone || have >= MAX_INBOX { return }
-        let room = std.num.min(MAX_INBOX - have, std.num.max<u64>(have, 64 * 1024))
+        if conn.ended || conn.leaving || conn.gone || have >= limit { return }
+        let room = std.num.min(limit - have, std.num.max<u64>(have, 64 * 1024))
         let got = std.sys.Net.recv_upto(fd, mut conn.inbox, room) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return
             std.sys.IoError { .. } => {
@@ -313,6 +403,7 @@ priv fn receive(mut conn: Conn, fd: std.os.Fd, now: u64) needs { std.sys.Net } {
 
 /// Sends the client as much of its answers as it takes.
 priv fn send(mut conn: Conn, fd: std.os.Fd) needs { std.sys.Net } {
+    if conn.dialing { return }
     while !conn.gone && conn.sent < conn.outbox.len() {
         conn.sent += std.sys.Net.send_from(fd, conn.outbox, conn.sent) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return
@@ -327,12 +418,12 @@ priv fn send(mut conn: Conn, fd: std.os.Fd) needs { std.sys.Net } {
     if conn.leaving { conn.gone = true }
 }
 
-
 /// Tells the poller what to wait for next from the client.
 priv fn watch(mut poll: std.sys.Poller, mut conn: Conn, fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
     if conn.gone { return }
-    let writes = conn.outbox.len() > 0
-    let reads = !writes || (!conn.ended && !conn.leaving && conn.inbox.len() < MAX_INBOX && has_room(conn))
+    let limit = if conn.peer == NOBODY { MAX_INBOX } else { MAX_PEER_INBOX }
+    let writes = conn.dialing || conn.outbox.len() > 0
+    let reads = !writes || (!conn.dialing && !conn.ended && !conn.leaving && conn.inbox.len() < limit && has_room(conn))
     if reads == conn.reads && writes == conn.writes { return }
     let interest = std.sys.Interest.empty()
     if reads { interest = interest.with(.Readable) }
@@ -342,34 +433,154 @@ priv fn watch(mut poll: std.sys.Poller, mut conn: Conn, fd: std.os.Fd) needs { s
     conn.writes = writes
 }
 
-/// Runs what was received and gives clients a moment to read the answers.
+/// Takes no more from clients, answers what they sent, and gives them a moment to read it.
 priv fn Server.say_goodbye(mut s: Server)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ledger.Error, std.sys.IoError }
 {
-    run_requests(mut s)?
     let end = std.sys.Clock.now() + FAREWELL
     loop () {
-        for i in 0..s.conns.len() {
-            s.conns[i].leaving = true
-            send(mut s.conns[i], s.sockets.view_linear()[i].fd)
+        for conn in mut s.conns {
+            if conn.peer == NOBODY { conn.ended = true }
         }
-        hang_up(mut s)
-        if s.conns.len() == 0 || std.sys.Clock.now() >= end { return }
-        std.sys.Clock.sleep(std.time.millis(10))
+        s.turn(10_000_000)?
+        if !s.conns.any({ conn => conn.peer == NOBODY }) || std.sys.Clock.now() >= end { return }
         continue()
     }
 }
 
+// --- The other servers of the cluster ---
+
+/// Connects to the servers that this one has no connection to.
+priv fn dial(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for i in 0..s.links.len() {
+        if i == s.replica.index() || s.links[i].busy || now < s.links[i].retry_at { continue }
+        s.links[i].retry_at = now + s.election_ns / 4
+        let started = std.sys.Net.connect_start(s.links[i].address) catch { std.sys.IoError { .. } => continue }
+        match move started {
+            .Connected { fd } => add_link(mut s, i, move fd, false, now)?
+            .InProgress { fd } => add_link(mut s, i, move fd, true, now)?
+        }
+    }
+}
+
+priv fn add_link(mut s: Server, i: u64, move fd: std.os.Fd, dialing: bool, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let conn = conn_new(s.next_token, now)
+    s.next_token += 1
+    conn.peer = i
+    conn.dialed = true
+    conn.dialing = dialing
+    conn.reads = !dialing
+    conn.writes = dialing
+    if !dialing { push_hello(mut conn.outbox, s.replica) }
+    let interest = if dialing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.register_fd(mut s.poll, fd.borrow(), token(conn.token), interest) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    s.sockets.push_linear(Socket { fd: move fd })
+    s.conns.push(conn)
+    s.links[i].busy = true
+}
+
+/// The connection that was being made stands, or failed.
+priv fn finish_dial(mut conn: Conn, fd: std.os.Fd, replica: Replica) needs { std.sys.Net } {
+    std.sys.Net.connect_finish(fd) catch {
+        std.sys.IoError { .. } => {
+            conn.gone = true
+            return
+        }
+    }
+    conn.dialing = false
+    push_hello(mut conn.outbox, replica)
+}
+
+/// The first thing a server says on a connection to another: which cluster, who, and of how many.
+priv fn push_hello(mut out: std.bytes.Bytes, replica: Replica) {
+    push_message(mut out, HELLO, [replica.cluster(), replica.index(), replica.count()], [])
+}
+
+/// Hands the replica what the other servers sent.
+priv fn hear_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    for i in 0..s.conns.len() {
+        if s.conns[i].dialed || s.conns[i].gone { continue }
+        while next_request(mut s.conns[i]) is .Some(header) {
+            let first = s.conns[i].done + HEADER
+            let body = s.conns[i].inbox.view_range(first, first + header.len)
+            if s.conns[i].peer == NOBODY {
+                // Whoever starts with anything else is a client.
+                if header.number != HELLO { break }
+                let fits = s.links.len() > 0 && body.len() == 24 && std.bytes.load_u64_le(body, 0) == s.replica.cluster()
+                    && std.bytes.load_u64_le(body, 8) < s.replica.count() && std.bytes.load_u64_le(body, 8) != s.replica.index()
+                    && std.bytes.load_u64_le(body, 16) == s.replica.count()
+                if !fits {
+                    std.sys.Stdio.eprintln("turned away a server that is not of this cluster")
+                    refuse(mut s.conns[i], HELLO, header.id, .BadRequest)
+                    s.conns[i].leaving = true
+                    break
+                }
+                let peer = std.bytes.load_u64_le(body, 8)
+                // A server that connects anew has started again, or is a new one in its place.
+                // What its old connection still holds is not for this cluster any more.
+                for k in 0..s.conns.len() {
+                    if k != i && !s.conns[k].dialed && s.conns[k].peer == peer { s.conns[k].gone = true }
+                }
+                s.conns[i].peer = peer
+            } else if body.len() < 16 || std.bytes.load_u64_le(body, 8) != s.conns[i].peer || !s.replica.receive(header.number, body)? {
+                s.conns[i].gone = true
+                break
+            }
+            s.conns[i].next = .None
+            s.conns[i].done += HEADER + header.len
+        }
+    }
+}
+
+/// Puts what the replica has for the other servers on the connections to them.
+priv fn pass_on(mut s: Server) {
+    for to in 0..s.links.len() {
+        if !s.replica.has_output(to) { continue }
+        let bytes = s.replica.take_output(to)
+        let way = s.conns.find_index({ conn => conn.dialed && conn.peer == to && !conn.dialing && !conn.gone })
+        if way is .Some(i) && s.conns[i].outbox.len() - s.conns[i].sent < MAX_PEER_OUTBOX {
+            s.conns[i].outbox.push_bytes(bytes.view_of())
+        } else {
+            s.replica.lost_touch(to)
+        }
+    }
+}
+
+/// Sends the other servers what is ready for them now, without waiting for the end of the turn.
+priv fn send_servers(mut s: Server) needs { std.sys.Net } {
+    pass_on(mut s)
+    for i in 0..s.conns.len() {
+        if s.conns[i].dialed { send(mut s.conns[i], s.sockets.view_linear()[i].fd) }
+    }
+}
+
+/// The address of the server that leads the cluster, or nothing when this one does not know.
+priv fn leader_address(s: Server) -> str {
+    if s.replica.leader() < s.links.len() { s.links[s.replica.leader()].address.text() } else { "" }
+}
+
 // --- Requests ---
 
-/// Runs every whole request. Each client's requests run in the order it sent them.
-priv fn run_requests(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+/// Runs every whole request that can run now. Each client's requests run in the order it sent them.
+priv fn run_requests(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     loop () {
         let before = s.totals.requests
-        // Whatever stands first in line with each client: transfers together, then accounts, then reads.
-        run_creates(mut s, .CreateTransfers)?
-        run_creates(mut s, .CreateAccounts)?
-        run_reads(mut s)?
+        finish_flight(mut s)
+        if s.replica.role() != .Leader {
+            turn_away(mut s)?
+        } else {
+            // Whatever stands first in line with each client: transfers together, then accounts, then reads.
+            // Holds that ran out go first, so that their money is free again.
+            let _ = s.replica.expire()?
+            if s.flight is .None && s.replica.can_propose() && !propose(mut s, .CreateTransfers)? { let _ = propose(mut s, .CreateAccounts)? }
+            finish_flight(mut s)
+            run_reads(mut s)?
+        }
         if s.totals.requests == before { return }
         s.work_left = true
         continue()
@@ -383,7 +594,8 @@ priv fn has_room(conn: Conn) -> bool { conn.outbox.len() - conn.sent < MAX_OUTBO
 priv fn next_request(mut conn: Conn) -> Option<Header> {
     if conn.leaving || conn.gone { return .None }
     if conn.next is .None {
-        match next_frame(conn.inbox.view_range(conn.done, conn.inbox.len())) {
+        let longest = if conn.peer == NOBODY { MAX_BODY } else { MAX_PEER_BODY }
+        match next_frame(conn.inbox.view_range(conn.done, conn.inbox.len()), longest) {
             .Partial => {}
             .Whole { header } => conn.next = .Some(header)
             .Bad => {
@@ -394,6 +606,15 @@ priv fn next_request(mut conn: Conn) -> Option<Header> {
     }
     if !has_room(conn) { return .None }
     conn.next
+}
+
+/// The next request of a client, as opposed to a message of another server.
+priv fn next_of_client(mut conn: Conn) -> Option<Header> {
+    if conn.peer != NOBODY { return .None }
+    let header = next_request(mut conn)?
+    // A server that has yet to say who it is.
+    if header.number == HELLO { return .None }
+    .Some(header)
 }
 
 /// Marks the request at the front as handled.
@@ -413,16 +634,35 @@ priv fn is_create(header: Header, operation: Operation) -> bool {
     header.operation == .Some(operation) && header.len % ledger.RECORD == 0
 }
 
-/// Runs all requests of one kind that come next with some client, in as few batches as possible.
-priv fn run_creates(mut s: Server, operation: Operation) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
-    let size: u64 = 0
+/// A server that does not lead answers nothing but how it is doing, and says who leads.
+priv fn turn_away(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error } {
+    let leader = leader_address(s)
     for i in 0..s.conns.len() {
-        while next_request(mut s.conns[i]) is .Some(header) {
+        while next_of_client(mut s.conns[i]) is .Some(header) {
+            if header.operation == .Some(.Stats) {
+                run_read(mut s, i, header)?
+            } else {
+                let start = begin_frame(mut s.conns[i].outbox, header.number, .NotLeader, header.id)
+                s.conns[i].outbox.push_str(leader)
+                end_frame(mut s.conns[i].outbox, start)
+            }
+            request_done(mut s, i, header)
+        }
+    }
+}
+
+/// Collects the requests of one kind that come next with some client into one batch, and
+/// proposes it to the cluster. Answers whether there was any.
+priv fn propose(mut s: Server, operation: Operation) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    let size: u64 = 0
+    let closed = false
+    for i in 0..s.conns.len() {
+        while !closed && next_of_client(mut s.conns[i]) is .Some(header) {
             if !is_create(header, operation) { break }
             let count = header.len / ledger.RECORD
             if size + count > ledger.MAX_BATCH {
-                run_batch(mut s, operation, size)?
-                size = 0
+                closed = true
+                break
             }
             let first = s.conns[i].done + HEADER
             let body = s.conns[i].inbox.view_range(first, first + header.len)
@@ -438,37 +678,25 @@ priv fn run_creates(mut s: Server, operation: Operation) needs { std.sys.Fs, std
                     s.accounts.push(a)
                 }
             }
-            s.parts.push(Part { conn: i, id: header.id, count })
+            s.parts.push(Part { conn: s.conns[i].token, id: header.id, count })
             size += count
             request_done(mut s, i, header)
             // A chain left open must not go on in the events of someone else.
-            if open_chain {
-                run_batch(mut s, operation, size)?
-                size = 0
-            }
+            closed = open_chain
         }
     }
-    if s.parts.len() > 0 { run_batch(mut s, operation, size)? }
-}
-
-/// Runs the collected events and answers everyone who sent some.
-priv fn run_batch(mut s: Server, operation: Operation, size: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
-    let parts = std.mem.take(mut s.parts)
+    if s.parts.len() == 0 { return false }
+    let flight = Flight { operation, parts: std.mem.take(mut s.parts) }
     s.totals.batches += 1
     s.totals.events += size
-    let results = std.bytes.Bytes.with_capacity(size * RESULT)
     let status: Status = try {
-        if operation == .CreateTransfers {
-            for r in s.db.create_transfers(s.transfers)? { push_result(mut results, r.timestamp, code_of<ledger.TransferStatus>(TRANSFER_CODES, r.status)) }
-        } else {
-            for r in s.db.create_accounts(s.accounts)? { push_result(mut results, r.timestamp, code_of<ledger.AccountStatus>(ACCOUNT_CODES, r.status)) }
-        }
+        if operation == .CreateTransfers { s.replica.propose_transfers(s.transfers)? } else { s.replica.propose_accounts(s.accounts)? }
         .Ok
     } catch {
         ledger.Error.Full => .Full
         std.sys.IoError { path, kind } => {
             // When the log could not take the batch, nothing happened and the ledger goes on.
-            if s.db.is_broken() { fail std.sys.IoError { path, kind } }
+            if s.replica.db.is_broken() { fail std.sys.IoError { path, kind } }
             std.sys.Stdio.eprintln("a batch could not be saved: $path: $kind")
             .DiskFailed
         }
@@ -476,30 +704,76 @@ priv fn run_batch(mut s: Server, operation: Operation, size: u64) needs { std.sy
     }
     s.transfers.clear()
     s.accounts.clear()
-    let at: u64 = 0
-    for part in parts {
-        let start = begin_frame(mut s.conns[part.conn].outbox, number_of(operation), status, part.id)
-        if status == .Ok { s.conns[part.conn].outbox.push_bytes(results.view_range(at, at + part.count * RESULT)) }
-        end_frame(mut s.conns[part.conn].outbox, start)
-        at += part.count * RESULT
+    if status != .Ok {
+        answer_flight(mut s, flight, status, std.bytes.Bytes.new())
+        return true
     }
-    if status != .Ok { s.totals.refused += parts.len() }
+    s.flight = .Some(flight)
+    // The other servers get the batch while this one waits for its own disk.
+    send_servers(mut s)
+    s.replica.sync()?
+    true
+}
+
+/// Answers the clients of the batch that was proposed, once the cluster has agreed on it or this
+/// server has lost the lead.
+priv fn finish_flight(mut s: Server) {
+    let .Some(outcome) = s.replica.take_outcome() else { return }
+    let .Some(flight) = std.mem.replace(mut s.flight, .None) else { return }
+    let results = std.bytes.Bytes.new()
+    let status: Status = match outcome {
+        .Lost => .NotLeader
+        .Done { committed } => {
+            match committed {
+                .Transfers { results: all } => for r in all { push_result(mut results, r.timestamp, code_of<ledger.TransferStatus>(TRANSFER_CODES, r.status)) }
+                .Accounts { results: all } => for r in all { push_result(mut results, r.timestamp, code_of<ledger.AccountStatus>(ACCOUNT_CODES, r.status)) }
+                .Other => {}
+            }
+            .Ok
+        }
+    }
+    answer_flight(mut s, flight, status, results)
+}
+
+/// Answers everyone who sent some of the batch.
+priv fn answer_flight(mut s: Server, flight: Flight, status: Status, results: std.bytes.Bytes) {
+    let leader = if status == .NotLeader { leader_address(s) } else { "" }
+    let at: u64 = 0
+    for part in flight.parts {
+        let size = part.count * RESULT
+        // The client may have left in the meantime.
+        if s.conns.find_index({ conn => conn.token == part.conn }) is .Some(i) {
+            let start = begin_frame(mut s.conns[i].outbox, number_of(flight.operation), status, part.id)
+            if status == .Ok && at + size <= results.len() { s.conns[i].outbox.push_bytes(results.view_range(at, at + size)) }
+            s.conns[i].outbox.push_str(leader)
+            end_frame(mut s.conns[i].outbox, start)
+        }
+        at += size
+    }
+    // Sending a client on to the leader is no failure.
+    if status != .Ok && status != .NotLeader { s.totals.refused += flight.parts.len() }
 }
 
 /// Answers requests that change nothing, and those that make no sense.
 priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
-    let current = false
-    for i in 0..s.conns.len() {
-        while next_request(mut s.conns[i]) is .Some(header) {
-            if is_create(header, .CreateTransfers) || is_create(header, .CreateAccounts) { break }
-            if !current {
-                // Balances must not count holds that ran out.
-                s.db.expire_pending()?
-                current = true
+    // A read that arrived after the last check that this server still leads waits for the next.
+    let barrier: Option<u64> = .None
+    for pass in 0..2u64 {
+        for i in 0..s.conns.len() {
+            while next_of_client(mut s.conns[i]) is .Some(header) {
+                if is_create(header, .CreateTransfers) || is_create(header, .CreateAccounts) { break }
+                if s.conns[i].done + HEADER + header.len > s.conns[i].covered {
+                    if pass == 1 { break }
+                    if barrier is .None { barrier = .Some(s.replica.read_barrier()?) }
+                    s.conns[i].barrier = barrier ?? 0
+                    s.conns[i].covered = s.conns[i].inbox.len()
+                }
+                if !s.replica.can_read(s.conns[i].barrier)? { break }
+                run_read(mut s, i, header)?
+                request_done(mut s, i, header)
             }
-            run_read(mut s, i, header)?
-            request_done(mut s, i, header)
         }
+        if barrier is .None { return }
     }
 }
 
@@ -540,11 +814,11 @@ priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Byt
             if body.len() % ID != 0 || body.len() / ID > ledger.MAX_BATCH { return false }
             let ids = Vec.from_fn(body.len() / ID) { n => ledger.load_u128(body, n * ID) }
             match operation {
-                .LookupAccounts => for a in s.db.lookup_accounts(ids)? { push_account(mut out, a) }
-                .LookupTransfers => for t in s.db.lookup_transfers(ids)? { push_transfer(mut out, t) }
+                .LookupAccounts => for a in s.replica.db.lookup_accounts(ids)? { push_account(mut out, a) }
+                .LookupTransfers => for t in s.replica.db.lookup_transfers(ids)? { push_transfer(mut out, t) }
                 _ => for id in ids {
                     // Zero is for a transfer that does not exist.
-                    let code = match s.db.pending_status(id)? {
+                    let code = match s.replica.db.pending_status(id)? {
                         .Some(status) => place<ledger.PendingStatus>(PENDING, status) + 1
                         .None => 0
                     }
@@ -556,19 +830,27 @@ priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Byt
             if body.len() != 32 { return false }
             let limit = std.num.min(std.bytes.load_u64_le(body, 24), ledger.MAX_BATCH)
             let before = std.bytes.load_u64_le(body, 16)
-            for t in s.db.account_transfers(ledger.load_u128(body, 0), limit, before)? { push_transfer(mut out, t) }
+            for t in s.replica.db.account_transfers(ledger.load_u128(body, 0), limit, before)? { push_transfer(mut out, t) }
         }
         .ListAccounts => {
             if body.len() != 16 { return false }
             let limit = std.num.min(std.bytes.load_u64_le(body, 8), ledger.MAX_BATCH)
-            for a in s.db.accounts(limit, std.bytes.load_u64_le(body, 0))? { push_account(mut out, a) }
+            for a in s.replica.db.accounts(limit, std.bytes.load_u64_le(body, 0))? { push_account(mut out, a) }
         }
         .Stats => {
             if body.len() != 0 { return false }
             let t = s.totals
+            let clients = s.conns.count({ conn => conn.peer == NOBODY })
+            let role: u64 = match s.replica.role() {
+                .Follower => if s.replica.is_joining() { 3 } else { 0 }
+                .Candidate => 1
+                .Leader => 2
+            }
             for value in [
-                s.db.account_count(), s.db.transfer_count(), s.conns.len(), std.sys.Clock.now() - s.started, t.busy_ns,
+                s.replica.db.account_count(), s.replica.db.transfer_count(), clients, std.sys.Clock.now() - s.started, t.busy_ns,
                 t.requests, t.refused, t.batches, t.events,
+                // What a cluster adds. A ledger on its own is a cluster of one that it leads.
+                s.replica.count(), s.replica.index(), role, s.replica.leader(), s.replica.term(), s.replica.db.applied(), s.replica.lag(),
             ] { out.push_u64_le(value) }
         }
         // Create requests of a wrong length end up here.

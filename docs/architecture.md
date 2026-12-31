@@ -5,16 +5,17 @@ first comment says more.
 
 ```text
  programs ──TCP──▶ net/server.blood ──▶ ledger/db.blood ──▶ ledger/state.blood   the rules
-                                          │    │                  │
-                             log.blood ◀──┘    └──▶ checkpoint    ├─ pager.blood    pages in memory
-                                                    .blood        ├─ index.blood    find rows by id
-                                                                  └─ expiry.blood   timeouts
+                         │                │    │                  │
+              net/replica.blood           │    └──▶ checkpoint    ├─ pager.blood    pages in memory
+                         │   log.blood ◀──┘         .blood        ├─ index.blood    find rows by id
+       the other servers of a cluster                             └─ expiry.blood   timeouts
                                                                         └─ runs.blood   sorted files
 ```
 
 ## One batch
 
-1. **Log.** The whole batch is appended to the log with a checksum, and synced to disk.
+1. **Log.** The whole batch is appended to the log with a checksum, and synced to disk. In [a cluster](#the-cluster)
+   it goes to the other servers at the same time, and the next step waits until most of them have it on disk.
 2. **Prepare.** The ledger works out which accounts and transfers the batch refers to, and reads the pages that are not
    in memory, all at the same time.
 3. **Run.** The events run one after the other, in memory. The rules depend on nothing but the ledger and the batch, so
@@ -96,6 +97,52 @@ nobody has to configure anything.
 
 A client that sends more than it reads is not read from until it catches up, so it can't fill the server's memory.
 
+## The cluster
+
+Several servers keep the same ledger by agreeing on one log. The rules of a batch depend on nothing but the ledger and
+the batch, so servers that run the same log end with the same ledger ([replica.blood](../net/replica.blood)).
+
+The servers agree by the rules of [Raft](https://raft.github.io/raft.pdf). TigerBeetle uses Viewstamped Replication,
+which gives the same guarantees. Raft is the one with more explanations, more implementations and more known pitfalls
+to test against, which matters for a small project.
+
+- **Terms.** Time is cut into terms, and each term has at most one leader. A server that hears nothing from a leader
+  for a while asks the others for their votes in a new term, and leads when more than half give theirs. A server
+  gives one vote per term, writes it to disk before it answers, and only votes for a server whose log has all that
+  its own has. A new leader therefore has every committed batch.
+- **One batch.** The leader adds the batch to its log, sends it to the others, and syncs its own disk meanwhile. Once
+  more than half of the servers have it synced, it is committed: the leader runs it and answers the client. Followers
+  run it when the leader tells them how far the log is committed. Nothing runs before it is committed, so no server
+  ever has to undo anything.
+- **The same log everywhere.** Every frame of the log carries a checksum over itself and the checksum before it. Two
+  logs with the same checksum at one place are the same up to there. A follower that finds a frame from a former
+  leader in the way, which was never committed, drops it and takes the leader's.
+- **A new leader** first adds a frame of its own term that does nothing. What former leaders left is committed
+  together with that frame, never by counting copies alone: Raft's paper shows how that goes wrong.
+- **Reading.** Only the leader answers, and only after more than half of the servers have confirmed that it still
+  leads, with a message that was sent after the read arrived. A leader that was replaced without knowing can't answer
+  with old balances that way.
+- **Asking before disturbing.** A server asks whether it would win before it starts a term, and the others say no
+  while they hear from a leader. A server that was cut off does not unseat a working leader when it comes back.
+- **A leader that is cut off** gives up when more than half of the cluster does not answer for one election timeout.
+- **Expiring holds** is a batch like any other: the leader adds it to the log when holds are due.
+- **A newcomer** takes the place of a server whose disk is lost. Raft relies on what each server wrote down: its vote
+  in a term, and the frames that it confirmed. A lost disk forgets both, and the paper does not say what to do then.
+  Here the newcomer asks every other server for its term. Until all have answered it says nothing else. It then keeps
+  out of every term up to the latest that any of them has seen, in which the server before it may have voted. And it
+  has no vote until its log holds all that the leader of that term had when it answered, which includes whatever the
+  server before it confirmed.
+
+Each server keeps two things besides the ledger: the file `replica` with its place in the cluster, the term and its
+vote, replaced in one step whenever they change, and the batches in its log that are not committed yet. The servers
+talk on the port that clients use. Each connects to every other and sends only on the connection that it made.
+
+The leader takes one batch at a time, as a ledger on its own does. While it waits for the others, requests pile up and
+go into the next batch together.
+
+Not built: changing the servers of a cluster while it runs, and sending a whole ledger to a server that is too far
+behind for the log (it gets a [copy by hand](operations.md#replacing-a-server-whose-disk-is-lost)).
+
 ## Tests
 
 `blood test` runs everything here except the last two, in less than a minute.
@@ -111,8 +158,16 @@ A client that sends more than it reads is not read from until it catches up, so 
 - **The server** on a simulated network that delivers late, in pieces, and breaks connections, with power loss. The
   answers must be those of a ledger that ran one request after the other
   ([server_tests.blood](../net/server_tests.blood)).
+- **A cluster** of three or five replicas, on a network that the test owns: it delays, loses, repeats and reorders
+  messages, cuts servers off, stops their clocks, crashes them, and takes their disks away. Whatever happens, no two
+  servers may run different batches at the same place, no term may have two leaders, nothing confirmed may be lost,
+  every read must see all that was confirmed before it, and in the end all servers must hold the same ledger. Other
+  tests check the rules one by one, with messages made by hand
+  ([replica_tests.blood](../net/replica_tests.blood)).
 - **The real thing:** the Node.js tests kill a running server again and again while clients pay. Every payment must
-  arrive exactly once ([client.test.js](../clients/node/client.test.js)).
+  arrive exactly once ([client.test.js](../clients/node/client.test.js)). The same with a cluster of three, whose
+  leader is killed each time, and with servers that are replaced by new ones
+  ([cluster.test.js](../clients/node/cluster.test.js)).
 - **The documentation:** every example in [the recipes](recipes.md) runs
   ([docs.test.js](../clients/node/docs.test.js)).
 
@@ -122,3 +177,7 @@ The random tests run a few cases each time. For more, choose how many: `blood te
 To know that these tests find mistakes, 28 bugs were planted one at a time, such as a missing sync or a page written
 too early. The tests found 27. The last one, a sync of the directory that some file systems need, makes no difference
 on the simulated disk.
+
+The same was done for the cluster: 39 bugs in its rules, such as a vote that is not written down, a leader that counts
+answers from an earlier term, or a newcomer that votes too early. The tests found 38. The last one changes nothing,
+because a leader takes one batch at a time.

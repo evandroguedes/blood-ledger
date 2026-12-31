@@ -1,5 +1,6 @@
 /// `blood-ledger`: create accounts, move money, look at a ledger, and serve it to other programs.
-/// LEDGER is a directory, or the address of a server.
+/// LEDGER is a directory, the address of a server, or the addresses of the servers of a cluster
+/// with commas in between.
 namespace blood_ledger
 
 @derive(cli.Command)
@@ -52,11 +53,28 @@ pub enum Command {
     /// Serve a ledger to other programs over TCP
     Serve {
         @cli.Command(positional: true, value_name: "DIRECTORY") path: str
-        @cli.Command(help: "Address to listen on; anyone who can reach it can move money", default: "127.0.0.1:7171") listen: str
+        @cli.Command(help: "Address to listen on; anyone who can reach it can move money [default: 127.0.0.1:7171, or this server's address in --cluster]") listen: Option<str>
         @cli.Command(help: "Memory for data pages, in MiB", default: "1024") cache: u64
         @cli.Command(help: "Most clients at a time", default: "128") max_clients: u64
+        @cli.Command(help: "For a server of a cluster: the addresses of all its servers, in order, with commas in between") cluster: Option<str>
+        @cli.Command(help: "Milliseconds without a leader before the cluster elects another; the same on every server", default: "1000") election_timeout: u64
+        @cli.Command(help: "MiB of old log to keep for servers of the cluster that fell behind", default: "1024") keep_log: u64
     }
-    /// Show how a server is doing
+    /// Make a ledger one of the servers of a cluster, before its first start as one
+    Format {
+        @cli.Command(positional: true, value_name: "DIRECTORY") path: str
+        @cli.Command(help: "Which of the cluster's servers this is, from 0") replica: u64
+        @cli.Command(help: "How many servers the cluster has: 3 survive the loss of one, 5 of two") replicas: u64
+        @cli.Command(help: "A number of your choice, the same on every server, that keeps clusters apart", default: "0") cluster_id: u64
+    }
+    /// Make a ledger take the place of a server whose disk is lost for good
+    Replace {
+        @cli.Command(positional: true, value_name: "DIRECTORY") path: str
+        @cli.Command(help: "Which of the cluster's servers it takes the place of, from 0") replica: u64
+        @cli.Command(help: "How many servers the cluster has; for a new directory, a copy knows") replicas: Option<u64>
+        @cli.Command(help: "The cluster's number, if it has one; for a new directory, a copy knows") cluster_id: Option<u64>
+    }
+    /// Show how a server, or each server of a cluster, is doing
     Status {
         @cli.Command(positional: true, value_name: "ADDRESS") address: str
     }
@@ -95,6 +113,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         ledger.Error.Full => report("the ledger is full")
         ledger.Error.CacheTooSmall => report("the batch does not fit in the cache")
         ledger.Error.Broken => report("an earlier write failed")
+        ledger.Error.Replica => report("this ledger is a replica of a cluster: use the address of its servers")
         ledger_net.Error.BadAddress => report("this address is not known")
         ledger_net.Error.NoAnswer => report("the server does not answer")
         ledger_net.Error.Refused { status } => report("the server refused: ${short("$status")}")
@@ -165,14 +184,73 @@ pub fn run(command: Command)
             if bank.account(id)? is .None { fail Failure { message: "no account $account" } }
             std.sys.Stdio.write_out(history_table(mut bank, id, limit)?)?
         }
-        .Serve { path, listen, cache, max_clients } => {
-            let options = ledger_net.ServerOptions { listen: ledger_net.parse_address(listen)?, max_clients }
-            ledger_net.serve(ledger.open(path, ledger.Options { cache_mib: cache })?, options)?
+        .Serve { path, listen, cache, max_clients, cluster, election_timeout, keep_log } => {
+            let servers = match cluster {
+                .Some(text) => ledger_net.parse_addresses(text)?
+                .None => []
+            }
+            let member: Option<ledger_net.Membership> = if std.sys.Fs.exists(path)? { ledger_net.load_membership(path)? } else { .None }
+            match member {
+                .Some(m) => if servers.len() != m.count {
+                    fail Failure { message: "this ledger is server ${m.index} of a cluster of ${m.count}: start it with --cluster and their ${m.count} addresses" }
+                }
+                .None => if servers.len() > 0 { fail Failure { message: "this ledger is not one of a cluster yet: run format on it first" } }
+            }
+            let address = match listen {
+                .Some(text) => ledger_net.parse_address(text)?
+                .None => match member {
+                    .Some(m) => servers[m.index]
+                    .None => std.sys.SocketAddr.localhost(ledger_net.DEFAULT_PORT)
+                }
+            }
+            let options = ledger_net.ServerOptions { listen: address, max_clients, cluster: servers, election_ms: election_timeout }
+            let db = ledger.open(path, ledger.Options { cache_mib: cache, replica: member is .Some(_), keep_log_mib: if member is .Some(_) { keep_log } else { 0 } })?
+            ledger_net.serve(move db, options)?
+        }
+        .Format { path, replica, replicas, cluster_id } => {
+            if replicas < 2 || replica >= replicas { fail Failure { message: "--replicas must be 2 or more, and --replica less than it: 0 to ${replicas.saturating_sub(1)}" } }
+            if std.sys.Fs.exists(path)? && ledger_net.load_membership(path)? is .Some(m) {
+                fail Failure { message: "this ledger is already server ${m.index} of a cluster of ${m.count}" }
+            }
+            // An empty directory becomes an empty ledger. One with a ledger keeps what it has.
+            let db = ledger.open(path)?
+            let term = db.last_term()
+            ledger.close(move db)?
+            ledger_net.format_replica(path, cluster_id, replica, replicas, term)?
+            std.sys.Stdio.write_out("$path is now server $replica of a cluster of $replicas\n")?
+        }
+        .Replace { path, replica, replicas, cluster_id } => {
+            let copy: Option<ledger_net.Membership> = if std.sys.Fs.exists(path)? { ledger_net.load_membership(path)? } else { .None }
+            match copy {
+                .Some(m) => {
+                    // A copy of another server's directory, made while that server was stopped.
+                    if replicas is .Some(n) && n != m.count { fail Failure { message: "this is a copy from a cluster of ${m.count} servers, not of $n" } }
+                    if cluster_id is .Some(id) && id != m.cluster { fail Failure { message: "this is a copy from the cluster with the number ${m.cluster}, not $id" } }
+                    if replica >= m.count { fail Failure { message: "--replica must be less than the number of servers: 0 to ${m.count - 1}" } }
+                    ledger.close(ledger.open(path)?)?
+                    ledger_net.join_replica(path, m.cluster, replica, m.count)?
+                }
+                .None => {
+                    let count = replicas ?? fail Failure { message: "a new directory needs --replicas, and --cluster-id if the cluster has a number" }
+                    if count < 2 || replica >= count { fail Failure { message: "--replicas must be 2 or more, and --replica less than it: 0 to ${count.saturating_sub(1)}" } }
+                    let db = ledger.open(path)?
+                    let empty = db.account_count() == 0 && db.log_end() == 0
+                    ledger.close(move db)?
+                    if !empty { fail Failure { message: "this ledger is not a copy of one of the cluster's servers: give a new directory, or such a copy" } }
+                    ledger_net.join_replica(path, cluster_id ?? 0, replica, count)?
+                }
+            }
+            std.sys.Stdio.write_out("$path now takes the place of server $replica. Start it while all the other servers are up, and never start the old server $replica again\n")?
         }
         .Status { address } => {
-            let client = ledger_net.connect(address, 5_000)?
-            defer client.close()
-            std.sys.Stdio.write_out(status_table(client.stats()?))?
+            let servers = ledger_net.parse_addresses(address)?
+            if servers.len() == 1 {
+                let client = ledger_net.connect(address, 5_000)?
+                defer client.close()
+                std.sys.Stdio.write_out(status_table(client.stats()?))?
+            } else {
+                std.sys.Stdio.write_out(cluster_table(servers)?)?
+            }
         }
         .Audit { path } => {
             if !std.sys.Fs.exists(path)? { fail Failure { message: "no such ledger: $path" } }
@@ -260,7 +338,7 @@ priv fn history_table(mut bank: Bank, account: uint.U128, limit: u64) -> str
 priv fn status_table(s: ledger_net.Stats) -> str {
     let busy = s.busy_ns.to_f64() * 100.0 / std.num.max<u64>(s.uptime_ns, 1).to_f64()
     let per_batch = s.events / std.num.max<u64>(s.batches, 1)
-    table([
+    let rows: Vec<Vec<str>> = [
         ["accounts", "${s.accounts}"]
         ["transfers", "${s.transfers}"]
         ["clients", "${s.clients}"]
@@ -270,5 +348,35 @@ priv fn status_table(s: ledger_net.Stats) -> str {
         ["refused", "${s.refused}"]
         ["batches", "${s.batches}"]
         ["events per batch", "$per_batch"]
-    ])
+    ]
+    if s.servers > 1 {
+        rows.push(["server", "${s.server} of ${s.servers}"])
+        rows.push(["role", role_text(s)])
+        rows.push(["term", "${s.term}"])
+        rows.push(["log", "${s.log}"])
+        if s.role == .Leader { rows.push(["slowest follower", "${s.lag} behind"]) }
+    }
+    table(rows)
+}
+
+priv fn role_text(s: ledger_net.Stats) -> str {
+    match s.role {
+        .Leader => "leader"
+        .Candidate => "asks for votes"
+        .Follower => if s.joining { "catches up" } else if s.leader < s.servers { "follows ${s.leader}" } else { "has no leader" }
+    }
+}
+
+/// One line for each server of a cluster, asked one by one.
+priv fn cluster_table(servers: Vec<std.sys.SocketAddr>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ledger_net.Error, std.sys.IoError } {
+    let rows: Vec<Vec<str>> = [["SERVER", "ADDRESS", "ROLE", "TERM", "LOG", "ACCOUNTS", "TRANSFERS"]]
+    for i in 0..servers.len() {
+        let client = ledger_net.connect(servers[i].text(), 2_000)?
+        defer client.close()
+        match try client.stats() {
+            .Ok(s) => rows.push(["${s.server}", servers[i].text(), role_text(s), "${s.term}", "${s.log}", "${s.accounts}", "${s.transfers}"])
+            .Err(_) => rows.push(["$i", servers[i].text(), "does not answer", "", "", "", ""])
+        }
+    }
+    table(rows)
 }

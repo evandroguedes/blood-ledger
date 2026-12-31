@@ -12,7 +12,10 @@ export const MAX_BATCH = 8190
 export const POST_ALL = (1n << 128n) - 1n
 
 const OPERATIONS = { createAccounts: 1, createTransfers: 2, lookupAccounts: 3, lookupTransfers: 4, accountTransfers: 5, pendingStatuses: 6, listAccounts: 7, stats: 8 }
-const STATUSES = ['Ok', 'BadFrame', 'BadRequest', 'TooManyClients', 'Full', 'DiskFailed', 'Damaged']
+const STATUSES = ['Ok', 'BadFrame', 'BadRequest', 'TooManyClients', 'Full', 'DiskFailed', 'Damaged', 'NotLeader']
+const ROLES = ['follower', 'candidate', 'leader', 'joining']
+/** How long a client of a cluster waits for one server before it tries another, in milliseconds. */
+const PATIENCE = 5000
 const PENDING = [undefined, 'None', 'Pending', 'Posted', 'Voided', 'Expired']
 
 // The same numbers as TigerBeetle's.
@@ -71,8 +74,9 @@ export function id() {
 }
 
 export class Client {
-  #host
-  #port
+  /** The servers, and which of them to ask. */
+  #servers
+  #current = 0
   #timeout
   #socket = null
   #ready = false
@@ -85,16 +89,25 @@ export class Client {
   #size = 0
   #pause = 10
   #retry = null
+  /** Whether the next connection goes to the same server again, because it was just chosen. */
+  #chosen = false
+  #watch = null
 
   /**
-   * @param {string} address such as `127.0.0.1:7171`
+   * @param {string | string[]} address such as `127.0.0.1:7171`, or the addresses of all servers of
+   *   a cluster, as a list or with commas in between
    * @param {{ timeout?: number }} options how many milliseconds a request may take
    */
   constructor(address = '127.0.0.1:7171', { timeout = 30_000 } = {}) {
-    const colon = address.lastIndexOf(':')
-    this.#host = address.slice(0, colon).replace(/^\[|\]$/g, '')
-    this.#port = Number(address.slice(colon + 1))
-    if (colon < 1 || !Number.isInteger(this.#port)) throw new TypeError(`not an address: ${address}`)
+    const list = Array.isArray(address) ? address : address.split(',')
+    this.#servers = list.map((text) => {
+      const one = text.trim()
+      const colon = one.lastIndexOf(':')
+      const port = Number(one.slice(colon + 1))
+      if (colon < 1 || !Number.isInteger(port)) throw new TypeError(`not an address: ${one}`)
+      return { host: one.slice(0, colon).replace(/^\[|\]$/g, ''), port, text: one }
+    })
+    if (this.#servers.length === 0) throw new TypeError('no address')
     this.#timeout = timeout
   }
 
@@ -137,14 +150,20 @@ export class Client {
 
   async stats() {
     const body = await this.#ask('stats', Buffer.alloc(0))
-    const names = ['accounts', 'transfers', 'clients', 'uptimeNs', 'busyNs', 'requests', 'refused', 'batches', 'events']
-    return Object.fromEntries(names.map((name, i) => [name, Number(body.readBigUInt64LE(i * 8))]))
+    const names = ['accounts', 'transfers', 'clients', 'uptimeNs', 'busyNs', 'requests', 'refused', 'batches', 'events', 'servers', 'server', 'role', 'leader', 'term', 'log', 'lag']
+    // A server from before there were clusters says less: it is a ledger on its own.
+    const alone = { servers: 1, server: 0, role: 2, leader: 0, term: 0, log: 0, lag: 0 }
+    const stats = Object.fromEntries(names.map((name, i) => [name, i * 8 < body.length ? Number(body.readBigUInt64LE(i * 8)) : alone[name]]))
+    stats.role = ROLES[stats.role] ?? 'follower'
+    if (stats.leader >= stats.servers) stats.leader = null
+    return stats
   }
 
   /** Hangs up. Requests that still wait for an answer fail with `Closed`. */
   close() {
     this.#closed = true
     clearTimeout(this.#retry)
+    clearTimeout(this.#watch)
     this.#socket?.destroy()
     this.#failAll(new LedgerError('Closed', 'the client was closed'))
   }
@@ -163,7 +182,7 @@ export class Client {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#waiting.delete(id)
-        reject(new LedgerError('NoAnswer', `no answer from ${this.#host}:${this.#port}; ask again to find out what happened`))
+        reject(new LedgerError('NoAnswer', `no answer from ${this.#servers.map((server) => server.text).join(', ')}; ask again to find out what happened`))
       }, this.#timeout)
       this.#waiting.set(id, { frame, resolve, reject, timer })
       if (this.#ready) this.#socket.write(frame)
@@ -173,27 +192,57 @@ export class Client {
 
   #connect() {
     this.#retry = null
-    const socket = net.connect({ host: this.#host, port: this.#port, noDelay: true })
+    const { host, port } = this.#servers[this.#current]
+    const socket = net.connect({ host, port, noDelay: true })
     this.#socket = socket
+    this.#chosen = false
+    this.#bePatient()
     socket.on('connect', () => {
       this.#ready = true
       // Whatever has no answer yet goes (again), in the same order. Ids make that harmless.
       for (const { frame } of this.#waiting.values()) socket.write(frame)
     })
     socket.on('data', (chunk) => {
-      this.#pause = 10
+      this.#bePatient()
       this.#receive(chunk)
     })
     socket.on('error', () => {}) // 'close' follows
     socket.on('close', () => {
+      clearTimeout(this.#watch)
       this.#socket = null
       this.#ready = false
       this.#chunks = []
       this.#size = 0
       if (this.#closed || this.#waiting.size === 0) return
+      if (this.#chosen) {
+        // The server that was asked said who leads: no reason to wait.
+        this.#retry = setTimeout(() => this.#connect(), 0)
+        return
+      }
+      // Another server may answer, or know who leads.
+      this.#current = (this.#current + 1) % this.#servers.length
       this.#retry = setTimeout(() => this.#connect(), this.#pause)
-      this.#pause = Math.min(this.#pause * 2, 1000)
+      // A cluster needs a moment to elect a leader, not longer.
+      this.#pause = Math.min(this.#pause * 2, this.#servers.length > 1 ? 200 : 1000)
     })
+  }
+
+  /** With other servers to turn to, none gets to keep the client waiting for long. */
+  #bePatient() {
+    clearTimeout(this.#watch)
+    if (this.#servers.length > 1) this.#watch = setTimeout(() => this.#socket?.destroy(), PATIENCE)
+  }
+
+  /** Turns to the server that leads the cluster, which the one that was asked may have named. */
+  #followLeader(body) {
+    if (!this.#ready) return // on its way already
+    this.#ready = false
+    const leader = this.#servers.findIndex((server) => server.text === body.toString())
+    if (leader >= 0 && leader !== this.#current) {
+      this.#current = leader
+      this.#chosen = true
+    }
+    this.#socket.destroy()
   }
 
   #receive(chunk) {
@@ -222,6 +271,9 @@ export class Client {
     if (id === 0n) return this.#failAll(new LedgerError(status))
     const request = this.#waiting.get(id)
     if (!request) return // it came too late
+    // Nothing was changed, and the request goes to the leader instead.
+    if (status === 'NotLeader') return this.#followLeader(body)
+    this.#pause = 10
     this.#waiting.delete(id)
     clearTimeout(request.timer)
     if (status === 'Ok') request.resolve(body)
