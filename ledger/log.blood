@@ -1,0 +1,219 @@
+/// The file format: a sequence of 128-byte records, append-only, little-endian.
+///
+///     file    = file header, then frames
+///     frame   = frame header, then `count` accounts or transfers exactly as they were requested
+///
+/// Each frame's checksum is seeded with the checksum before it, so a frame that is changed,
+/// dropped or moved breaks the chain. The checksums (XXH64) catch accidents, not forgery.
+namespace ledger
+
+priv const RECORD: u64 = 128
+priv const SECTOR: u64 = 512
+priv const MAX_FRAME: u64 = RECORD + MAX_BATCH * RECORD
+priv const FILE_MAGIC: u64 = 0x5245_4744_454c_4c42 // "BLLEDGER"
+priv const FRAME_MAGIC: u64 = 0x454d_4152_4644_4c42 // "BLDFRAME"
+priv const VERSION: u64 = 1
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    Accounts
+    Transfers
+    /// No events: only time passing, which expired some pending transfers.
+    Expire
+}
+
+@derive(Copy)
+priv struct FrameHeader {
+    /// Over the events that follow.
+    body_checksum: u64
+    sequence: u64
+    timestamp: u64
+    kind: FrameKind
+    count: u64
+}
+
+priv fn encode_file_header(mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_u64_le(FILE_MAGIC)
+    out.push_u64_le(VERSION)
+    out.resize(start + RECORD - 8, 0)
+    out.push_u64_le(std.hash.xxh64(out.view_range(start, start + RECORD - 8), 0))
+}
+
+/// The checksum the first frame is seeded with, or `.None` when this is not a ledger file.
+priv fn decode_file_header(file: [u8]) -> Option<u64> {
+    if file.len() < RECORD { return .None }
+    let sum = std.bytes.load_u64_le(file, RECORD - 8)
+    if std.bytes.load_u64_le(file, 0) != FILE_MAGIC || std.bytes.load_u64_le(file, 8) != VERSION { return .None }
+    if sum != std.hash.xxh64(file[0..RECORD - 8], 0) { return .None }
+    .Some(sum)
+}
+
+/// Fills in the header of the frame in `out`, whose events already follow the first record.
+/// Returns the header's checksum, which seeds the next frame.
+priv fn seal_frame(mut out: std.bytes.Bytes, seed: u64, sequence: u64, timestamp: u64, kind: FrameKind, count: u64) -> u64 {
+    let body = std.hash.xxh64(out.view_range(RECORD, out.len()), seed)
+    out.put_u64_le(0, FRAME_MAGIC)
+    out.put_u64_le(8, body)
+    out.put_u64_le(16, sequence)
+    out.put_u64_le(24, timestamp)
+    out.put_u64_le(32, match kind { .Accounts => 1, .Transfers => 2, .Expire => 3 })
+    out.put_u64_le(40, count)
+    let sum = std.hash.xxh64(out.view_range(0, RECORD - 8), seed)
+    out.put_u64_le(RECORD - 8, sum)
+    sum
+}
+
+/// Reads a frame header, or `.None` when it is damaged or not the one that belongs here.
+priv fn decode_frame_header(header: [u8], seed: u64, sequence: u64) -> Option<FrameHeader> {
+    if std.bytes.load_u64_le(header, 0) != FRAME_MAGIC { return .None }
+    if std.bytes.load_u64_le(header, RECORD - 8) != std.hash.xxh64(header[0..RECORD - 8], seed) { return .None }
+    if std.bytes.load_u64_le(header, 16) != sequence { return .None }
+    let kind: FrameKind = match std.bytes.load_u64_le(header, 32) {
+        1 => .Accounts
+        2 => .Transfers
+        3 => .Expire
+        _ => return .None
+    }
+    let count = std.bytes.load_u64_le(header, 40)
+    if count > MAX_BATCH { return .None }
+    .Some(FrameHeader {
+        body_checksum: std.bytes.load_u64_le(header, 8)
+        sequence
+        timestamp: std.bytes.load_u64_le(header, 24)
+        kind
+        count
+    })
+}
+
+/// Whether a bad last frame (`tail` runs from its start at file offset `at` to the end of the
+/// file) looks like a write that power loss cut short: too short, or with a sector that never
+/// reached the disk and so reads as zeros. Such a frame was never confirmed to anyone. Anything
+/// else is damage to data that was.
+priv fn is_torn(tail: [u8], at: u64, frame_len: Option<u64>) -> bool {
+    if tail.len() > MAX_FRAME { return false }
+    if frame_len is .Some(want) {
+        if tail.len() < want { return true }
+        if tail.len() > want { return false }
+    } else if tail.len() < RECORD {
+        return true
+    }
+    let from: u64 = 0
+    while from < tail.len() {
+        let to = std.num.min(from + SECTOR - (at + from) % SECTOR, tail.len())
+        if is_zero(tail[from..to]) { return true }
+        from = to
+    }
+    false
+}
+
+priv fn is_zero(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0 { return false }
+    }
+    true
+}
+
+// --- Records: 128 bytes each, the same layout as TigerBeetle's ---
+
+@inline
+priv fn push_wide(mut out: std.bytes.Bytes, x: uint.U128) {
+    let (hi, lo) = x.split()
+    out.push_u64_le(lo)
+    out.push_u64_le(hi)
+}
+
+@inline
+priv fn load_wide(d: [u8], at: u64) -> uint.U128 {
+    uint.U128.from_halves(std.bytes.load_u64_le(d, at + 8), std.bytes.load_u64_le(d, at))
+}
+
+@inline
+priv fn bit(on: bool, mask: u16) -> u16 { if on { mask } else { 0 } }
+
+priv fn encode_account(mut out: std.bytes.Bytes, a: Account) {
+    push_wide(mut out, a.id)
+    push_wide(mut out, a.debits_pending)
+    push_wide(mut out, a.debits_posted)
+    push_wide(mut out, a.credits_pending)
+    push_wide(mut out, a.credits_posted)
+    push_wide(mut out, a.user_data_128)
+    out.push_u64_le(a.user_data_64)
+    out.push_u32_le(a.user_data_32)
+    out.push_u32_le(0)
+    out.push_u32_le(a.ledger)
+    out.push_u16_le(a.code)
+    let f = a.flags
+    out.push_u16_le(bit(f.linked, 1) | bit(f.debits_must_not_exceed_credits, 2) | bit(f.credits_must_not_exceed_debits, 4) | bit(f.closed, 32))
+    out.push_u64_le(a.timestamp)
+}
+
+priv fn decode_account(d: [u8]) -> Account {
+    let f = std.bytes.load_u16_le(d, 118)
+    Account {
+        id: load_wide(d, 0)
+        debits_pending: load_wide(d, 16)
+        debits_posted: load_wide(d, 32)
+        credits_pending: load_wide(d, 48)
+        credits_posted: load_wide(d, 64)
+        user_data_128: load_wide(d, 80)
+        user_data_64: std.bytes.load_u64_le(d, 96)
+        user_data_32: std.bytes.load_u32_le(d, 104)
+        ledger: std.bytes.load_u32_le(d, 112)
+        code: std.bytes.load_u16_le(d, 116)
+        flags: AccountFlags {
+            linked: f & 1 != 0
+            debits_must_not_exceed_credits: f & 2 != 0
+            credits_must_not_exceed_debits: f & 4 != 0
+            closed: f & 32 != 0
+        }
+        timestamp: std.bytes.load_u64_le(d, 120)
+    }
+}
+
+priv fn encode_transfer(mut out: std.bytes.Bytes, t: Transfer) {
+    push_wide(mut out, t.id)
+    push_wide(mut out, t.debit_account_id)
+    push_wide(mut out, t.credit_account_id)
+    push_wide(mut out, t.amount)
+    push_wide(mut out, t.pending_id)
+    push_wide(mut out, t.user_data_128)
+    out.push_u64_le(t.user_data_64)
+    out.push_u32_le(t.user_data_32)
+    out.push_u32_le(t.timeout)
+    out.push_u32_le(t.ledger)
+    out.push_u16_le(t.code)
+    let f = t.flags
+    let low = bit(f.linked, 1) | bit(f.pending, 2) | bit(f.post_pending, 4) | bit(f.void_pending, 8)
+    let high = bit(f.balancing_debit, 16) | bit(f.balancing_credit, 32) | bit(f.closing_debit, 64) | bit(f.closing_credit, 128)
+    out.push_u16_le(low | high)
+    out.push_u64_le(t.timestamp)
+}
+
+priv fn decode_transfer(d: [u8]) -> Transfer {
+    let f = std.bytes.load_u16_le(d, 118)
+    Transfer {
+        id: load_wide(d, 0)
+        debit_account_id: load_wide(d, 16)
+        credit_account_id: load_wide(d, 32)
+        amount: load_wide(d, 48)
+        pending_id: load_wide(d, 64)
+        user_data_128: load_wide(d, 80)
+        user_data_64: std.bytes.load_u64_le(d, 96)
+        user_data_32: std.bytes.load_u32_le(d, 104)
+        timeout: std.bytes.load_u32_le(d, 108)
+        ledger: std.bytes.load_u32_le(d, 112)
+        code: std.bytes.load_u16_le(d, 116)
+        flags: TransferFlags {
+            linked: f & 1 != 0
+            pending: f & 2 != 0
+            post_pending: f & 4 != 0
+            void_pending: f & 8 != 0
+            balancing_debit: f & 16 != 0
+            balancing_credit: f & 32 != 0
+            closing_debit: f & 64 != 0
+            closing_credit: f & 128 != 0
+        }
+        timestamp: std.bytes.load_u64_le(d, 120)
+    }
+}

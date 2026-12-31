@@ -1,0 +1,225 @@
+/// `blood-ledger`: create accounts, move money and look at a ledger file from the shell.
+namespace blood_ledger
+
+@derive(cli.Command)
+@cli.Command(name: "blood-ledger")
+pub enum Command {
+    /// Create an account
+    Account {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+        @cli.Command(positional: true, value_name: "ID") id: str
+        @cli.Command(help: "Currency or asset number", default: "1") ledger: u32
+        @cli.Command(help: "Your account type number", default: "1") code: u16
+        @cli.Command(help: "Refuse transfers that take debits past credits") no_overdraft: bool
+    }
+    /// Move an amount from the debit account to the credit account
+    Transfer {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+        @cli.Command(positional: true, value_name: "ID") id: str
+        @cli.Command(help: "Account to debit") debit: str
+        @cli.Command(help: "Account to credit") credit: str
+        @cli.Command(help: "Whole number, in the smallest unit (cents)") amount: str
+        @cli.Command(help: "Your transfer type number", default: "1") code: u16
+        @cli.Command(help: "Only reserve the amount; finish with post or void") pending: bool
+        @cli.Command(help: "Seconds until a pending transfer expires (0: never)", default: "0") timeout: u32
+    }
+    /// Post a pending transfer, in full or in part
+    Post {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+        @cli.Command(positional: true, value_name: "ID") id: str
+        @cli.Command(positional: true, value_name: "PENDING_ID") pending_id: str
+        @cli.Command(help: "Post only this much and give the rest back") amount: Option<str>
+    }
+    /// Cancel a pending transfer
+    Void {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+        @cli.Command(positional: true, value_name: "ID") id: str
+        @cli.Command(positional: true, value_name: "PENDING_ID") pending_id: str
+    }
+    /// List the accounts and their balances
+    Accounts {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+    }
+    /// List an account's transfers, newest first
+    History {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+        @cli.Command(positional: true, value_name: "ACCOUNT") account: str
+        @cli.Command(help: "Most transfers to show", default: "20") limit: u64
+    }
+    /// Check the file, and every balance against the transfers behind it
+    Audit {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+    }
+    /// Measure speed on a new ledger file
+    Bench {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+        @cli.Command(help: "How many accounts", default: "10000") accounts: u64
+        @cli.Command(help: "How many transfers", default: "1000000") transfers: u64
+        @cli.Command(help: "Transfers per batch, at most 8190", default: "8190") batch: u64
+        @cli.Command(help: "Do not wait for the disk") no_sync: bool
+    }
+}
+
+/// Something the user can fix, in words for the terminal.
+pub struct Failure {
+    pub message: str
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(usage) }
+    try {
+        run(command)?
+        0
+    } catch {
+        Failure { message } => report(message)
+        ledger.Error.NotALedger => report("this file is not a ledger")
+        ledger.Error.Locked => report("another program has this ledger open")
+        ledger.Error.Corrupt { offset } => report("the ledger is damaged at byte $offset; nothing was changed")
+        ledger.Error.BatchTooLarge => report("too many events in one batch")
+        ledger.Error.Full => report("the ledger is full")
+        ledger.Error.Broken => report("an earlier write failed")
+        std.sys.IoError { path, kind } => report("$path: ${short("$kind")}")
+    }
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-ledger: $message")
+    1
+}
+
+pub fn run(command: Command) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError } {
+    match command {
+        .Account { file, id, ledger: number, code, no_overdraft } => {
+            let flags = ledger.AccountFlags { debits_must_not_exceed_credits: no_overdraft }
+            let account = ledger.Account { id: parse_number("ID", id)?, ledger: number, code, flags }
+            let db = ledger.open(file)?
+            defer ledger.close(move db)?
+            let status = db.create_accounts([account])?[0].status
+            if status != .Created && status != .Exists { fail Failure { message: "account $id: ${short("$status")}" } }
+            std.sys.Stdio.write_out("account $id: ${short("$status")}\n")?
+        }
+        .Transfer { file, id, debit, credit, amount, code, pending, timeout } => {
+            let transfer = ledger.Transfer {
+                id: parse_number("ID", id)?
+                debit_account_id: parse_number("--debit", debit)?
+                credit_account_id: parse_number("--credit", credit)?
+                amount: parse_number("--amount", amount)?
+                timeout
+                code
+                flags: ledger.TransferFlags { pending }
+            }
+            create_transfer(file, transfer)?
+        }
+        .Post { file, id, pending_id, amount } => {
+            create_transfer(file, ledger.Transfer {
+                id: parse_number("ID", id)?
+                pending_id: parse_number("PENDING_ID", pending_id)?
+                amount: match amount {
+                    .Some(text) => parse_number("--amount", text)?
+                    .None => ledger.POST_ALL
+                }
+                flags: ledger.TransferFlags { post_pending: true }
+            })?
+        }
+        .Void { file, id, pending_id } => {
+            create_transfer(file, ledger.Transfer {
+                id: parse_number("ID", id)?
+                pending_id: parse_number("PENDING_ID", pending_id)?
+                flags: ledger.TransferFlags { void_pending: true }
+            })?
+        }
+        .Accounts { file } => {
+            let db = open_existing(file)?
+            defer ledger.close(move db)?
+            std.sys.Stdio.write_out(accounts_table(db.state()))?
+        }
+        .History { file, account, limit } => {
+            let id = parse_number("ACCOUNT", account)?
+            let db = open_existing(file)?
+            defer ledger.close(move db)?
+            if db.state().account(id) is .None { fail Failure { message: "no account $account" } }
+            std.sys.Stdio.write_out(history_table(db.state(), id, limit))?
+        }
+        .Audit { file } => {
+            let db = open_existing(file)?
+            defer ledger.close(move db)?
+            if !db.state().audit() { fail Failure { message: "balances do not match the transfers" } }
+            let accounts = db.state().account_count()
+            let transfers = db.state().transfer_count()
+            std.sys.Stdio.write_out("ok: $accounts accounts, $transfers transfers, debits equal credits\n")?
+        }
+        .Bench { file, accounts, transfers, batch, no_sync } => bench(file, accounts, transfers, batch, no_sync)?
+    }
+}
+
+/// Commands that only look must not create a file because of a typing mistake. Holds that ran out
+/// are given back first, so that the balances shown are current.
+priv fn open_existing(file: str) -> ledger.Db needs { std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(file)? { fail Failure { message: "no such file: $file" } }
+    let db = ledger.open(file)?
+    errdefer ledger.close(move db) ?? ()
+    db.expire_pending()?
+    move db
+}
+
+priv fn create_transfer(file: str, t: ledger.Transfer) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError } {
+    let db = open_existing(file)?
+    defer ledger.close(move db)?
+    let transfer = t
+    // The accounts know which ledger they are in, so nobody has to type it.
+    if db.state().account(t.debit_account_id) is .Some(account) { transfer.ledger = account.ledger }
+    let status = db.create_transfers([transfer])?[0].status
+    if status != .Created && status != .Exists { fail Failure { message: "transfer ${t.id}: ${short("$status")}" } }
+    std.sys.Stdio.write_out("transfer ${t.id}: ${short("$status")}\n")?
+}
+
+/// `Created` rather than `TransferStatus.Created`.
+priv fn short(shown: str) -> str {
+    let dot = shown.find(".") ?? return shown.clone()
+    shown[dot + 1..].clone()
+}
+
+priv fn parse_number(name: str, text: str) -> uint.U128 fails { Failure } {
+    uint.U128.parse_dec(text) catch { _ => fail Failure { message: "$name must be a whole number, not '$text'" } }
+}
+
+/// Columns padded to their widest cell, numbers to the right.
+priv fn table(rows: Vec<Vec<str>>) -> str {
+    let widths = Vec.filled<u64>(rows[0].len(), 0)
+    for row in rows {
+        for i in 0..row.len() { widths[i] = std.num.max(widths[i], row[i].len()) }
+    }
+    let out = ""
+    for row in rows {
+        for i in 0..row.len() {
+            if i > 0 { out.push("  ") }
+            for _ in row[i].len()..widths[i] { out.push(" ") }
+            out.push(row[i])
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn accounts_table(s: ledger.State) -> str {
+    let rows: Vec<Vec<str>> = [["ACCOUNT", "LEDGER", "CODE", "DEBITS", "CREDITS", "PENDING DEBITS", "PENDING CREDITS"]]
+    for a in s.accounts() {
+        rows.push(["${a.id}", "${a.ledger}", "${a.code}", "${a.debits_posted}", "${a.credits_posted}", "${a.debits_pending}", "${a.credits_pending}"])
+    }
+    table(rows)
+}
+
+pub fn history_table(s: ledger.State, account: uint.U128, limit: u64) -> str {
+    let rows: Vec<Vec<str>> = [["TRANSFER", "DEBIT", "CREDIT", "AMOUNT", "KIND", "TIME"]]
+    for t in s.account_transfers(account, limit) {
+        let kind = if t.flags.post_pending { "post ${t.pending_id}" } else if t.flags.void_pending { "void ${t.pending_id}" } else {
+            match s.pending_status(t.id) {
+                .Some(status) if status != .None => short("$status")
+                _ => "Transfer"
+            }
+        }
+        let time = std.time.format_rfc3339(std.time.Timestamp { ns: t.timestamp.to_i64() })
+        rows.push(["${t.id}", "${t.debit_account_id}", "${t.credit_account_id}", "${t.amount}", kind, time])
+    }
+    table(rows)
+}

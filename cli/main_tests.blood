@@ -1,0 +1,47 @@
+/// The commands end to end, on an in-memory disk.
+namespace blood_ledger
+
+priv fn cmd(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { cli.Usage, Failure, ledger.Error, std.sys.IoError } {
+    run(cli.parse<Command>(line.split(" "))?)?
+}
+
+/// Two accounts, 5000 paid in, 1500 held and 1200 of it posted.
+priv fn story() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { cli.Usage, Failure, ledger.Error, std.sys.IoError } {
+    cmd("account /b 1")?
+    cmd("account /b 2 --no-overdraft")?
+    cmd("transfer /b 100 --debit 1 --credit 2 --amount 5000")?
+    cmd("transfer /b 101 --debit 2 --credit 1 --amount 1500 --pending")?
+    cmd("post /b 102 101 --amount 1200")?
+}
+
+test "a hold is made, posted in part and listed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        story()?
+        cmd("accounts /b")?
+        cmd("audit /b")?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("transfer 101: Created\n")
+        assert text.contains("      2       1     1    1200     5000               0                0\n")
+        assert text.ends_with("ok: 2 accounts, 3 transfers, debits equal credits\n")
+    }
+}
+
+test "history names what each transfer did" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        story()?
+        cmd("history /b 2")?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("post 101") && text.contains("Posted") && text.contains("Transfer")
+    }
+}
+
+test "a refused transfer and a mistyped file say why" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        story()?
+        let refused = try { cmd("transfer /b 103 --debit 2 --credit 1 --amount 9999")?; "" } catch { Failure { message } => message, e => fail e }
+        assert refused == "transfer 103: ExceedsCredits"
+        let missing = try { cmd("audit /nope")?; "" } catch { Failure { message } => message, e => fail e }
+        assert missing == "no such file: /nope"
+        assert !std.sys.Fs.exists("/nope")?
+    }
+}

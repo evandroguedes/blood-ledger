@@ -1,0 +1,70 @@
+/// The `bench` command: random transfers between random accounts, in full batches.
+namespace blood_ledger
+
+priv fn bench(file: str, accounts: u64, transfers: u64, batch: u64, no_sync: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError }
+{
+    if std.sys.Fs.exists(file)? { fail Failure { message: "$file exists; bench needs a new file" } }
+    if accounts < 2 || transfers == 0 { fail Failure { message: "bench needs 2 accounts and 1 transfer or more" } }
+    if batch == 0 || batch > ledger.MAX_BATCH { fail Failure { message: "--batch must be 1 to 8190" } }
+    let options = ledger.Options { sync: if no_sync { .Never } else { .EveryBatch }, expected_transfers: transfers }
+    write_bench(file, accounts, transfers, batch, options)?
+    let start = std.perf.now_ns()
+    let db = ledger.open(file, options)?
+    defer ledger.close(move db)?
+    let took = std.num.max<u64>(std.perf.now_ns() - start, 1)
+    if db.state().transfer_count() != transfers || !db.state().audit() { fail Failure { message: "the reopened ledger is wrong" } }
+    std.sys.Stdio.write_out("reopen    ${rate(transfers, took)} transfers/s, audit ok\n")?
+}
+
+priv fn write_bench(file: str, accounts: u64, transfers: u64, batch: u64, options: ledger.Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError }
+{
+    let db = ledger.open(file, options)?
+    defer ledger.close(move db)?
+    let made: u64 = 0
+    while made < accounts {
+        let count = std.num.min(accounts - made, ledger.MAX_BATCH)
+        let some = Vec.from_fn(count) { i => ledger.Account { id: ledger.u128(made + i + 1), ledger: 1, code: 1 } }
+        let results = db.create_accounts(some)?
+        if results.any({ r => r.status != .Created }) { fail Failure { message: "an account was refused" } }
+        made += count
+    }
+    let random = std.rand.seeded(42)
+    let times: Vec<u64> = []
+    let events: Vec<ledger.Transfer> = []
+    let sent: u64 = 0
+    while sent < transfers {
+        events.clear()
+        for i in 0..std.num.min(transfers - sent, batch) {
+            let debit = random.below(accounts)
+            let credit = (debit + 1 + random.below(accounts - 1)) % accounts
+            events.push(ledger.Transfer {
+                id: ledger.u128(sent + i + 1)
+                debit_account_id: ledger.u128(debit + 1)
+                credit_account_id: ledger.u128(credit + 1)
+                amount: ledger.u128(random.below(10_000))
+                ledger: 1
+                code: 1
+            })
+        }
+        // Only the ledger is timed, not making up the transfers.
+        let start = std.perf.now_ns()
+        let results = db.create_transfers(events)?
+        times.push(std.perf.now_ns() - start)
+        if results.any({ r => r.status != .Created }) { fail Failure { message: "a transfer was refused" } }
+        sent += events.len()
+    }
+    let total: u64 = 0
+    for t in times { total += t }
+    times.sort()
+    let last = times.len() - 1
+    let out = "transfer  ${rate(transfers, total)} transfers/s in batches of $batch\n"
+    out.push("batch     median ${micros(times[last / 2])}, 99% ${micros(times[last * 99 / 100])}, slowest ${micros(times[last])}\n")
+    out.push("file      ${db.file_size() / 1_000_000} MB\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn rate(count: u64, ns: u64) -> u64 { (count.to_f64() * 1e9 / ns.to_f64()).to_u64() }
+
+priv fn micros(ns: u64) -> str { "${ns / 1000} us" }

@@ -1,0 +1,223 @@
+/// A ledger that survives restarts: `State` plus a log file. Every batch is written and synced to
+/// the log before it runs, and opening a ledger replays the log.
+namespace ledger
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The file exists but is not a ledger, or is from another version.
+    NotALedger
+    /// Another process has this ledger open.
+    Locked
+    /// The log is damaged at this file offset. Nothing was changed; restore the file from a copy.
+    Corrupt { offset: u64 }
+    /// More than `MAX_BATCH` events in one call.
+    BatchTooLarge
+    /// The ledger holds as many accounts or transfers as it can.
+    Full
+    /// An earlier write failed, so the end of the log is unknown. Close and open again.
+    Broken
+}
+
+/// When a batch counts as saved.
+@derive(Copy, Eq, Show)
+pub enum Sync {
+    /// Once it is on the disk: results you have seen survive power loss.
+    EveryBatch
+    /// Once the operating system has it: survives a crash of your program, but power loss can
+    /// lose recent batches or leave a file that no longer opens. For bulk loads and tests.
+    Never
+}
+
+@derive(Copy)
+pub struct Options {
+    pub sync: Sync = .EveryBatch
+    /// How many transfers you expect in all. Optional: it costs 16 to 32 bytes of memory for
+    /// each, and spares you the pauses (a quarter of a second at 8 million transfers, twice that at 16
+    /// million) when the index outgrows its table.
+    pub expected_transfers: u64 = 0
+}
+
+/// An open ledger. One process at a time, and one caller at a time within it.
+pub linear struct Db {
+    priv state: State
+    priv file: std.os.Fd
+    priv options: Options
+    /// Where the next frame goes, its number, and the checksum it is seeded with.
+    priv end: u64
+    priv sequence: u64
+    priv checksum: u64
+    priv broken: bool
+    /// The frame being written, kept to reuse its memory.
+    priv frame: std.bytes.Bytes
+}
+
+/// Opens the ledger at `path`, creating it when there is no such file.
+pub fn open(path: str, options: Options = .{}) -> Db needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked
+        e => fail e
+    }
+    finish_file_header(file, path)?
+    let log = replay(file, options.expected_transfers)?
+    let size = std.sys.Fs.size(file)?
+    if log.end < size {
+        // A batch that power loss cut short. It was never confirmed, so drop it.
+        std.sys.Fs.truncate(file, log.end)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    let Replay { state, end, sequence, checksum } = move log
+    Db { state: move state, file: move file, options, end, sequence, checksum, broken: false, frame: std.bytes.Bytes.new() }
+}
+
+/// Closes the ledger, first syncing whatever `Sync.Never` left unsynced.
+pub fn close(move db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Db { file, options, .. } = move db
+    defer std.sys.Fs.close_quiet(move file)
+    if options.sync == .Never { std.sys.Fs.sync(file, .Stable)? }
+}
+
+/// Creates up to `MAX_BATCH` accounts. Answers one result per account, in order.
+pub fn Db.create_accounts(mut db: Db, accounts: [Account]) -> Vec<AccountResult>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError }
+{
+    if accounts.len() == 0 { return [] }
+    begin_frame(mut db, accounts.len())?
+    for a in accounts { encode_account(mut db.frame, a) }
+    let timestamp = next_timestamp(db, accounts.len())
+    write_frame(mut db, .Accounts, accounts.len(), timestamp)?
+    db.state.create_accounts(accounts, timestamp)
+}
+
+/// Creates up to `MAX_BATCH` transfers. Answers one result per transfer, in order. Each batch
+/// costs one disk sync however big it is, so batches of thousands are far faster than single
+/// transfers.
+pub fn Db.create_transfers(mut db: Db, transfers: [Transfer]) -> Vec<TransferResult>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError }
+{
+    if transfers.len() == 0 { return [] }
+    begin_frame(mut db, transfers.len())?
+    for t in transfers { encode_transfer(mut db.frame, t) }
+    let timestamp = next_timestamp(db, transfers.len())
+    write_frame(mut db, .Transfers, transfers.len(), timestamp)?
+    db.state.create_transfers(transfers, timestamp)
+}
+
+/// Expires the pending transfers whose time is up. Creating accounts or transfers does this too;
+/// call it before reading balances that must not count expired transfers as pending.
+pub fn Db.expire_pending(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let timestamp = next_timestamp(db, 1)
+    if !db.state.has_expired(timestamp) { return }
+    begin_frame(mut db, 0)?
+    write_frame(mut db, .Expire, 0, timestamp)?
+    db.state.expire_at(timestamp)
+}
+
+/// The accounts and transfers, for reading: `db.state().account(id)`.
+pub fn Db.state(db: Db) -> view State { db.state }
+
+/// The size of the log file in bytes.
+pub fn Db.file_size(db: Db) -> u64 { db.end }
+
+/// The clock, but always moving forward: at least `count` past the last event.
+priv fn next_timestamp(db: Db, count: u64) -> u64 needs { std.sys.Clock } {
+    let wall = std.num.max<i64>(std.time.wall_ns(), 0).to_u64()
+    std.num.max(wall, db.state.last_timestamp() + count)
+}
+
+priv fn begin_frame(mut db: Db, count: u64) fails { Error } {
+    if db.broken { fail Error.Broken }
+    if count > MAX_BATCH { fail Error.BatchTooLarge }
+    if !db.state.has_room(count) { fail Error.Full }
+    db.frame.clear()
+    db.frame.resize(RECORD, 0)
+}
+
+priv fn write_frame(mut db: Db, kind: FrameKind, count: u64, timestamp: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let checksum = seal_frame(mut db.frame, db.checksum, db.sequence, timestamp, kind, count)
+    // Until the write is known to be complete, assume the worst.
+    db.broken = true
+    let _ = std.sys.Fs.write_at(db.file, db.end, db.frame)?
+    if db.options.sync == .EveryBatch { std.sys.Fs.sync(db.file, .Stable)? }
+    db.broken = false
+    db.end += db.frame.len()
+    db.sequence += 1
+    db.checksum = checksum
+}
+
+/// Writes the file header unless it is there. A new file is empty; one whose creation was cut
+/// short by power loss holds the start of a header, then nothing or zeros. Called with the lock
+/// held, so two programs creating one ledger cannot overwrite each other.
+priv fn finish_file_header(file: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(file)?
+    if size > RECORD { return }
+    let found = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, size, mut found)?
+    let header = std.bytes.Bytes.with_capacity(RECORD)
+    encode_file_header(mut header)
+    let same = std.bytes.common_prefix_len(found, header)
+    if same == RECORD || !is_zero(found.view_range(same, found.len())) { return }
+    let _ = std.sys.Fs.write_at(file, 0, header)?
+    std.sys.Fs.sync(file, .Stable)?
+    // The file's name must survive power loss too.
+    let dir = std.path.parent(path) ?? ""
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+priv struct Replay {
+    state: State
+    end: u64
+    sequence: u64
+    checksum: u64
+}
+
+/// Rebuilds the state from the log. `end` is where the last good frame ends.
+priv fn replay(file: std.os.Fd, expected: u64) -> Replay needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_fd(file)?
+    let result = try replay_bytes(map.view_of(), expected)
+    map.close() catch { std.os.Errno { code } => fail std.sys.IoError { path: "", kind: .Other { code } } }
+    result?
+}
+
+priv fn replay_bytes(file: [u8], expected: u64) -> Replay fails { Error } {
+    let .Some(checksum) = decode_file_header(file) else { fail Error.NotALedger }
+    let log = Replay { state: State.new(), end: RECORD, sequence: 0, checksum }
+    log.state.reserve(std.num.max(expected, file.len() / RECORD))
+    let accounts: Vec<Account> = []
+    let transfers: Vec<Transfer> = []
+    while log.end < file.len() {
+        let at = log.end
+        let tail = file[at..]
+        if tail.len() < RECORD { break }
+        let .Some(header) = decode_frame_header(tail[0..RECORD], log.checksum, log.sequence) else {
+            if is_torn(tail, at, .None) { break }
+            fail Error.Corrupt { offset: at }
+        }
+        let len = RECORD + header.count * RECORD
+        if tail.len() < len || std.hash.xxh64(tail[RECORD..len], log.checksum) != header.body_checksum {
+            if is_torn(tail, at, .Some(len)) { break }
+            fail Error.Corrupt { offset: at }
+        }
+        let steps = std.num.max<u64>(header.count, 1)
+        if header.timestamp > MAX_TIMESTAMP || header.timestamp < log.state.last_timestamp() + steps { fail Error.Corrupt { offset: at } }
+        let body = tail[RECORD..len]
+        match header.kind {
+            .Accounts => {
+                accounts.clear()
+                for i in 0..header.count { accounts.push(decode_account(body[i * RECORD..(i + 1) * RECORD])) }
+                let _ = log.state.create_accounts(accounts, header.timestamp)
+            }
+            .Transfers => {
+                transfers.clear()
+                for i in 0..header.count { transfers.push(decode_transfer(body[i * RECORD..(i + 1) * RECORD])) }
+                let _ = log.state.create_transfers(transfers, header.timestamp)
+            }
+            .Expire => log.state.expire_at(header.timestamp)
+        }
+        log.checksum = std.bytes.load_u64_le(tail, RECORD - 8)
+        log.sequence += 1
+        log.end += len
+    }
+    move log
+}

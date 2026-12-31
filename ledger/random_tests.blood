@@ -1,0 +1,129 @@
+/// Random batches, checked against a second ledger that takes a simpler path to the same state.
+namespace ledger
+
+priv const ACCOUNTS: u64 = 6
+
+/// Even accounts may not overdraw, so some transfers fail for lack of money.
+priv fn random_accounts() -> Vec<Account> {
+    let accounts: Vec<Account> = []
+    for i in 1..=ACCOUNTS {
+        accounts.push(Account { id: u128(i), ledger: 1, code: 1, flags: AccountFlags { debits_must_not_exceed_credits: i % 2 == 0 } })
+    }
+    accounts
+}
+
+/// Mostly valid transfers over few accounts and ids, so that duplicates, posts, voids, closings
+/// and broken chains all come up often.
+priv fn random_transfer(mut random: std.Tape, next_id: u64) -> Transfer {
+    let fresh = random.pick(10) != 0
+    let id = u128(if fresh { next_id } else { random.pick(next_id) + 1 })
+    let linked = random.pick(4) == 0
+    let kind = random.pick(10)
+    if kind < 3 {
+        let post = random.pick(2) == 0
+        let amount = if post && random.pick(2) == 0 { POST_ALL } else { u128(random.pick(20)) }
+        return Transfer {
+            id
+            pending_id: u128(random.pick(next_id) + 1)
+            amount: if post { amount } else { uint.U128.ZERO }
+            flags: TransferFlags { linked, post_pending: post, void_pending: !post }
+        }
+    }
+    let pending = kind < 7
+    Transfer {
+        id
+        debit_account_id: u128(random.pick(ACCOUNTS) + 1)
+        credit_account_id: u128(random.pick(ACCOUNTS) + 1)
+        amount: u128(random.pick(50))
+        timeout: if pending && random.pick(2) == 0 { (random.pick(20) + 1).to_u32() } else { 0 }
+        ledger: 1
+        code: 1
+        flags: TransferFlags {
+            linked
+            pending
+            balancing_debit: random.pick(8) == 0
+            closing_debit: pending && random.pick(12) == 0
+        }
+    }
+}
+
+priv fn random_batch(mut random: std.Tape, mut next_id: u64) -> Vec<Transfer> {
+    let batch: Vec<Transfer> = []
+    for _ in 0..random.pick(12) + 1 {
+        batch.push(random_transfer(mut random, next_id))
+        next_id += 1
+    }
+    batch
+}
+
+/// Batches with broken chains must leave exactly what running only the created transfers, one at
+/// a time, leaves in a ledger that never rolls anything back.
+test "a batch leaves what its created transfers alone would leave" (seed: u64, mut random: std.Tape) {
+    let s = State.new()
+    let plain = State.new()
+    let _ = s.create_accounts(random_accounts(), 100)
+    let _ = plain.create_accounts(random_accounts(), 100)
+    let next_id: u64 = 1
+    let time: u64 = 1000
+    for _ in 0..60u64 {
+        let batch = random_batch(mut random, mut next_id)
+        time += (random.pick(5) + 1) * NS_PER_SECOND + 100
+        let results = s.create_transfers(batch, time)
+        assert results.len() == batch.len()
+        plain.expire_at(time - batch.len())
+        for i in 0..batch.len() {
+            if results[i].status == .Created {
+                let alone = Transfer { flags: TransferFlags { linked: false, ..batch[i].flags }, ..batch[i] }
+                assert plain.create_transfers([alone], results[i].timestamp)[0].status == .Created
+            }
+        }
+        assert s.accounts() == plain.accounts()
+        assert s.transfer_count() == plain.transfer_count()
+        assert s.audit() && plain.audit()
+        for id in 1..=ACCOUNTS { assert ids(s.account_transfers(u128(id), 1000)) == ids(plain.account_transfers(u128(id), 1000)) }
+        for a in s.accounts() {
+            if a.flags.debits_must_not_exceed_credits { assert !a.debits_posted.wrapping_add(a.debits_pending).gt(a.credits_posted) }
+        }
+    }
+}
+
+test "reopening a ledger gives back the same state" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let before = write_random(mut random)?
+        let db = open("/bank.ledger")?
+        defer close(move db)?
+        assert summary(db.state()) == before
+        assert before.accounts.len() == ACCOUNTS && db.state().audit()
+    }
+}
+
+/// Everything a caller can read out of a ledger.
+@derive(Eq, Show)
+priv struct Summary {
+    accounts: Vec<Account>
+    transfers: Vec<Option<Transfer>>
+    statuses: Vec<Option<PendingStatus>>
+    last_timestamp: u64
+}
+
+priv fn summary(s: State) -> Summary {
+    Summary {
+        accounts: s.accounts()
+        transfers: Vec.from_fn(400) { i => s.transfer(u128(i)) }
+        statuses: Vec.from_fn(400) { i => s.pending_status(u128(i)) }
+        last_timestamp: s.last_timestamp()
+    }
+}
+
+priv fn write_random(mut random: std.Tape) -> Summary needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let db = open("/bank.ledger")?
+    defer close(move db)?
+    let _ = db.create_accounts(random_accounts())?
+    let next_id: u64 = 1
+    for _ in 0..30u64 {
+        let _ = db.create_transfers(random_batch(mut random, mut next_id))?
+        if random.pick(4) == 0 { db.expire_pending()? }
+    }
+    summary(db.state())
+}

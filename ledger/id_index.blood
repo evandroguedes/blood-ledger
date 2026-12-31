@@ -1,0 +1,91 @@
+/// A hash index from 128-bit ids to row numbers. It holds no ids itself: the caller confirms a
+/// candidate row by comparing the id stored there, so each entry costs 8 bytes.
+///
+/// Open addressing with linear probing. A slot is zero when empty, else the id's 32-bit tag in the
+/// high half and `row + 1` in the low half. The tag's top bits pick the home slot, so growing the
+/// table never has to look at an id.
+namespace ledger
+
+priv const MIN_SLOTS: u64 = 1024
+
+priv struct IdIndex {
+    slots: Vec<u64>
+    len: u64
+    /// `32 - log2(slots.len())`: how far to shift a tag to get its home slot.
+    shift: u64
+}
+
+priv fn index_new() -> IdIndex {
+    IdIndex { slots: Vec.filled(MIN_SLOTS, 0), len: 0, shift: 22 }
+}
+
+@inline
+priv fn tag_of(id: uint.U128) -> u64 {
+    let (hi, lo) = id.split()
+    std.hash.mix64(lo ^ std.hash.mix64(hi ^ 0x9e37_79b9_7f4a_7c15)) >> 32
+}
+
+/// The row for `id`, where `matches(row)` says whether that row really holds the id.
+@inline
+priv fn index_find(index: IdIndex, id: uint.U128, matches: |u64| -> bool) -> Option<u64> {
+    let tag = tag_of(id)
+    let mask = index.slots.len() - 1
+    let at = tag >> index.shift
+    loop () {
+        let slot = index.slots[at]
+        if slot == 0 { return .None }
+        if slot >> 32 == tag {
+            let row = (slot & 0xffff_ffff) - 1
+            if matches(row) { return .Some(row) }
+        }
+        at = (at + 1) & mask
+        continue()
+    }
+}
+
+/// The slot where the search for `id` starts.
+@inline
+priv fn index_home(index: IdIndex, id: uint.U128) -> u64 { index.slots[tag_of(id) >> index.shift] }
+
+/// Makes room for `more` entries, so that inserting them never rehashes.
+priv fn index_reserve(mut index: IdIndex, more: u64) {
+    let want = (index.len + more) * 2
+    let size = index.slots.len()
+    if want <= size { return }
+    let shift = index.shift
+    while size < want {
+        size *= 2
+        shift -= 1
+    }
+    let old = std.mem.replace(mut index.slots, Vec.filled(size, 0))
+    index.shift = shift
+    for slot in old {
+        if slot != 0 { place(mut index.slots, slot, shift) }
+    }
+}
+
+@inline
+priv fn place(mut slots: Vec<u64>, slot: u64, shift: u64) {
+    let mask = slots.len() - 1
+    let at = (slot >> 32) >> shift
+    while slots[at] != 0 { at = (at + 1) & mask }
+    slots[at] = slot
+}
+
+/// Adds an id that is not in the index yet. Call `index_reserve` first.
+@inline
+priv fn index_insert(mut index: IdIndex, id: uint.U128, row: u64) {
+    place(mut index.slots, (tag_of(id) << 32) | (row + 1), index.shift)
+    index.len += 1
+}
+
+/// Takes back the newest entry. Only the newest may go, because clearing an older slot would cut
+/// the probe path of an entry that was placed after it.
+priv fn index_remove_newest(mut index: IdIndex, id: uint.U128, row: u64) {
+    let want = (tag_of(id) << 32) | (row + 1)
+    let mask = index.slots.len() - 1
+    let at = (want >> 32) >> index.shift
+    while index.slots[at] != want { at = (at + 1) & mask }
+    index.slots[at] = 0
+    index.len -= 1
+}

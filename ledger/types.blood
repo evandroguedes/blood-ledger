@@ -1,0 +1,202 @@
+/// The records you send and get back. Names and rules follow TigerBeetle.
+namespace ledger
+
+/// The most accounts or transfers one call may create.
+pub const MAX_BATCH: u64 = 8190
+
+/// A 128-bit id or amount from a `u64`. For wider values see `uint.U128.parse` and `from_halves`.
+@inline
+pub fn u128(n: u64) -> uint.U128 { uint.U128.from_u64(n) }
+
+/// Posts the whole pending amount: use it as the `amount` of a `post_pending` transfer.
+pub const POST_ALL: uint.U128 = uint.U128.MAX
+
+@derive(Copy, Eq, Show)
+pub struct AccountFlags {
+    /// Succeeds or fails together with the next account in the batch.
+    pub linked: bool = false
+    /// Refuses transfers that would take debits past posted credits (a customer balance).
+    pub debits_must_not_exceed_credits: bool = false
+    /// Refuses transfers that would take credits past posted debits (an asset).
+    pub credits_must_not_exceed_debits: bool = false
+    /// Refuses every transfer except voiding a pending one.
+    pub closed: bool = false
+}
+
+/// One account. Balances start at zero and only transfers change them.
+@derive(Copy, Eq, Show)
+pub struct Account {
+    /// Your unique id. Not zero and not `uint.U128.MAX`.
+    pub id: uint.U128
+    pub debits_pending: uint.U128 = uint.U128.ZERO
+    pub debits_posted: uint.U128 = uint.U128.ZERO
+    pub credits_pending: uint.U128 = uint.U128.ZERO
+    pub credits_posted: uint.U128 = uint.U128.ZERO
+    /// Yours to use, for example to point at a customer record.
+    pub user_data_128: uint.U128 = uint.U128.ZERO
+    pub user_data_64: u64 = 0
+    pub user_data_32: u32 = 0
+    /// The currency or asset. Transfers only move money between accounts of one ledger.
+    pub ledger: u32
+    /// Your chart-of-accounts code.
+    pub code: u16
+    pub flags: AccountFlags = AccountFlags {}
+    /// When it was created, in nanoseconds since 1970. Set by the ledger: send zero.
+    pub timestamp: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct TransferFlags {
+    /// Succeeds or fails together with the next transfer in the batch.
+    pub linked: bool = false
+    /// Reserves the amount until it is posted, voided or times out.
+    pub pending: bool = false
+    /// Posts the pending transfer named by `pending_id`, in full or in part.
+    pub post_pending: bool = false
+    /// Cancels the pending transfer named by `pending_id`.
+    pub void_pending: bool = false
+    /// Moves at most `amount`, stopping where the debit account's debits would pass its credits.
+    pub balancing_debit: bool = false
+    /// Moves at most `amount`, stopping where the credit account's credits would pass its debits.
+    pub balancing_credit: bool = false
+    /// Closes the debit account. Needs `pending`; voiding the transfer reopens the account.
+    pub closing_debit: bool = false
+    /// Closes the credit account. Needs `pending`; voiding the transfer reopens the account.
+    pub closing_credit: bool = false
+}
+
+/// One movement of `amount` from the debit account to the credit account. Never changes once made.
+@derive(Copy, Eq, Show)
+pub struct Transfer {
+    /// Your unique id. Sending the same transfer twice answers `Exists` and moves nothing.
+    pub id: uint.U128
+    pub debit_account_id: uint.U128 = uint.U128.ZERO
+    pub credit_account_id: uint.U128 = uint.U128.ZERO
+    pub amount: uint.U128 = uint.U128.ZERO
+    /// The transfer that `post_pending` or `void_pending` acts on.
+    pub pending_id: uint.U128 = uint.U128.ZERO
+    pub user_data_128: uint.U128 = uint.U128.ZERO
+    pub user_data_64: u64 = 0
+    pub user_data_32: u32 = 0
+    /// Seconds until a pending transfer expires. Zero means never.
+    pub timeout: u32 = 0
+    pub ledger: u32 = 0
+    /// Your code for why the money moved.
+    pub code: u16 = 0
+    pub flags: TransferFlags = TransferFlags {}
+    /// When it was created, in nanoseconds since 1970. Set by the ledger: send zero.
+    pub timestamp: u64 = 0
+}
+
+/// Where a two-phase transfer stands. `None` is a transfer that was never pending.
+@derive(Copy, Eq, Show)
+pub enum PendingStatus {
+    None
+    Pending
+    Posted
+    Voided
+    Expired
+}
+
+/// What happened to one account of a batch. When several apply, the earliest listed wins,
+/// except that an id that already exists is reported before the checks on other fields.
+@derive(Copy, Eq, Show)
+pub enum AccountStatus {
+    Created
+    LinkedEventFailed
+    LinkedEventChainOpen
+    TimestampMustBeZero
+    IdMustNotBeZero
+    IdMustNotBeIntMax
+    ExistsWithDifferentFlags
+    ExistsWithDifferentUserData128
+    ExistsWithDifferentUserData64
+    ExistsWithDifferentUserData32
+    ExistsWithDifferentLedger
+    ExistsWithDifferentCode
+    Exists
+    FlagsAreMutuallyExclusive
+    DebitsPendingMustBeZero
+    DebitsPostedMustBeZero
+    CreditsPendingMustBeZero
+    CreditsPostedMustBeZero
+    LedgerMustNotBeZero
+    CodeMustNotBeZero
+}
+
+/// What happened to one transfer of a batch.
+@derive(Copy, Eq, Show)
+pub enum TransferStatus {
+    Created
+    LinkedEventFailed
+    LinkedEventChainOpen
+    TimestampMustBeZero
+    IdMustNotBeZero
+    IdMustNotBeIntMax
+    ExistsWithDifferentFlags
+    ExistsWithDifferentPendingId
+    ExistsWithDifferentTimeout
+    ExistsWithDifferentDebitAccountId
+    ExistsWithDifferentCreditAccountId
+    ExistsWithDifferentAmount
+    ExistsWithDifferentUserData128
+    ExistsWithDifferentUserData64
+    ExistsWithDifferentUserData32
+    ExistsWithDifferentLedger
+    ExistsWithDifferentCode
+    Exists
+    /// This id failed before for a reason that could change, such as a low balance. Retry with a
+    /// new id, so that a late duplicate can never succeed after you were told it failed.
+    IdAlreadyFailed
+    FlagsAreMutuallyExclusive
+    DebitAccountIdMustNotBeZero
+    DebitAccountIdMustNotBeIntMax
+    CreditAccountIdMustNotBeZero
+    CreditAccountIdMustNotBeIntMax
+    AccountsMustBeDifferent
+    PendingIdMustBeZero
+    PendingIdMustNotBeZero
+    PendingIdMustNotBeIntMax
+    PendingIdMustBeDifferent
+    TimeoutReservedForPendingTransfer
+    ClosingTransferMustBePending
+    LedgerMustNotBeZero
+    CodeMustNotBeZero
+    DebitAccountNotFound
+    CreditAccountNotFound
+    AccountsMustHaveTheSameLedger
+    TransferMustHaveTheSameLedgerAsAccounts
+    PendingTransferNotFound
+    PendingTransferNotPending
+    PendingTransferHasDifferentDebitAccountId
+    PendingTransferHasDifferentCreditAccountId
+    PendingTransferHasDifferentLedger
+    PendingTransferHasDifferentCode
+    ExceedsPendingTransferAmount
+    PendingTransferHasDifferentAmount
+    PendingTransferAlreadyPosted
+    PendingTransferAlreadyVoided
+    PendingTransferExpired
+    DebitAccountAlreadyClosed
+    CreditAccountAlreadyClosed
+    OverflowsDebitsPending
+    OverflowsCreditsPending
+    OverflowsDebitsPosted
+    OverflowsCreditsPosted
+    OverflowsDebits
+    OverflowsCredits
+    OverflowsTimeout
+    /// The debit account's debits would pass its credits: not enough money.
+    ExceedsCredits
+    /// The credit account's credits would pass its debits.
+    ExceedsDebits
+}
+
+/// Whether the same transfer could succeed later, once the accounts change. The ledger remembers
+/// the ids of these failures and answers `IdAlreadyFailed` from then on.
+pub fn TransferStatus.is_transient(status: TransferStatus) -> bool {
+    match status {
+        .DebitAccountNotFound | .CreditAccountNotFound | .PendingTransferNotFound | .ExceedsCredits | .ExceedsDebits | .DebitAccountAlreadyClosed | .CreditAccountAlreadyClosed => true
+        _ => false
+    }
+}

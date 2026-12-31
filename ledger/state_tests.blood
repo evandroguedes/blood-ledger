@@ -1,0 +1,272 @@
+/// The accounting rules, checked on `State` alone.
+namespace ledger
+
+priv const CASH: uint.U128 = uint.U128.from_u64(1)
+priv const ALICE: uint.U128 = uint.U128.from_u64(2)
+priv const BOB: uint.U128 = uint.U128.from_u64(3)
+
+/// The bank's cash, and two customers who cannot overdraw.
+priv fn bank() -> State {
+    let s = State.new()
+    let customer = AccountFlags { debits_must_not_exceed_credits: true }
+    let made = s.create_accounts([
+        Account { id: CASH, ledger: 1, code: 1 }
+        Account { id: ALICE, ledger: 1, code: 2, flags: customer }
+        Account { id: BOB, ledger: 1, code: 2, flags: customer }
+    ], 10)
+    assert made.all { r => r.status == .Created }
+    s
+}
+
+priv fn pay(id: u64, from: uint.U128, to: uint.U128, amount: u64) -> Transfer {
+    Transfer { id: u128(id), debit_account_id: from, credit_account_id: to, amount: u128(amount), ledger: 1, code: 1 }
+}
+
+/// Runs one batch and answers the statuses.
+priv fn run(mut s: State, batch: [Transfer]) -> Vec<TransferStatus> {
+    let results = s.create_transfers(batch, s.last_timestamp() + batch.len())
+    results.map { r => r.status }
+}
+
+priv fn run_one(mut s: State, t: Transfer) -> TransferStatus { run(mut s, [t])[0] }
+
+/// (debits pending, debits posted, credits pending, credits posted)
+priv fn balance(s: State, id: uint.U128) -> (u64, u64, u64, u64) {
+    let .Some(a) = s.account(id) else { return (9, 9, 9, 9) }
+    (a.debits_pending.low_u64(), a.debits_posted.low_u64(), a.credits_pending.low_u64(), a.credits_posted.low_u64())
+}
+
+test "a transfer debits one account and credits the other" {
+    let s = bank()
+    assert run_one(mut s, pay(1, CASH, ALICE, 100)) == .Created
+    assert balance(s, CASH) == (0, 100, 0, 0)
+    assert balance(s, ALICE) == (0, 0, 0, 100)
+    assert s.audit()
+}
+
+test "a customer cannot spend more than they have, and the failed id stays failed" {
+    let s = bank()
+    assert run_one(mut s, pay(1, CASH, ALICE, 100)) == .Created
+    assert run_one(mut s, pay(2, ALICE, BOB, 101)) == .ExceedsCredits
+    assert run_one(mut s, pay(3, CASH, ALICE, 100)) == .Created
+    assert run_one(mut s, pay(2, ALICE, BOB, 101)) == .IdAlreadyFailed
+    assert s.transfer(u128(2)) is .None
+    assert run_one(mut s, pay(4, ALICE, BOB, 101)) == .Created
+    assert s.audit()
+}
+
+test "resending a transfer moves nothing and says what differs" {
+    let s = bank()
+    let t = pay(1, CASH, ALICE, 100)
+    assert run_one(mut s, t) == .Created
+    let again = s.create_transfers([t], 1000)
+    assert again[0].status == .Exists && again[0].timestamp == 11
+    assert run_one(mut s, Transfer { amount: u128(5), ..t }) == .ExistsWithDifferentAmount
+    assert run_one(mut s, Transfer { credit_account_id: BOB, ..t }) == .ExistsWithDifferentCreditAccountId
+    assert run_one(mut s, Transfer { code: 9, ..t }) == .ExistsWithDifferentCode
+    assert balance(s, ALICE) == (0, 0, 0, 100)
+}
+
+test "accounts are checked, and resending one is safe" {
+    let s = bank()
+    let a = Account { id: u128(9), ledger: 1, code: 1 }
+    let both = AccountFlags { debits_must_not_exceed_credits: true, credits_must_not_exceed_debits: true }
+    let got = s.create_accounts([
+        a
+        a
+        Account { code: 2, ..a }
+        Account { id: uint.U128.ZERO, ..a }
+        Account { id: uint.U128.MAX, ..a }
+        Account { id: u128(10), ledger: 0, code: 1 }
+        Account { id: u128(11), ledger: 1, code: 0 }
+        Account { id: u128(12), ledger: 1, code: 1, flags: both }
+        Account { id: u128(13), ledger: 1, code: 1, debits_posted: u128(1) }
+        Account { id: u128(14), ledger: 1, code: 1, timestamp: 5 }
+    ], 100).map { r => r.status }
+    assert got == [
+        AccountStatus.Created, .Exists, .ExistsWithDifferentCode, .IdMustNotBeZero, .IdMustNotBeIntMax, .LedgerMustNotBeZero,
+        .CodeMustNotBeZero, .FlagsAreMutuallyExclusive, .DebitsPostedMustBeZero, .TimestampMustBeZero,
+    ]
+    assert s.account_count() == 4
+}
+
+test "bad transfers are refused with the reason" {
+    let s = bank()
+    let _ = s.create_accounts([Account { id: u128(7), ledger: 2, code: 1 }], 20)
+    let t = pay(1, CASH, ALICE, 1)
+    let got = run(mut s, [
+        Transfer { id: uint.U128.ZERO, ..t }
+        Transfer { id: uint.U128.MAX, ..t }
+        Transfer { timestamp: 1, ..t }
+        Transfer { debit_account_id: uint.U128.ZERO, ..t }
+        Transfer { credit_account_id: uint.U128.ZERO, ..t }
+        Transfer { credit_account_id: CASH, ..t }
+        Transfer { pending_id: u128(5), ..t }
+        Transfer { timeout: 1, ..t }
+        Transfer { flags: TransferFlags { closing_debit: true }, ..t }
+        Transfer { ledger: 0, ..t }
+        Transfer { code: 0, ..t }
+        Transfer { credit_account_id: u128(7), ..t }
+        Transfer { ledger: 2, ..t }
+    ])
+    assert got == [
+        TransferStatus.IdMustNotBeZero, .IdMustNotBeIntMax, .TimestampMustBeZero, .DebitAccountIdMustNotBeZero,
+        .CreditAccountIdMustNotBeZero, .AccountsMustBeDifferent, .PendingIdMustBeZero, .TimeoutReservedForPendingTransfer,
+        .ClosingTransferMustBePending, .LedgerMustNotBeZero, .CodeMustNotBeZero, .AccountsMustHaveTheSameLedger,
+        .TransferMustHaveTheSameLedgerAsAccounts,
+    ]
+    assert run_one(mut s, Transfer { id: u128(2), debit_account_id: u128(99), ..t }) == .DebitAccountNotFound
+    assert run_one(mut s, Transfer { id: u128(3), credit_account_id: u128(99), ..t }) == .CreditAccountNotFound
+    assert s.transfer_count() == 0
+}
+
+test "a pending transfer reserves money, then posts in part" {
+    let s = bank()
+    let hold = Transfer { flags: TransferFlags { pending: true }, ..pay(2, ALICE, BOB, 80) }
+    assert run(mut s, [pay(1, CASH, ALICE, 100), hold]) == [TransferStatus.Created, .Created]
+    assert balance(s, ALICE) == (80, 0, 0, 100)
+    assert run_one(mut s, pay(3, ALICE, BOB, 21)) == .ExceedsCredits
+    let post = Transfer { id: u128(4), pending_id: u128(2), amount: u128(30), flags: TransferFlags { post_pending: true } }
+    assert run_one(mut s, Transfer { amount: u128(81), ..post }) == .ExceedsPendingTransferAmount
+    assert run_one(mut s, post) == .Created
+    assert run_one(mut s, post) == .Exists
+    assert run_one(mut s, Transfer { id: u128(5), ..post }) == .PendingTransferAlreadyPosted
+    assert balance(s, ALICE) == (0, 30, 0, 100)
+    assert balance(s, BOB) == (0, 0, 0, 30)
+    assert s.pending_status(u128(2)) == .Some(PendingStatus.Posted)
+    assert s.audit()
+}
+
+test "POST_ALL posts the whole amount, and voiding gives it back" {
+    let s = bank()
+    let hold = Transfer { flags: TransferFlags { pending: true }, user_data_64: 7, ..pay(2, CASH, BOB, 80) }
+    let _ = run(mut s, [hold, Transfer { id: u128(3), ..hold }])
+    let post = Transfer { id: u128(4), pending_id: u128(2), amount: POST_ALL, flags: TransferFlags { post_pending: true } }
+    let void = Transfer { id: u128(5), pending_id: u128(3), flags: TransferFlags { void_pending: true } }
+    assert run(mut s, [post, void, post, void]) == [TransferStatus.Created, .Created, .Exists, .Exists]
+    assert balance(s, BOB) == (0, 0, 0, 80)
+    assert s.pending_status(u128(3)) == .Some(PendingStatus.Voided)
+    let .Some(made) = s.transfer(u128(4)) else { assert false; return }
+    assert made.amount == u128(80) && made.user_data_64 == 7 && made.code == 1
+    assert s.audit()
+}
+
+test "a pending transfer expires and gives the money back" {
+    let s = bank()
+    let hold = Transfer { flags: TransferFlags { pending: true }, timeout: 2, ..pay(1, CASH, ALICE, 5) }
+    let made = s.create_transfers([hold], 1000)[0].timestamp
+    let due = made + 2 * NS_PER_SECOND
+    assert !s.has_expired(due - 1) && s.has_expired(due)
+    let post = Transfer { id: u128(2), pending_id: u128(1), amount: POST_ALL, flags: TransferFlags { post_pending: true } }
+    let late = s.create_transfers([post], due)
+    assert late[0].status == .PendingTransferExpired
+    assert balance(s, ALICE) == (0, 0, 0, 0)
+    assert s.pending_status(u128(1)) == .Some(PendingStatus.Expired)
+    assert s.audit()
+}
+
+test "a linked chain succeeds or fails as one" {
+    let s = bank()
+    let linked = TransferFlags { linked: true }
+    let got = run(mut s, [
+        pay(1, CASH, ALICE, 10)
+        Transfer { flags: linked, ..pay(2, CASH, ALICE, 5) }
+        Transfer { flags: linked, ..pay(3, ALICE, BOB, 99) }
+        pay(4, CASH, BOB, 1)
+        Transfer { flags: linked, ..pay(5, ALICE, BOB, 4) }
+        pay(6, BOB, CASH, 4)
+        Transfer { flags: linked, ..pay(7, CASH, BOB, 1) }
+    ])
+    assert got == [
+        TransferStatus.Created, .LinkedEventFailed, .ExceedsCredits, .LinkedEventFailed, .Created, .Created, .LinkedEventChainOpen,
+    ]
+    assert balance(s, ALICE) == (0, 4, 0, 10)
+    assert balance(s, BOB) == (0, 4, 0, 4)
+    // A rolled-back id is free again; the one that broke the chain is not.
+    assert run(mut s, [pay(2, CASH, ALICE, 1), pay(3, CASH, ALICE, 1)]) == [TransferStatus.Created, .IdAlreadyFailed]
+    assert s.audit()
+}
+
+test "a linked chain of accounts rolls back too" {
+    let s = State.new()
+    let a = Account { id: u128(1), ledger: 1, code: 1, flags: AccountFlags { linked: true } }
+    let got = s.create_accounts([a, Account { id: u128(2), ledger: 0, code: 1 }], 2).map { r => r.status }
+    assert got == [AccountStatus.LinkedEventFailed, .LedgerMustNotBeZero]
+    assert s.account_count() == 0 && s.account(u128(1)) is .None
+}
+
+test "rolling back a post or a void restores the pending transfer" {
+    let s = bank()
+    let hold = Transfer { flags: TransferFlags { pending: true, closing_credit: true }, ..pay(1, CASH, ALICE, 8) }
+    let plain = Transfer { flags: TransferFlags { pending: true }, ..pay(2, CASH, BOB, 9) }
+    assert run(mut s, [hold, plain]) == [TransferStatus.Created, .Created]
+    let before = s.accounts()
+    let got = run(mut s, [
+        Transfer { id: u128(3), pending_id: u128(1), flags: TransferFlags { void_pending: true, linked: true } }
+        Transfer { id: u128(4), pending_id: u128(2), amount: u128(3), flags: TransferFlags { post_pending: true, linked: true } }
+        pay(5, CASH, CASH, 1)
+    ])
+    assert got == [TransferStatus.LinkedEventFailed, .LinkedEventFailed, .AccountsMustBeDifferent]
+    assert s.accounts() == before
+    assert s.pending_status(u128(1)) == .Some(PendingStatus.Pending)
+    assert s.pending_status(u128(2)) == .Some(PendingStatus.Pending)
+    assert s.audit()
+}
+
+test "a closed account refuses transfers until the closing transfer is voided" {
+    let s = bank()
+    let close = Transfer { flags: TransferFlags { pending: true, closing_credit: true }, ..pay(1, CASH, ALICE, 0) }
+    assert run_one(mut s, close) == .Created
+    assert run_one(mut s, pay(2, CASH, ALICE, 1)) == .CreditAccountAlreadyClosed
+    let void = Transfer { id: u128(3), pending_id: u128(1), flags: TransferFlags { void_pending: true } }
+    assert run_one(mut s, void) == .Created
+    assert run_one(mut s, pay(4, CASH, ALICE, 1)) == .Created
+}
+
+test "a balancing transfer moves what is there" {
+    let s = bank()
+    let sweep = Transfer { flags: TransferFlags { balancing_debit: true }, ..pay(2, ALICE, BOB, 1000) }
+    assert run(mut s, [pay(1, CASH, ALICE, 70), sweep, sweep]) == [TransferStatus.Created, .Created, .Exists]
+    assert balance(s, ALICE) == (0, 70, 0, 70)
+    assert balance(s, BOB) == (0, 0, 0, 70)
+}
+
+test "balances never overflow" {
+    let s = bank()
+    let most = Transfer { amount: uint.U128.MAX, ..pay(1, CASH, ALICE, 0) }
+    assert run_one(mut s, most) == .Created
+    assert run_one(mut s, pay(2, CASH, BOB, 1)) == .OverflowsDebitsPosted
+    let hold = Transfer { flags: TransferFlags { pending: true }, ..pay(3, CASH, BOB, 1) }
+    assert run_one(mut s, hold) == .OverflowsDebitsPosted
+    let far = Transfer { flags: TransferFlags { pending: true }, timeout: std.u32.MAX, ..pay(4, ALICE, BOB, 1) }
+    assert s.create_transfers([far], MAX_TIMESTAMP - 5)[0].status == .OverflowsTimeout
+    assert s.audit()
+}
+
+test "an account's transfers come newest first, a page at a time" {
+    let s = bank()
+    for i in 1..=5u64 { assert run_one(mut s, pay(i, CASH, if i == 3 { BOB } else { ALICE }, i)) == .Created }
+    assert ids(s.account_transfers(CASH, 10)) == [5, 4, 3, 2, 1]
+    let page = s.account_transfers(ALICE, 2)
+    assert ids(page) == [5, 4]
+    assert ids(s.account_transfers(ALICE, 2, page[1].timestamp)) == [2, 1]
+    // A cursor that is not one of the account's own transfers works as well.
+    let .Some(other) = s.transfer(u128(3)) else { assert false; return }
+    assert ids(s.account_transfers(ALICE, 9, other.timestamp)) == [2, 1]
+    assert s.account_transfers(u128(404), 9).len() == 0
+}
+
+priv fn ids(ts: Vec<Transfer>) -> Vec<u64> { ts.map { t => t.id.low_u64() } }
+
+test "the id index survives growth and newest-first removal" {
+    let index = index_new()
+    let ids: Vec<uint.U128> = []
+    for i in 0..5000u64 { ids.push(uint.U128.from_halves(i * 7, i)) }
+    for i in 0..5000u64 {
+        index_reserve(mut index, 1)
+        index_insert(mut index, ids[i], i)
+    }
+    for i in 0..5000u64 { assert index_find(index, ids[i]) { row => ids[row] == ids[i] } == .Some(i) }
+    for i in 0..2000u64 { index_remove_newest(mut index, ids[4999 - i], 4999 - i) }
+    for i in 0..5000u64 { assert (index_find(index, ids[i]) { row => ids[row] == ids[i] } is .Some) == (i < 3000) }
+}
