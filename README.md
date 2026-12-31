@@ -161,6 +161,8 @@ leader is killed, a cluster confirms transfers again 1.1 to 1.9 seconds later, w
 This machine's disk syncs in about 0.1 ms. On a slower disk, small batches take longer. Try yours with
 `./blood-ledger bench new-directory`.
 
+[Compared with TigerBeetle](docs/benchmark-tigerbeetle.md) has both on one machine, and what is not equal between them.
+
 Batch your transfers: one sync covers the whole batch. When many clients send small requests at the same time, the
 server batches them for you.
 
