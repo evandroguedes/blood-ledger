@@ -300,8 +300,7 @@ priv fn apply_step(mut p: Pager, mut c: Checkpoint) -> bool needs { std.sys.Fs }
 priv fn copy_pages(mut p: Pager, pages: Vec<u64>, from: u64, end: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let bytes = std.mem.take(mut p.scratch)
     bytes.clear()
-    let i = file_index(p, CHECKPOINT_FILE)
-    let got = std.sys.Fs.read_at(p.files.view_linear()[i].fd, from * PAGE, (end - from) * PAGE, mut bytes)?
+    let got = file_read(p, CHECKPOINT_FILE, from * PAGE, (end - from) * PAGE, mut bytes)?
     let first = from
     for n in from..end {
         let at = (n - from) * PAGE
@@ -338,11 +337,10 @@ priv struct Loaded {
 
 /// Reads and checks `checkpoint`, which `p` has open as `CHECKPOINT_FILE`.
 priv fn checkpoint_load(p: Pager) -> Loaded needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let i = file_index(p, CHECKPOINT_FILE)
-    let size = std.sys.Fs.size(p.files.view_linear()[i].fd)?
+    let size = std.sys.Fs.size(p.files.view_linear()[file_index(p, CHECKPOINT_FILE)].fd)?
     if size < RECORD { fail Error.Corrupt { file: "checkpoint", offset: 0 } }
     let bytes = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(p.files.view_linear()[i].fd, size - RECORD, RECORD, mut bytes)?
+    let _ = file_read(p, CHECKPOINT_FILE, size - RECORD, RECORD, mut bytes)?
     let footer = bytes.view_of()
     if footer.len() < RECORD || std.bytes.load_u64_le(footer, RECORD - 8) != std.hash.xxh64(footer[0..RECORD - 8], 0) {
         fail Error.Corrupt { file: "checkpoint", offset: size - RECORD }
@@ -356,7 +354,7 @@ priv fn checkpoint_load(p: Pager) -> Loaded needs { std.sys.Fs } fails { Error, 
     let len = pages * 8 + runs * RUN_SIZE
     if list_at + len + RECORD != size { fail Error.Corrupt { file: "checkpoint", offset: list_at } }
     let list = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(p.files.view_linear()[i].fd, list_at, len, mut list)?
+    let _ = file_read(p, CHECKPOINT_FILE, list_at, len, mut list)?
     let view = list.view_of()
     if view.len() < len || std.hash.xxh64(view, 0) != fields[12] { fail Error.Corrupt { file: "checkpoint", offset: list_at } }
     let keys: Vec<u64> = []

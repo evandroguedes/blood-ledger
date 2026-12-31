@@ -126,7 +126,7 @@ priv fn file_remove(mut p: Pager, number: u64) needs { std.sys.Fs } fails { std.
 }
 
 priv fn file_sync(p: Pager, number: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.sync(p.files.view_linear()[file_index(p, number)].fd, .Stable)?
+    std.sys.Fs.sync(p.files.view_linear()[file_index(p, number)].fd, .Stable) catch { e => fail named(e, file_path(p, number)) }
 }
 
 /// Writes `bytes` and asks the operating system to start on them, so that a later sync finds
@@ -134,9 +134,17 @@ priv fn file_sync(p: Pager, number: u64) needs { std.sys.Fs } fails { std.sys.Io
 priv fn file_write(p: Pager, number: u64, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let i = file_index(p, number)
     let files = p.files.view_linear()
-    let _ = std.sys.Fs.write_at(files[i].fd, at, bytes)?
+    let _ = std.sys.Fs.write_at(files[i].fd, at, bytes) catch { e => fail named(e, file_path(p, number)) }
     start_writing(files[i].fd, at, bytes.len())
 }
+
+/// Appends up to `len` bytes to `into`, and answers how many there were.
+priv fn file_read(p: Pager, number: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_at(p.files.view_linear()[file_index(p, number)].fd, at, len, mut into) catch { e => fail named(e, file_path(p, number)) }
+}
+
+/// Reads and writes of an open file fail without saying which file it was.
+priv fn named(e: std.sys.IoError, move path: str) -> std.sys.IoError { .{ path, kind: e.kind } }
 
 /// On Linux this hint starts writing the range out without waiting for it. It is only a hint, so
 /// a system that refuses it loses nothing but time.
@@ -147,8 +155,7 @@ priv fn start_writing(fd: std.os.Fd, at: u64, len: u64) needs { std.sys.Fs } {
 /// Appends whole pages of a file to `into` and checks them.
 priv fn read_pages(p: Pager, number: u64, first: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let start = into.len()
-    let i = file_index(p, number)
-    let got = std.sys.Fs.read_at(p.files.view_linear()[i].fd, first * PAGE, count * PAGE, mut into)?
+    let got = file_read(p, number, first * PAGE, count * PAGE, mut into)?
     for n in 0..count {
         let at = start + n * PAGE
         if (n + 1) * PAGE > got || !page_is_good(into.view_range(at, at + PAGE), page_key(number, first + n)) {
@@ -161,8 +168,7 @@ priv fn read_pages(p: Pager, number: u64, first: u64, count: u64, mut into: std.
 /// memory or in the file, without changing what is in memory.
 priv fn read_current(p: Pager, number: u64, first: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let start = into.len()
-    let i = file_index(p, number)
-    let got = std.sys.Fs.read_at(p.files.view_linear()[i].fd, first * PAGE, count * PAGE, mut into)?
+    let got = file_read(p, number, first * PAGE, count * PAGE, mut into)?
     into.resize(start + count * PAGE, 0)
     for n in 0..count {
         let at = start + n * PAGE

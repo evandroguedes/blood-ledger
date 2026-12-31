@@ -8,6 +8,16 @@ pub const MAX_BATCH: u64 = 8190
 @inline
 pub fn u128(n: u64) -> uint.U128 { uint.U128.from_u64(n) }
 
+/// A new unique id: the time in milliseconds, then 80 random bits. Use it for transfers, unless you
+/// have an id of your own. Ids made later are larger, and the ledger is fastest with ids that grow.
+///
+/// Keep the id with your payment before you send it, so that a retry uses the same one.
+pub fn new_id() -> uint.U128 needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let ms = std.num.max<i64>(std.time.wall_ns(), 0).to_u64() / 1_000_000
+    let random = std.sys.Random.bytes(10)?
+    uint.U128.from_halves((ms << 16) | std.bytes.load_u16_le(random, 8).to_u64(), std.bytes.load_u64_le(random, 0))
+}
+
 /// Posts the whole pending amount: use it as the `amount` of a `post_pending` transfer.
 pub const POST_ALL: uint.U128 = uint.U128.MAX
 
@@ -68,7 +78,7 @@ pub struct TransferFlags {
 /// One movement of `amount` from the debit account to the credit account. Never changes once made.
 @derive(Copy, Eq, Show)
 pub struct Transfer {
-    /// Your unique id. Sending the same transfer twice answers `Exists` and moves nothing.
+    /// Your unique id, see `new_id`. Sending the same transfer twice answers `Exists` and moves nothing.
     pub id: uint.U128
     pub debit_account_id: uint.U128 = uint.U128.ZERO
     pub credit_account_id: uint.U128 = uint.U128.ZERO

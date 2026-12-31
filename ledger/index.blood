@@ -201,15 +201,44 @@ priv fn overlapping(list: Vec<Run>, keys: Vec<Key>) -> Vec<u64> {
     picked
 }
 
-/// Looks for `keys[first..end]` in the runs. Each round tries every key that is still open, notes
-/// the pages it lacks, and loads them all together.
+/// A key that may be in a run: the filter did not rule it out, or is not in memory yet.
+@derive(Copy)
+priv struct Chance {
+    key: u32
+    run: u32
+}
+
+/// Looks for `keys[first..end]` in the runs. Each round tries every chance that is still open,
+/// notes the pages it lacks, and loads them all together.
 priv fn find_group(mut p: Pager, list: Vec<Run>, runs: Vec<u64>, keys: Vec<Key>, first: u64, end: u64, mut found: Vec<u64>)
     needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
-    let open: Vec<u64> = []
+    let open: Vec<Chance> = []
     let missing: Vec<u64> = []
-    for i in first..end {
-        if found[i] == NOT_FOUND && !probe_runs(p, list, runs, keys[i], mut found[i], mut missing) { open.push(i) }
+    let sieve: Vec<Hole> = []
+    for i in runs {
+        sieve.clear()
+        for n in first..end {
+            if found[n] != NOT_FOUND { continue }
+            match run_filter(p, list[i], keys[n]) {
+                .Outside => {}
+                .Missing { page } => {
+                    missing.push(page)
+                    open.push(Chance { key: n.to_u32(), run: i.to_u32() })
+                }
+                .At { frame, at, bit } => {
+                    p.flags[frame] |= USED
+                    sieve.push(Hole { key: n.to_u32(), bit: bit.to_u32(), at })
+                }
+            }
+        }
+        // Nearly all the time goes into waiting for memory here. No step depends on the one
+        // before it, so the processor waits for many of them at once.
+        for hole in sieve {
+            if (std.bytes.load_u64_le(p.frames.view_of(), hole.at) >> hole.bit.to_u64()) & 1 != 0 {
+                open.push(Chance { key: hole.key, run: i.to_u32() })
+            }
+        }
     }
     let rounds: u64 = 0
     while open.len() > 0 {
@@ -218,30 +247,18 @@ priv fn find_group(mut p: Pager, list: Vec<Run>, runs: Vec<u64>, keys: Vec<Key>,
         if rounds > 16 { fail Error.CacheTooSmall }
         page_load_all(mut p, mut missing)?
         missing.clear()
-        let still: Vec<u64> = []
-        for i in open {
-            if !probe_runs(p, list, runs, keys[i], mut found[i], mut missing) { still.push(i) }
+        let still: Vec<Chance> = []
+        for chance in open {
+            let n = chance.key.to_u64()
+            match run_probe(mut p, list[chance.run.to_u64()], keys[n]) {
+                .Absent => {}
+                .Found { value } => { found[n] = value }
+                .Missing { page } => {
+                    missing.push(page)
+                    still.push(chance)
+                }
+            }
         }
         open = move still
     }
-}
-
-/// Answers whether the search for `key` is over. Otherwise the pages it needs are in `missing`.
-@inline
-priv fn probe_runs(p: Pager, list: Vec<Run>, runs: Vec<u64>, key: Key, mut found: u64, mut missing: Vec<u64>) -> bool {
-    let over = true
-    for i in runs {
-        match run_probe(p, list[i], key) {
-            .Absent => {}
-            .Found { value } => {
-                found = value
-                return true
-            }
-            .Missing { page } => {
-                missing.push(page)
-                over = false
-            }
-        }
-    }
-    over
 }

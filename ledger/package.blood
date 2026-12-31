@@ -5,5 +5,5 @@ Package {
     name: "ledger"
     version: "0.2.0"
     deps: [Dep { name: "uint", source: .Blood }]
-    caps: [.Fs, .Clock]
+    caps: [.Fs, .Clock, .Random]
 }

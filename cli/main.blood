@@ -88,7 +88,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         0
     } catch {
         Failure { message } => report(message)
-        ledger.Error.NotALedger => report("this is not a ledger")
+        ledger.Error.NotALedger => report("this is not a ledger, or one of another version")
         ledger.Error.Locked => report("another program has this ledger open; if it is a server, use its address")
         ledger.Error.Corrupt { file, offset } => report("the ledger is damaged: file $file at byte $offset; nothing was changed")
         ledger.Error.BatchTooLarge => report("too many events in one batch")

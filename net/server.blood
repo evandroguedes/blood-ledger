@@ -10,6 +10,7 @@ namespace ledger_net
 
 pub const DEFAULT_PORT: u16 = 7171
 
+@derive(Copy)
 pub struct ServerOptions {
     /// Anyone who can connect can move money, so listen only where nobody else can.
     pub listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(DEFAULT_PORT)
@@ -502,7 +503,7 @@ priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
     }
 }
 
-priv fn run_read(mut s: Server, i: u64, header: Header) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+priv fn run_read(mut s: Server, i: u64, header: Header) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error } {
     let first = s.conns[i].done + HEADER
     let body = s.conns[i].inbox.view_range(first, first + header.len)
     let out = std.mem.take(mut s.conns[i].outbox)

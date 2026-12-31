@@ -4,8 +4,8 @@ Package {
     version: "0.2.0"
     entry: "blood_ledger.main"
     deps: [
-        Dep { name: "ledger", caps: [.Fs, .Clock] }
-        Dep { name: "ledger_net", caps: [.Fs, .Clock, .Net] }
+        Dep { name: "ledger", caps: [.Fs, .Clock, .Random] }
+        Dep { name: "ledger_net", caps: [.Fs, .Clock, .Net, .Random] }
         Dep { name: "uint", source: .Blood }
     ]
 }

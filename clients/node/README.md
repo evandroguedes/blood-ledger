@@ -1,0 +1,63 @@
+# Node.js client
+
+Talks to a [blood-ledger](../../README.md) server. It has no dependencies and needs Node.js 20.15 or newer.
+
+It isn't on npm. Copy `index.js` and `index.d.ts` into your project, or install this folder:
+
+```sh
+npm install ./blood-ledger/clients/node
+```
+
+```js
+import { Client, id } from 'blood-ledger-client'
+
+const client = new Client('127.0.0.1:7171')
+
+await client.createAccounts([
+  { id: 1, ledger: 840, code: 1 }, // the bank's cash
+  { id: 2, ledger: 840, code: 2, flags: { debitsMustNotExceedCredits: true } }, // Alice, who can't overdraw
+])
+
+const results = await client.createTransfers([
+  { id: id(), debitAccountId: 1, creditAccountId: 2, amount: 5000, ledger: 840, code: 1 }, // $50 in
+  { id: id(), debitAccountId: 2, creditAccountId: 1, amount: 8000, ledger: 840, code: 1 }, // $80 out
+])
+console.log(results.map((result) => result.status)) // [ 'Created', 'ExceedsCredits' ]
+
+const [alice] = await client.lookupAccounts([2])
+console.log(alice.creditsPosted - alice.debitsPosted) // 5000n
+client.close()
+```
+
+| Call | Answer |
+|---|---|
+| `createAccounts([...])`, `createTransfers([...])` | `{ status, timestamp }` for each, up to 8190 at once |
+| `lookupAccounts(ids)`, `lookupTransfers(ids)` | Those that exist |
+| `accountTransfers(id, { limit, before })` | An account's transfers, newest first |
+| `pendingStatuses(ids)` | `'Pending'`, `'Posted'`, `'Voided'`, `'Expired'`, `'None'`, or `undefined` for each |
+| `listAccounts({ limit, skip })` | Accounts, oldest first |
+| `stats()` | The server's totals |
+| `id()` | A new id |
+
+The [reference](../../docs/reference.md) has every field, flag and status, and the [recipes](../../docs/recipes.md)
+show how to do common things.
+
+## Good to know
+
+- **Ids, amounts and timestamps are `BigInt`** (`5000n`), because they can be larger than a JavaScript number holds. You
+  can pass ordinary whole numbers up to 2^53. `JSON.stringify` can't write a `BigInt`: use `String(amount)`.
+- **One client per process is enough.** It uses one connection, and calls can overlap: `Promise.all` over many calls is
+  fast, because the server puts them into one batch.
+- **When the connection breaks**, the client connects again and repeats what was not answered. A payment that went
+  through before the break then answers `Exists`. Treat `Created` and `Exists` the same.
+- **When there is no answer** for 30 seconds (`timeout` in the options), the call fails with a `LedgerError` whose
+  `status` is `NoAnswer`. The payment may or may not have happened: send the same transfer, with the same id, again.
+- **Other errors** have the server's reason as `status`, such as `DiskFailed`. A transfer that is refused is not an
+  error: look at each result's `status`.
+
+## Tests
+
+```sh
+blood build blood_ledger.main -o blood-ledger   # in the main folder
+cd clients/node && node --test
+```

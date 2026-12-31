@@ -171,7 +171,10 @@ test "a full or failing disk loses nothing that was confirmed" (seed: u64, mut r
             std.sim.Disk.faults(faults)
             confirmed = 0
             let unused: Vec<Noted> = []
-            live(life, mut confirmed, mut unused, false) catch { _ => {} }
+            live(life, mut confirmed, mut unused, false) catch {
+                std.sys.IoError { path, .. } => { assert path != "" }
+                _ => {}
+            }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
             assert recovers(notes, confirmed)?
         }

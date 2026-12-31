@@ -335,8 +335,9 @@ test "a client that reads slowly is served slowly" (seed: u64) {
         defer ledger.abandon(s.stop())
         let p = peer_new(DEFAULT_PORT)?
         defer peer_close(move p)
-        // Each answer is close to 1 MiB: account 1, over and over.
-        let asked: u64 = 12
+        // Each answer is close to 1 MiB: account 1, over and over. With this many, it is as good as
+        // certain that the server's socket refuses one of them.
+        let asked: u64 = 30
         for i in 0..asked {
             let start = begin_frame(mut p.outbox, number_of(.LookupAccounts), .Ok, i)
             for _ in 0..ledger.MAX_BATCH { push_id(mut p.outbox, ledger.u128(1)) }

@@ -107,17 +107,54 @@ priv enum Probe {
     Missing { page: u64 }
 }
 
-/// Looks for `key` using only pages that are in memory.
-priv fn run_probe(p: Pager, run: Run, key: Key) -> Probe {
-    if key_less(key, run.fences[0]) || key_less(run.last, key) { return .Absent }
+/// Where a key's first bit is in the filter of a run.
+@derive(Copy)
+priv enum FilterPlace {
+    /// The run cannot have the key.
+    Outside
+    Missing { page: u64 }
+    /// Bit `bit` of the 8 bytes at `at` in the frames. Unless it is set, the key is not there.
+    At { frame: u64, at: u64, bit: u64 }
+}
+
+/// A `FilterPlace` to look at.
+@derive(Copy)
+priv struct Hole {
+    key: u32
+    bit: u32
+    at: u64
+}
+
+@inline
+priv fn run_filter(p: Pager, run: Run, key: Key) -> FilterPlace {
+    if key_less(key, run.fences[0]) || key_less(run.last, key) { return .Outside }
+    let segment = segment_of(run, key)
+    let hash = key_hash(key)
+    let block = filter_block(hash, filter_pages(segment_len(run.entries, segment)))
+    let page = page_key(run.file, segment * SEGMENT_PAGES) + 1 + block / FILTER_BLOCKS_PER_PAGE
+    let frame = page_find(p, page)
+    if frame == NO_FRAME { return .Missing { page } }
+    let bit = filter_bits(hash) & 511
+    .At { frame, at: frame * PAGE + block % FILTER_BLOCKS_PER_PAGE * 64 + bit / 64 * 8, bit: bit % 64 }
+}
+
+@inline
+priv fn segment_of(run: Run, key: Key) -> u64 {
     let lo: u64 = 0
     let hi = run.fences.len()
     while hi - lo > 1 {
         let mid = (lo + hi) / 2
         if key_less(key, run.fences[mid]) { hi = mid } else { lo = mid }
     }
-    let len = segment_len(run.entries, lo)
-    let base = page_key(run.file, lo * SEGMENT_PAGES)
+    lo
+}
+
+/// Looks for `key` using only pages that are in memory.
+priv fn run_probe(mut p: Pager, run: Run, key: Key) -> Probe {
+    if key_less(key, run.fences[0]) || key_less(run.last, key) { return .Absent }
+    let segment = segment_of(run, key)
+    let len = segment_len(run.entries, segment)
+    let base = page_key(run.file, segment * SEGMENT_PAGES)
     let filters = filter_pages(len)
 
     let hash = key_hash(key)
@@ -125,11 +162,13 @@ priv fn run_probe(p: Pager, run: Run, key: Key) -> Probe {
     let page = base + 1 + block / FILTER_BLOCKS_PER_PAGE
     let frame = page_find(p, page)
     if frame == NO_FRAME { return .Missing { page } }
+    p.flags[frame] |= USED
     let at = frame * PAGE + block % FILTER_BLOCKS_PER_PAGE * 64
     if !filter_has(p.frames.view_range(at, at + 64), hash) { return .Absent }
 
     let frame = page_find(p, base)
     if frame == NO_FRAME { return .Missing { page: base } }
+    p.flags[frame] |= USED
     let data = search_keys(p.frames.view_range(frame * PAGE, frame * PAGE + PAGE), 16, data_pages(len), key)
     if data == 0 { return .Absent }
     let page = base + filters + data

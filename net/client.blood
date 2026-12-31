@@ -9,7 +9,7 @@
 /// says `Exists` instead of `Created`: take both to mean that it is there.
 namespace ledger_net
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Error {
     /// Not an address like `127.0.0.1:7171`, or a name that is not known.
     BadAddress

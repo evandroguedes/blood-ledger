@@ -57,7 +57,7 @@ test "the filter rules out nearly every key that is not there" {
         for page in 0..filter_pages(SEGMENT_ENTRIES) { let _ = page_load(mut p, page_key(run.file, 1 + page))? }
         // Only the filter is in memory, so a key that it lets through asks for the fence page.
         let through: u64 = 0
-        for i in 0..20_000u64 { if run_probe(p, run, test_key(i * 4 + 1)) is .Missing { through += 1 } }
+        for i in 0..20_000u64 { if run_probe(mut p, run, test_key(i * 4 + 1)) is .Missing { through += 1 } }
         assert through < 400
     }
 }
