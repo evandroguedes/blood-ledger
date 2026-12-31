@@ -145,7 +145,11 @@ pub fn serve(move db: ledger.Db, options: ServerOptions = .{})
         if std.sys.Signals.poll_fd(signals) is .Some(fd) {
             std.sys.Poll.register_fd(mut s.poll, fd, token(SIGNALS), std.sys.Interest.of(.Readable))?
         }
-        std.sys.Stdio.eprintln("listening on ${options.listen.text()} with $accounts accounts and $transfers transfers")
+        let address = match options.listen {
+            .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, s.port()?)
+            .V6 { ip, scope_id, .. } => std.sys.SocketAddr.v6_scoped(ip, s.port()?, scope_id)
+        }
+        std.sys.Stdio.eprintln("listening on ${address.text()} with $accounts accounts and $transfers transfers")
         while !s.stopping { s.turn(REST)? }
         std.sys.Stdio.eprintln("stopping")
         s.say_goodbye()?
