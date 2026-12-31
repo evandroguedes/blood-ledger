@@ -47,8 +47,9 @@ A limit above 8190 counts as 8190.
 | 4 | The ledger is full | |
 | 5 | The disk failed, most likely because it is full. Nothing was created | Make room, then send it again |
 | 6 | Data needed for the answer is damaged on disk | See [operations](operations.md#when-something-is-wrong) |
+| 7 | Not the leader of its cluster. The body is the leader's address as text, such as `10.0.0.2:7171`, or empty when this server knows of none | [Ask the leader](#a-cluster) |
 
-When the status is not 0, the body is empty. Refused events are not an error: the status is 0, and the
+When the status is not 0 or 7, the body is empty. Refused events are not an error: the status is 0, and the
 [results](#result) say what happened to each.
 
 ## When the connection breaks
@@ -56,6 +57,17 @@ When the status is not 0, the body is empty. Refused events are not an error: th
 If the connection breaks before the answer arrives, the client can't know whether the server ran the request. Connect
 again and send the same request again. Creating the same event twice has no effect: what was saved the first time
 answers `Exists`. Wait a little longer after every failed attempt.
+
+## A cluster
+
+A client of a cluster knows the addresses of all its servers. Only the leader runs requests. Every other server
+answers them with status 7, except statistics, which each server answers about itself.
+
+- On status 7 with an address that is one of yours, connect to that one and send the request again. Otherwise try the
+  next of your addresses, after a short pause: an election takes a second or two.
+- When a server does not answer within a few seconds, try the next one. It may be cut off from the others.
+- A request that was sent to a leader which then stopped may or may not have run. Send it again, as
+  [above](#when-the-connection-breaks).
 
 ## Records
 
@@ -107,9 +119,15 @@ Accounts and transfers take 128 bytes and have the same layout as TigerBeetle's.
 
 ### Totals
 
-Nine numbers of 8 bytes: accounts, transfers, clients connected now, nanoseconds since the server started, nanoseconds
-of those it was busy, requests answered, requests refused, batches run, events in those batches. A later version may add
-more at the end.
+Sixteen numbers of 8 bytes. A later version may add more at the end.
+
+The first nine: accounts, transfers, clients connected now, nanoseconds since the server started, nanoseconds of those
+it was busy, requests answered, requests refused, batches run, events in those batches.
+
+Then seven about the cluster: how many servers it has (1 for a ledger on its own), which of them this is, its role (0
+follows, 1 asks for votes, 2 leads, 3 a newcomer that catches up), which server leads as far as it knows (all bits set
+when it knows of none), the term, how many batches of the log it has run, and, for a leader, how many batches the
+slowest follower is behind.
 
 ## An example
 
@@ -119,3 +137,21 @@ A request with id 7 to look up account 1, and nothing else:
 424c4731 0300 0000 0700000000000000 10000000 b4ffb763   header
 01000000000000000000000000000000                        account id
 ```
+
+## Between the servers of a cluster
+
+Servers use the same port and the same frames, with operations from 20 on. Each server connects to every other and
+sends only on the connection that it made, so answers come back on another connection. A body is a row of numbers of
+8 bytes, and may be up to 1,024 bytes longer than a client's. The request id is 0.
+
+| Number | Message | Body |
+|---:|---|---|
+| 20 | Hello, first on a connection | Cluster number, sender, number of servers. A server that does not fit gets status 2 and is hung up on |
+| 21 | Vote for me | Term, sender, term of its last frame, length of its log, 1 when it only asks whether it would win |
+| 22 | Answer to 21 | Term, sender, the term that was asked about, 1 for yes, the 1 of the question |
+| 23 | Append | Term, sender, sequence of the first frame, a checksum, how far the log is committed, round, flags, then frames as they are in the log. With flag 1 there are no frames, and the receiver checks that its log has that checksum just before that sequence |
+| 24 | Answer to 23 | Term, sender, 1 when the log is the leader's up to `end` (2: it can't be; else: send from `end` on), `end`, the round of the question |
+| 25 | Where is the cluster? From a newcomer | Term, sender, a number that marks the answers, 0, 0 |
+| 26 | Answer to 25 | Term, sender, the number, length of its log, 1 when it leads |
+
+The rules are in [replica.blood](../net/replica.blood), and [how it works](architecture.md#the-cluster) has an overview.

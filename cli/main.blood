@@ -213,8 +213,10 @@ pub fn run(command: Command)
                 fail Failure { message: "this ledger is already server ${m.index} of a cluster of ${m.count}" }
             }
             // An empty directory becomes an empty ledger. One with a ledger keeps what it has.
-            ledger.close(ledger.open(path)?)?
-            ledger_net.format_replica(path, cluster_id, replica, replicas)?
+            let db = ledger.open(path)?
+            let term = db.last_term()
+            ledger.close(move db)?
+            ledger_net.format_replica(path, cluster_id, replica, replicas, term)?
             std.sys.Stdio.write_out("$path is now server $replica of a cluster of $replicas\n")?
         }
         .Replace { path, replica, replicas, cluster_id } => {

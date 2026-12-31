@@ -6,6 +6,8 @@ repeats a movement it has confirmed.
 
 - **Fast:** around 800,000 transfers a second on a small cloud machine, each synced to disk before it is confirmed.
 - **Scalable:** a ledger can be far larger than memory, and opens in seconds whatever its size.
+- **Replicated:** three servers keep the same ledger and go on when one of them is lost, with every transfer that was
+  confirmed. Five survive the loss of two.
 - **Easy:** two kinds of records, accounts and transfers. Use it from the command line, as a server with a client for
   Node.js, or as a library in a Blood program.
 
@@ -31,8 +33,8 @@ ACCOUNT  LEDGER  CODE  DEBITS  CREDITS  PENDING DEBITS  PENDING CREDITS
       2       1     1       0     5000               0                0
 ```
 
-`bank` is a directory with the ledger in it. The other commands are `post`, `void`, `history`, `serve`, `status`,
-`audit` and `bench`; `--help` explains each.
+`bank` is a directory with the ledger in it. The other commands are `post`, `void`, `history`, `serve`, `format`,
+`replace`, `status`, `audit` and `bench`; `--help` explains each.
 
 ## Use it from your programs
 
@@ -83,6 +85,33 @@ assert results[0].status == .Created
 
 The whole program is in [`ledger/example_tests.blood`](ledger/example_tests.blood).
 
+## Run it as a cluster
+
+One server is one machine and one disk. Three servers that keep the same ledger survive the loss of any one of them.
+To try it on one machine:
+
+```sh
+for i in 0 1 2; do ./blood-ledger format bank-$i --replica $i --replicas 3; done
+for i in 0 1 2; do ./blood-ledger serve bank-$i --cluster 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173 & done
+
+./blood-ledger account 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173 1
+./blood-ledger status 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173
+```
+
+```text
+SERVER         ADDRESS       ROLE  TERM  LOG  ACCOUNTS  TRANSFERS
+     0  127.0.0.1:7171     leader     1    2         1          0
+     1  127.0.0.1:7172  follows 0     1    2         1          0
+     2  127.0.0.1:7173  follows 0     1    2         1          0
+```
+
+One server leads, and a transfer is confirmed once two of the three have it on disk. Stop the leader, and within a
+second or two another one leads. Programs take all three addresses and find the leader themselves:
+`new Client('127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173')`.
+
+[Running a cluster](docs/operations.md#a-cluster) says how to set one up on three machines, what happens when servers
+fail, and how to replace one.
+
 ## The rules
 
 - **An account** has four running totals: debits and credits, each posted and pending. Only transfers change them.
@@ -117,12 +146,17 @@ is synced to disk.
 |---|---:|---:|---:|
 | 3 million transfers, 10,000 accounts, in batches of 8190 | 820,000 | 9 ms | 23 ms |
 | The same through the server | 713,000 | 11 ms | 26 ms |
+| The same through a cluster of three servers | 350,000 | 22 ms | 37 ms |
 | 200 single payments under way at any time, from Node.js through the server | 88,000 | 1.9 ms | 6.8 ms |
 | One client, one transfer at a time, without the server | 7,700 | 0.1 ms | 0.5 ms |
 | **100 million transfers, 1 million accounts, 1 GB of memory** | 225,000 | 26 ms | 160 ms |
 
 The last one ends with 19 GB on disk, and used 365 MB of its memory for the program and the rest for the operating
 system's cache. After a crash, that ledger opens in 0.6 seconds. Its slowest batch took 0.56 seconds.
+
+The cluster's three servers ran on this one machine and shared its cores and its disk with each other and the client.
+On three machines each server has its own, and every batch adds one trip over the network between them. After its
+leader is killed, a cluster confirms transfers again 1.1 to 1.9 seconds later, with the default settings.
 
 This machine's disk syncs in about 0.1 ms. On a slower disk, small batches take longer. Try yours with
 `./blood-ledger bench new-directory`.
@@ -132,8 +166,10 @@ server batches them for you.
 
 ## What it doesn't do
 
-- **No replication.** TigerBeetle runs as a cluster and survives losing a machine. This is one server and its disk, so
-  [keep backups](docs/operations.md#backups).
+- **A cluster can't change its servers while it runs,** and a server that fell too far behind, or a new one for a
+  large ledger, needs a copy of the files [made by hand](docs/operations.md#replacing-a-server-whose-disk-is-lost).
+  TigerBeetle does both by itself.
+- **Its cluster follows Raft,** not TigerBeetle's own protocol. The guarantees are the same.
 - **No passwords or encryption.** Only let your own programs reach the server
   ([more](docs/operations.md#security)).
 - **Not included from TigerBeetle:** the `history` and `imported` flags, balance history, and queries by `user_data`.
@@ -142,8 +178,9 @@ server batches them for you.
 
 ```sh
 blood test                              # everything on simulated disks and networks
-blood build blood_ledger.main -o blood-ledger && (cd clients/node && node --test)    # a real server, killed again and again
+blood build blood_ledger.main -o blood-ledger && (cd clients/node && node --test)    # real servers, killed again and again
 ```
 
 They cut the power at every single write, fill the disk, flip bits, drop connections, and compare the results with a
-simpler ledger that does none of that. [More about the tests](docs/architecture.md#tests).
+simpler ledger that does none of that. They run whole clusters on a network that loses and reorders messages, crash
+their servers, split them and take their disks away. [More about the tests](docs/architecture.md#tests).

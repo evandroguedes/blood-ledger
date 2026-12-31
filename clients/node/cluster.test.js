@@ -173,3 +173,67 @@ test('a new server takes the place of one whose disk is lost', async () => {
     assert.equal((await client.lookupAccounts([2]))[0].creditsPosted, 500n)
   })
 })
+
+test('a cluster that lost most of its disks starts over from the one that is left', async () => {
+  await withCluster(async (client, cluster) => {
+    await client.createAccounts(ACCOUNTS)
+    assert.equal((await client.createTransfers([deposit(7)]))[0].status, 'Created')
+    // Some elections, so that the log holds frames of several terms.
+    for (let round = 0; round < 2; round++) {
+      const leader = (await agreed(cluster)).findIndex((s) => s.role === 'leader')
+      await cluster.stop(leader)
+      assert.equal((await client.createTransfers([deposit(7)]))[0].status, 'Created')
+      await cluster.start(leader)
+    }
+    const before = (await agreed(cluster))[0].term
+    client.close()
+    for (let i = 0; i < 3; i++) await cluster.stop(i)
+
+    // Only server 1's disk is left. Whoever does this accepts that what the others confirmed
+    // last may be gone, which the ledger can't decide by itself: so the file is deleted by hand.
+    for (const i of [0, 2]) {
+      await rm(cluster.directories[i], { recursive: true })
+      await cp(cluster.directories[1], cluster.directories[i], { recursive: true })
+    }
+    for (let i = 0; i < 3; i++) {
+      await rm(`${cluster.directories[i]}/replica`)
+      execFileSync(PROGRAM, ['format', cluster.directories[i], '--replica', String(i), '--replicas', '3'])
+    }
+    await Promise.all([0, 1, 2].map((i) => cluster.start(i)))
+    const again = new Client(cluster.addresses)
+    assert.equal((await again.createTransfers([deposit(7)]))[0].status, 'Created')
+    assert.equal((await again.lookupAccounts([2]))[0].creditsPosted, 28n)
+    again.close()
+    // The new cluster counts its terms on from the old one's: its log must tell old from new.
+    const all = await agreed(cluster)
+    assert.ok(all.every((s) => s.term > before && s.transfers === 4), `${all.map((s) => s.term)} after ${before}`)
+  })
+})
+
+test('a server that was formatted for another cluster is turned away', async () => {
+  await withCluster(async (client, cluster) => {
+    await client.createAccounts(ACCOUNTS)
+    await cluster.stop(2)
+    // It claims the place of server 2, with the right addresses and the wrong cluster number.
+    const directory = `${cluster.directories[2]}-stranger`
+    execFileSync(PROGRAM, ['format', directory, '--replica', '2', '--replicas', '3', '--cluster-id', '9'])
+    const stranger = spawn(PROGRAM, ['serve', directory, '--cluster', cluster.addresses.join(','), '--election-timeout', '300'], { stdio: ['ignore', 'ignore', 'pipe'] })
+    const gone = new Promise((resolve) => stranger.on('exit', resolve))
+    let said = ''
+    stranger.stderr.on('data', (chunk) => (said += chunk))
+    try {
+      await sleep(1500)
+      assert.equal((await client.createTransfers([deposit(1)]))[0].status, 'Created')
+      // Nobody voted for it, nobody sent it anything, and it took part in no term.
+      const [, , it] = await look(cluster)
+      assert.ok(it && it.role !== 'leader' && it.leader === null && it.term === 0 && it.accounts === 0, JSON.stringify(it, (_, v) => (typeof v === 'bigint' ? String(v) : v)))
+      assert.match(said, /turned away a server that is not of this cluster/)
+    } finally {
+      stranger.kill('SIGKILL')
+      await gone
+    }
+    await cluster.start(2)
+    const all = await agreed(cluster)
+    assert.ok(all.every((s) => s.accounts === 2 && s.transfers === 1))
+  })
+})

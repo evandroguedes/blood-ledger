@@ -126,7 +126,7 @@ within a chain gets `LinkedEventChainOpen` for its last event, and that chain fa
 | `pending_status(id)` | Where a two-phase transfer stands |
 | `account_transfers(id, limit, before)` | An account's transfers, newest first. For the next page, pass the last `timestamp` you got as `before` |
 | `accounts(limit, skip)` | Accounts in the order they were created |
-| `stats()` (server) | Totals since the server started |
+| `stats()` (server) | Totals since the server started. In [a cluster](operations.md#a-cluster), also which server answered, whether it leads, and how far it is |
 | `audit()` (directory only) | Reads everything and checks it, see [operations](operations.md#checking-a-ledger) |
 
 The events of a batch run in order, and each one sees the effects of those before it. Events that fail don't stop
@@ -134,6 +134,11 @@ the others, unless they are linked. Each result has a `status` and a `timestamp`
 a failure, when it was tried.
 
 An answer to a `create` call means that the batch is on disk. Reads always see every batch that was answered before.
+
+With [a cluster](operations.md#a-cluster), give `connect` the addresses of all servers, as in
+`ledger_net.connect("10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171")`. An answer to a `create` call then means that the
+batch is on the disks of most servers, and reads still see every batch that was answered before, whichever server
+leads by then.
 
 ## Results for transfers
 

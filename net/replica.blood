@@ -173,11 +173,13 @@ priv const JOINING: u64 = 1
 priv const SETTLED: u64 = 2
 
 /// Makes the ledger in `dir` a replica of a cluster. Do it once for each server, before its first
-/// start, with the same `cluster` and `count` and another `index`.
-pub fn format_replica(dir: str, cluster: u64, index: u64, count: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+/// start, with the same `cluster` and `count` and another `index`. `term` is the ledger's
+/// `last_term()`: 0 unless the ledger was a replica before, of a cluster that is given up. The
+/// new cluster then counts its terms on from there, so that its log tells old frames from new.
+pub fn format_replica(dir: str, cluster: u64, index: u64, count: u64, term: u64 = 0) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     if count < 2 || index >= count { fail ledger.Error.Replica }
     if std.sys.Fs.exists("$dir/replica")? { fail ledger.Error.Replica }
-    save_membership(dir, Membership { cluster, index, count, term: 0, voted: NOBODY })?
+    save_membership(dir, Membership { cluster, index, count, term, voted: NOBODY })?
 }
 
 /// Makes the ledger in `dir` take the place of server `index`, whose disk is lost for good. The

@@ -2,6 +2,7 @@
 
 - [Before you use it for real money](#before-you-use-it-for-real-money)
 - [Starting the server](#starting-the-server)
+- [A cluster](#a-cluster)
 - [Security](#security)
 - [Memory and disk](#memory-and-disk)
 - [Backups](#backups)
@@ -14,9 +15,9 @@
 
 - Blood itself is pre-alpha. A bug in the compiler or its library can break this ledger in ways its tests don't show.
   Until Blood is stable, keep a second record of anything that matters.
-- There is one server and no replica. When its machine is down, so is the ledger. When its disk is lost, you go back to
-  your last backup.
-- It is new and nobody has run it for long.
+- One server on its own has no replica. When its machine is down, so is the ledger. When its disk is lost, you go back
+  to your last backup. [A cluster](#a-cluster) survives both.
+- It is new and nobody has run it for long. The cluster is its newest part.
 
 ## Starting the server
 
@@ -67,6 +68,144 @@ only takes a little longer to start. Clients connect again by themselves and rep
 `Restart=always` matters. When the disk fails in a way that leaves the server unsure, it exits instead of guessing, and
 the next start continues from what is safe on disk.
 
+## A cluster
+
+Three servers on three machines keep the same ledger. One of them leads and the others follow. A batch is confirmed
+once two of the three have it synced to disk, so the cluster goes on when any one machine is lost, and no confirmed
+transfer is lost with it. Five servers survive the loss of two.
+
+The servers agree by the rules of [Raft](https://raft.github.io/). [How it works](architecture.md#the-cluster) says
+more.
+
+### Setting one up
+
+On each machine, once, with its own number from 0:
+
+```sh
+blood-ledger format /var/lib/blood-ledger/main --replica 0 --replicas 3
+```
+
+Then start each with the addresses of all of them, in the order of their numbers. The line is the same on every
+machine:
+
+```sh
+blood-ledger serve /var/lib/blood-ledger/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171
+```
+
+| Option | Default | |
+|---|---|---|
+| `--cluster` | | The addresses of all servers. Each listens on its own, unless `--listen` says otherwise |
+| `--election-timeout` | `1000` | Milliseconds without word from the leader before the others elect a new one. The same on every server. Raise it when the network between them is slow or uneven |
+| `--keep-log` | `1024` | MiB of old log that a server keeps for others that fell behind |
+| `format --cluster-id` | `0` | A number of your choice, the same on every server. Servers with different numbers refuse each other, which keeps a test cluster from joining the real one by mistake |
+
+Programs and commands take all the addresses, with commas in between, and find the leader themselves:
+
+```sh
+blood-ledger status 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171
+```
+
+```text
+SERVER        ADDRESS       ROLE  TERM  LOG  ACCOUNTS  TRANSFERS
+     0  10.0.0.1:7171     leader     1  248     10000    2000000
+     1  10.0.0.2:7171  follows 0     1  248     10000    2000000
+     2  10.0.0.3:7171  follows 0     1  248     10000    2000000
+```
+
+**To make a cluster of a ledger that runs on its own:** stop its server, copy its directory to every machine, run
+`format` on each copy, and start them. `format` keeps what a ledger holds.
+
+Put the servers on separate machines with separate disks, close to each other: every batch waits for the second
+fastest of them. The same machine and the same disk for all three protects against nothing.
+
+### What happens when
+
+| | |
+|---|---|
+| A follower stops | Nothing, for the programs. When it is back, it fetches what it missed from the leader |
+| The leader stops | The others elect a new leader. With the default timeout, requests wait 1 to 2 seconds. Clients find the new leader and repeat what was not answered, so treat `Created` and `Exists` the same |
+| Most servers are down, or cut off from each other | The rest confirm nothing and answer no read, because they can't know what the others do. Clients wait, and fail with `NoAnswer` after their timeout. When enough servers are back, the cluster goes on by itself. Nothing confirmed is lost |
+| A server is cut off from the others | The same as if it had stopped. A leader that is cut off gives up, and never answers a read with old balances |
+| A server crashes or loses power | It starts again with what was on its disk, and catches up |
+
+### Watching a cluster
+
+Run `status` with all addresses, as above. Worth an alarm:
+
+- A server **does not answer**, or **has no leader** for more than a few seconds. With one server of three down, the
+  next failure stops the cluster, so bring it back soon.
+- On the leader, `status` of its address alone shows the **slowest follower** and how many batches it is behind. A
+  number that keeps growing means a follower that is down or too slow.
+- The **log** numbers of the servers stay apart.
+
+Each server writes to standard error when it starts to lead or to follow, and when it gives up leading.
+
+### A server that was away for long
+
+A server that comes back fetches the batches that it missed from the leader's log. The leader keeps `--keep-log` MiB
+of old log for that, about 8 million transfers with the default. When a server has missed more, the leader writes
+`server 2 is too far behind for the log that is kept here`, and the server stays behind. Give it a copy by hand: follow
+the next section, as if its disk were lost.
+
+### Replacing a server whose disk is lost
+
+A server that comes back without its disk has forgotten which votes it gave and which batches it confirmed. If it just
+started again with an empty directory under its old number, a confirmed batch could be lost. So it must come back as a
+newcomer, with `replace`:
+
+```sh
+# On the new machine, for the place of server 2. Either with nothing:
+blood-ledger replace /var/lib/blood-ledger/main --replica 2 --replicas 3
+# or, for a large ledger, with a copy of another server's directory, made while that server was stopped:
+blood-ledger replace /var/lib/blood-ledger/main --replica 2
+
+blood-ledger serve /var/lib/blood-ledger/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.9:7171
+```
+
+If the new machine has another address, start the other servers again with the new `--cluster` line, one after the
+other. A server reads that line only when it starts.
+
+- A newcomer with nothing fetches everything from the leader's log. That works while the leader still has its whole
+  log, so for a young ledger. Otherwise start from a copy: stop a follower, copy its directory to the new machine, and
+  start the follower again. In a cluster of three, requests wait while that follower is stopped.
+- **All the other servers must be up** for a newcomer to join. Until it has caught up, `status` shows `catches up`
+  for it, and it has no vote: a cluster of three then needs both other servers to go on.
+- **Never start the old server again**, should its disk turn up after all. Two servers with the same number break the
+  cluster.
+- Replace one server at a time, and wait until it has caught up.
+
+### When most disks are lost
+
+With two of three disks lost for good, the cluster stops, and newcomers can't join: nobody is left who knows for sure
+what was confirmed. What the lost servers confirmed between them last may be gone. To go on with what is left, start a
+new cluster from the survivor. Stop everything, copy the surviving directory to every machine, and on each:
+
+```sh
+rm /var/lib/blood-ledger/main/replica
+blood-ledger format /var/lib/blood-ledger/main --replica 0 --replicas 3     # its own number
+```
+
+Then compare with your own records, and send again what is missing: with the same ids, transfers that are there answer
+`Exists`.
+
+### Good to know
+
+- **Clocks.** The leader's clock gives every transfer its timestamp and decides when a hold expires. Timestamps never
+  go back, also when a new leader's clock is behind. But a hold expires early or late by as much as the leader's clock
+  is off, so keep the machines' clocks in step with NTP or chrony.
+- **The servers are fixed.** A cluster can't grow from three to five, or lose a member, while it runs. To change it,
+  stop your programs, wait until `status` shows the same log number for every server, and stop the servers. Then make
+  a new cluster from one of the directories, with the two commands [above](#when-most-disks-are-lost).
+- **Security.** Servers talk to each other on the port that clients use, without passwords. Whoever can connect can
+  also pretend to be a server of the cluster. The cluster's number is no secret, it only prevents mistakes. Let the
+  firewall admit only the servers and your own programs.
+- **Backups still matter.** A cluster protects against a lost machine, not against a mistake in your program or a
+  bug in this one: both reach every server. Stop a follower, copy its directory, and start it again.
+- **Upgrading.** Stop all servers, replace the program on each, and start them. Servers of different versions may not
+  understand each other.
+- **Commands that open the directory** (`audit`, and the others when given a directory) work on a server that is
+  stopped. `audit` shows the batches that this server had run when it stopped.
+
 ## Security
 
 There are no passwords and no encryption. **Anyone who can connect can read everything and move money.** The same is
@@ -91,7 +230,8 @@ grows. `blood-ledger bench new-directory --random-ids` measures how much. The [R
 for ids that grow.
 
 **Disk:** about 190 bytes per transfer and 165 per account, and up to 1 GB more for the log, checkpoints and merges.
-While large runs are merged, up to 30 bytes more per transfer.
+While large runs are merged, up to 30 bytes more per transfer. A server of a cluster keeps up to `--keep-log` MiB of
+old log on top, 1 GiB by default.
 
 **What kind of disk:** use a local SSD with power loss protection (sold as data center or enterprise), or a cloud
 volume. Each batch waits for one sync, so the disk's sync time decides how long a small payment takes. Disks for home
@@ -165,7 +305,12 @@ is. This is version 2. Ledgers of version 1 were single files, which this progra
 | `a batch could not be saved` | The disk was full when a batch was logged. The client got `DiskFailed`, and the server goes on | Make room |
 | `...: No space left on device`, and the server stops | The disk was full when data was written. It will not start again until there is room | Make room and start it. Nothing confirmed is lost |
 | `the ledger is damaged: file ... at byte ...` | The disk returned something else than what was written | See below |
-| `the server does not answer` | It is not running, or can't be reached | |
+| `the server does not answer` | It is not running, or can't be reached. In a cluster: most servers are down or can't reach each other | |
+| `this ledger is a replica of a cluster: use the address of its servers` | A command was given the directory of a server of a cluster, to change it | Give it the cluster's addresses instead |
+| `this ledger is server 1 of a cluster of 3: start it with --cluster ...` | `serve` without `--cluster` on such a directory | Add `--cluster` |
+| `turned away a server that is not of this cluster` | A server with another cluster number or size, or with this server's own number, tried to connect | Check `--cluster` and what each directory was formatted as |
+| `server 2 is too far behind for the log that is kept here` | It was away for longer than `--keep-log` covers | [Give it a copy](#a-server-that-was-away-for-long) |
+| `gives up leading: most of the cluster does not answer` | The leader lost touch with the others | Check the network. The cluster elects a leader when it can |
 
 **Damage.** The ledger never repairs or skips damaged data, because it can't know what was there. Stop the server, and
 keep a copy of the directory. Then restore the last backup, on another disk, and repeat the transfers made since. If the

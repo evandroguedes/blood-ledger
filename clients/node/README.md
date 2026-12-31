@@ -50,6 +50,11 @@ show how to do common things.
   fast, because the server puts them into one batch.
 - **When the connection breaks**, the client connects again and repeats what was not answered. A payment that went
   through before the break then answers `Exists`. Treat `Created` and `Exists` the same.
+- **A cluster:** give the client the addresses of all servers, as `new Client('10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171')`
+  or as an array. It finds the leader, and when the leader changes it finds the new one and repeats what was not
+  answered. `stats()` then also says which server answered (`server` of `servers`), its `role` (`'leader'`,
+  `'follower'`, `'candidate'`, or `'joining'` for a new server that catches up), the `leader`, the `term`, and how
+  many batches it has run (`log`).
 - **When there is no answer** for 30 seconds (`timeout` in the options), the call fails with a `LedgerError` whose
   `status` is `NoAnswer`. The payment may or may not have happened: send the same transfer, with the same id, again.
 - **Other errors** have the server's reason as `status`, such as `DiskFailed`. A transfer that is refused is not an

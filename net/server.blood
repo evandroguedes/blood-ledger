@@ -645,7 +645,6 @@ priv fn turn_away(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
                 let start = begin_frame(mut s.conns[i].outbox, header.number, .NotLeader, header.id)
                 s.conns[i].outbox.push_str(leader)
                 end_frame(mut s.conns[i].outbox, start)
-                s.totals.refused += 1
             }
             request_done(mut s, i, header)
         }
@@ -751,7 +750,8 @@ priv fn answer_flight(mut s: Server, flight: Flight, status: Status, results: st
         }
         at += size
     }
-    if status != .Ok { s.totals.refused += flight.parts.len() }
+    // Sending a client on to the leader is no failure.
+    if status != .Ok && status != .NotLeader { s.totals.refused += flight.parts.len() }
 }
 
 /// Answers requests that change nothing, and those that make no sense.
