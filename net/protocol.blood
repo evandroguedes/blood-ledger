@@ -13,6 +13,9 @@ namespace ledger_net
 pub const HEADER: u64 = 24
 /// The longest body: a full batch.
 pub const MAX_BODY: u64 = ledger.MAX_BATCH * ledger.RECORD
+/// The longest body that the servers of a cluster send each other: a full batch as it is in the
+/// log, or as many small ones as fit in the same room, and what the message says about them.
+pub const MAX_PEER_BODY: u64 = MAX_BODY + 1024
 priv const MAGIC: u32 = 0x3147_4c42
 /// Bytes per event in the answer to a batch.
 priv const RESULT: u64 = 16
@@ -46,13 +49,23 @@ pub enum Status {
     DiskFailed
     /// A page needed for the answer is damaged on disk.
     Damaged
+    /// This server of a cluster is not the one that leads it now. The body is the address of the
+    /// one that does, as text, or empty when this server does not know. Nothing was changed.
+    NotLeader
     /// A status of a newer server.
     Unknown
 }
 
 // Numbers on the wire. New ones go at the end and old ones never change.
 priv const OPERATIONS: [Operation; 8] = [.CreateAccounts, .CreateTransfers, .LookupAccounts, .LookupTransfers, .AccountTransfers, .PendingStatuses, .ListAccounts, .Stats]
-priv const STATUSES: [Status; 7] = [.Ok, .BadFrame, .BadRequest, .TooManyClients, .Full, .DiskFailed, .Damaged]
+priv const STATUSES: [Status; 8] = [.Ok, .BadFrame, .BadRequest, .TooManyClients, .Full, .DiskFailed, .Damaged, .NotLeader]
+
+// What the servers of a cluster say to each other. docs/protocol.md has the bodies.
+priv const HELLO: u16 = 20
+priv const VOTE: u16 = 21
+priv const VOTE_REPLY: u16 = 22
+priv const APPEND: u16 = 23
+priv const APPEND_REPLY: u16 = 24
 priv const PENDING: [ledger.PendingStatus; 5] = [.None, .Pending, .Posted, .Voided, .Expired]
 
 @derive(Copy)
@@ -106,8 +119,8 @@ priv enum Next {
     Whole { header: Header }
 }
 
-/// Looks at the frame that `bytes` starts with.
-priv fn next_frame(bytes: [u8]) -> Next {
+/// Looks at the frame that `bytes` starts with. Its body may have up to `max_body` bytes.
+priv fn next_frame(bytes: [u8], max_body: u64 = MAX_BODY) -> Next {
     if bytes.len() < HEADER {
         // Someone who speaks something else may never send that much.
         for i in 0..std.num.min<u64>(bytes.len(), 4) {
@@ -116,7 +129,7 @@ priv fn next_frame(bytes: [u8]) -> Next {
         return .Partial
     }
     let len = std.bytes.load_u32_le(bytes, 16).to_u64()
-    if std.bytes.load_u32_le(bytes, 0) != MAGIC || len > MAX_BODY { return .Bad }
+    if std.bytes.load_u32_le(bytes, 0) != MAGIC || len > max_body { return .Bad }
     if bytes.len() < HEADER + len { return .Partial }
     if checksum(bytes[0..HEADER + len]) != std.bytes.load_u32_le(bytes, 20) { return .Bad }
     let number = std.bytes.load_u16_le(bytes, 4)

@@ -1,0 +1,793 @@
+/// A replica: one of the servers of a cluster that all keep the same ledger.
+///
+/// The servers agree on the order of batches by the rules of Raft. One of them leads. It writes
+/// each batch to its log, sends it to the others, and runs it once most of the cluster has it safe
+/// on disk. The batch is then committed: no failure of fewer than half of the servers can lose it.
+/// The others follow. They write what the leader sends to their logs, and run it when the leader
+/// says that it is committed. When they hear nothing from the leader for a while, they elect a
+/// new one, whoever most of the cluster votes for. A server votes only for one whose log has all
+/// that its own has, so a new leader has every committed batch.
+///
+/// A `Replica` does no input or output but on its own disk. Messages from the other servers come
+/// in through `receive`, and those for them pile up for `take_output`. Whoever runs the replica,
+/// the server or a test, carries them, and may lose, repeat or reorder them: the rules allow it.
+///
+/// A ledger on its own is a cluster of one, where every batch is committed once it is on disk.
+namespace ledger_net
+
+/// No server.
+pub const NOBODY: u64 = 0xffff_ffff_ffff_ffff
+priv const NO_PROPOSAL: u64 = 0xffff_ffff_ffff_ffff
+/// An `Append` with this flag has no frames, and asks whether the log ends as the leader's does.
+priv const CHECK: u64 = 1
+/// A follower's answers to `Append`: its log is the leader's up to a point, or (any other number)
+/// the leader should go on from a point, or what the leader has cannot follow what ran here.
+priv const ACCEPTED: u64 = 1
+priv const REFUSED: u64 = 2
+/// How many leader's heartbeats fit in the shortest wait for an election.
+priv const BEATS: u64 = 10
+
+@derive(Copy)
+pub struct ReplicaOptions {
+    /// How long followers wait for word from the leader before one of them asks to lead: between
+    /// this and twice this, picked anew each time. The leader sends word ten times as often. Give
+    /// every server of a cluster the same.
+    pub election_ms: u64 = 1000
+    /// For the random choices.
+    pub seed: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Follower
+    /// Asks the others for their votes.
+    Candidate
+    Leader
+}
+
+/// What became of a batch that this replica proposed.
+pub enum Outcome {
+    /// The cluster agreed on it and it ran.
+    Done { committed: ledger.Committed }
+    /// This replica does not lead any more. The batch may still run, or never: ask again, and its
+    /// ids will tell.
+    Lost
+}
+
+/// What a leader knows about another server.
+@derive(Copy)
+priv struct Member {
+    /// The next frame to send it.
+    next: u64
+    /// It has every frame before this one safe on disk, the same as here.
+    matched: u64
+    /// Whether frames are on their way to it, when they left, and where they began.
+    waiting: bool
+    sent_at: u64
+    sent_from: u64
+    /// It gets no frames before this time, because it refused the last ones for no good reason.
+    hold_until: u64
+    /// When it last answered.
+    heard: u64
+    /// The newest round of heartbeats that it answered.
+    round: u64
+    /// Its log no longer goes back to the frames that it needs.
+    behind: bool
+    /// Whether it voted for this candidate.
+    granted: bool
+}
+
+pub linear struct Replica {
+    /// The ledger. Read from it only what `can_read` allows, and change it only through the replica.
+    pub db: ledger.Db
+    priv dir: str
+    priv me: u64
+    priv count: u64
+    priv cluster: u64
+    /// Terms count the elections. Each has at most one leader.
+    priv term: u64
+    /// Who got this replica's vote in this term.
+    priv voted: u64
+    priv role: Role
+    /// A candidate first asks who would vote for it, and only then starts a term.
+    priv pre: bool
+    priv leader: u64
+    /// Every frame before this one is committed, as far as this replica knows.
+    priv commit: u64
+    /// Every frame before this one is safe on this disk.
+    priv synced: u64
+    /// A follower's log is the same as the leader's before this frame.
+    priv verified: u64
+    /// Where the log ended when this leader's term began.
+    priv term_start: u64
+    priv peers: Vec<Member>
+    priv out: Vec<std.bytes.Bytes>
+    priv now: u64
+    /// When a follower or candidate asks for votes.
+    priv deadline: u64
+    /// Until when a follower stands by the leader that it heard from.
+    priv loyal_until: u64
+    /// When the leader sends word next.
+    priv beat_at: u64
+    priv round: u64
+    priv random: u64
+    priv election_ns: u64
+    /// The sequence of the batch that this leader proposed and has not seen committed.
+    priv proposal: u64
+    priv outcome: Option<Outcome>
+    priv frames: std.bytes.Bytes
+    priv notes: Vec<str>
+}
+
+// --- What a replica must not forget ---
+
+priv const REPLICA_MAGIC: u64 = 0x3141_4349_4c50_4552
+priv const REPLICA_BYTES: u64 = 64
+
+/// Which cluster a ledger's directory belongs to, and what its replica promised.
+@derive(Copy, Eq, Show)
+pub struct Membership {
+    /// A number of your choice that all servers of the cluster share, so that servers of
+    /// different clusters refuse each other.
+    pub cluster: u64
+    /// Which of the cluster's servers this is, from 0.
+    pub index: u64
+    /// How many servers the cluster has.
+    pub count: u64
+    pub term: u64
+    pub voted: u64
+}
+
+/// Makes the ledger in `dir` a replica of a cluster. Do it once for each server, before its first
+/// start, with the same `cluster` and `count` and another `index`.
+pub fn format_replica(dir: str, cluster: u64, index: u64, count: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if count < 2 || index >= count { fail ledger.Error.Replica }
+    if std.sys.Fs.exists("$dir/replica")? { fail ledger.Error.Replica }
+    save_membership(dir, Membership { cluster, index, count, term: 0, voted: NOBODY })?
+}
+
+/// What the directory of a replica says about it, or `.None` when it is a ledger on its own.
+pub fn load_membership(dir: str) -> Option<Membership> needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let path = "$dir/replica"
+    if !std.sys.Fs.exists(path)? { return .None }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, REPLICA_BYTES + 1, mut bytes)?
+    let b = bytes.view_of()
+    if b.len() != REPLICA_BYTES || std.bytes.load_u64_le(b, 0) != REPLICA_MAGIC || std.bytes.load_u64_le(b, 56) != std.hash.xxh64(b[0..56], 0) {
+        fail ledger.Error.Corrupt { file: "replica", offset: 0 }
+    }
+    let m = Membership {
+        cluster: std.bytes.load_u64_le(b, 8)
+        index: std.bytes.load_u64_le(b, 16)
+        count: std.bytes.load_u64_le(b, 24)
+        term: std.bytes.load_u64_le(b, 32)
+        voted: std.bytes.load_u64_le(b, 40)
+    }
+    if m.count < 2 || m.index >= m.count { fail ledger.Error.Corrupt { file: "replica", offset: 16 } }
+    .Some(m)
+}
+
+/// Replaces the file in one step: after a crash it is the old one or the new one, never half.
+priv fn save_membership(dir: str, m: Membership) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(REPLICA_BYTES)
+    for value in [REPLICA_MAGIC, m.cluster, m.index, m.count, m.term, m.voted, 0] { bytes.push_u64_le(value) }
+    let sum = std.hash.xxh64(bytes.view_of(), 0)
+    bytes.push_u64_le(sum)
+    let path = "$dir/replica.new"
+    let file = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, 0, bytes.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+    std.sys.Fs.rename(path, "$dir/replica")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+// --- Starting and stopping ---
+
+/// Makes a replica of the ledger: a member of its cluster when its directory says that it has
+/// one, and a ledger on its own otherwise. `now` is the time, as in `Replica.tick`.
+pub fn Replica.start(move db: ledger.Db, options: ReplicaOptions, now: u64) -> Replica needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let db = move db
+    errdefer ledger.abandon(move db)
+    let dir = db.directory()
+    let alone = Membership { cluster: 0, index: 0, count: 1, term: 0, voted: NOBODY }
+    let m = if db.is_replica() { load_membership(dir)? ?? fail ledger.Error.Corrupt { file: "replica", offset: 0 } } else { alone }
+    let election_ns = std.num.max<u64>(options.election_ms, 1) * 1_000_000
+    let applied = db.applied()
+    let end = db.log_end()
+    let r = Replica {
+        db: move db
+        dir
+        me: m.index
+        count: m.count
+        cluster: m.cluster
+        term: m.term
+        voted: m.voted
+        role: if m.count == 1 { .Leader } else { .Follower }
+        pre: false
+        leader: if m.count == 1 { 0 } else { NOBODY }
+        commit: applied
+        synced: end
+        verified: 0
+        term_start: 0
+        peers: Vec.from_fn(m.count) { _ => Member { next: 0, matched: 0, waiting: false, sent_at: 0, sent_from: 0, hold_until: 0, heard: 0, round: 0, behind: false, granted: false } }
+        out: Vec.from_fn(m.count) { _ => std.bytes.Bytes.new() }
+        now
+        deadline: 0
+        loyal_until: 0
+        beat_at: 0
+        round: 0
+        random: (options.seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(m.index * 2 + 3) | 1
+        election_ns
+        proposal: NO_PROPOSAL
+        outcome: .None
+        frames: std.bytes.Bytes.new()
+        notes: []
+    }
+    r.deadline = now + r.timeout()
+    r
+}
+
+/// Gives the ledger back.
+pub fn Replica.stop(move r: Replica) -> ledger.Db {
+    let Replica { db, .. } = move r
+    move db
+}
+
+// --- What the server asks ---
+
+pub fn Replica.role(r: Replica) -> Role { r.role }
+
+pub fn Replica.term(r: Replica) -> u64 { r.term }
+
+/// Which of the cluster's servers this is.
+pub fn Replica.index(r: Replica) -> u64 { r.me }
+
+/// How many servers the cluster has. 1 is a ledger on its own.
+pub fn Replica.count(r: Replica) -> u64 { r.count }
+
+pub fn Replica.cluster(r: Replica) -> u64 { r.cluster }
+
+/// The server that leads the cluster, as far as this one knows, or `NOBODY`.
+pub fn Replica.leader(r: Replica) -> u64 { r.leader }
+
+/// How many batches are committed, as far as this replica knows.
+pub fn Replica.committed(r: Replica) -> u64 { r.commit }
+
+/// How many frames the slowest follower has yet to confirm, for a leader. A follower that is
+/// down counts.
+pub fn Replica.lag(r: Replica) -> u64 {
+    let most: u64 = 0
+    if r.role != .Leader { return 0 }
+    for i in 0..r.count {
+        if i != r.me { most = std.num.max(most, r.db.log_end() - std.num.min(r.peers[i].matched, r.db.log_end())) }
+    }
+    most
+}
+
+/// Whether this replica leads and knows all that the cluster agreed on before it did.
+pub fn Replica.is_ready(r: Replica) -> bool { r.role == .Leader && (r.count == 1 || r.commit > r.term_start) }
+
+/// Whether the replica can take a batch now. A leader takes one at a time.
+pub fn Replica.can_propose(r: Replica) -> bool {
+    r.is_ready() && r.proposal == NO_PROPOSAL && r.outcome is .None && r.db.applied() == r.db.log_end()
+}
+
+/// Things that happened which whoever runs the server may want to know.
+pub fn Replica.take_notes(mut r: Replica) -> Vec<str> { std.mem.take(mut r.notes) }
+
+/// The messages for server `to` that piled up, as frames of the protocol.
+pub fn Replica.take_output(mut r: Replica, to: u64) -> std.bytes.Bytes { std.mem.take(mut r.out[to]) }
+
+/// Whether there are messages for server `to`.
+pub fn Replica.has_output(r: Replica, to: u64) -> bool { r.out[to].len() > 0 }
+
+/// Tells the replica that what it sent to server `to` may not have arrived, so that it does not
+/// wait for the answer.
+pub fn Replica.lost_touch(mut r: Replica, to: u64) {
+    if r.peers[to].waiting {
+        r.peers[to].waiting = false
+        r.peers[to].next = r.peers[to].sent_from
+    }
+}
+
+// --- Batches ---
+
+/// Proposes a batch of accounts to the cluster. Only when `can_propose`. Send what `take_output`
+/// has, call `sync`, and wait for `take_outcome`.
+pub fn Replica.propose_accounts(mut r: Replica, accounts: [ledger.Account]) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    let sequence = r.db.log_end()
+    r.db.stage_accounts(accounts, r.term) catch {
+        std.sys.IoError { path, kind } => {
+            r.could_not_stage()
+            fail std.sys.IoError { path, kind }
+        }
+        e => fail e
+    }
+    r.proposed(sequence)?
+}
+
+/// Proposes a batch of transfers to the cluster. Only when `can_propose`.
+pub fn Replica.propose_transfers(mut r: Replica, transfers: [ledger.Transfer]) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    let sequence = r.db.log_end()
+    r.db.stage_transfers(transfers, r.term) catch {
+        std.sys.IoError { path, kind } => {
+            r.could_not_stage()
+            fail std.sys.IoError { path, kind }
+        }
+        e => fail e
+    }
+    r.proposed(sequence)?
+}
+
+/// A leader whose disk takes no more makes way for one whose disk does.
+priv fn Replica.could_not_stage(mut r: Replica) {
+    if !r.db.is_broken() && r.count > 1 {
+        r.notes.push("gives up leading: the log could not be written")
+        r.follow(NOBODY)
+    }
+}
+
+priv fn Replica.proposed(mut r: Replica, sequence: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    r.proposal = sequence
+    r.send_all(false)?
+}
+
+/// Makes what was proposed safe on this disk. A ledger on its own commits it with that.
+pub fn Replica.sync(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    r.db.sync_staged()?
+    r.synced = r.db.log_end()
+    r.advance()?
+}
+
+/// What became of the batch that was proposed, once that is known.
+pub fn Replica.take_outcome(mut r: Replica) -> Option<Outcome> { std.mem.replace(mut r.outcome, .None) }
+
+/// Expires the pending transfers whose time is up, when this replica leads and has nothing else
+/// going on. Answers whether it did something.
+pub fn Replica.expire(mut r: Replica) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if !r.is_ready() || r.proposal != NO_PROPOSAL || r.db.applied() != r.db.log_end() { return false }
+    let did = false
+    loop () {
+        match r.db.stage_expiry(r.term) catch {
+        std.sys.IoError { path, kind } => {
+            r.could_not_stage()
+            fail std.sys.IoError { path, kind }
+        }
+        e => fail e
+    } {
+            .Nothing => break
+            .Skipped => {
+                did = true
+                continue()
+            }
+            .Staged => {
+                r.send_all(false)?
+                r.sync()?
+                return true
+            }
+        }
+    }
+    did
+}
+
+// --- Reading ---
+
+/// Call when a request to read arrives, and answer it once `can_read` says yes for the number
+/// that this gave. In between the leader makes sure that it still leads: otherwise a leader that
+/// was cut off, and does not know it yet, could answer with balances that are out of date.
+pub fn Replica.read_barrier(mut r: Replica) -> u64 needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if r.count == 1 || r.role != .Leader { return 0 }
+    r.beat()?
+    r.round
+}
+
+/// Whether what the ledger holds now is right for a request that got `barrier` from
+/// `read_barrier`.
+pub fn Replica.can_read(mut r: Replica, barrier: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if !r.is_ready() { return false }
+    let rounds = Vec.from_fn(r.count) { i => if i == r.me { r.round } else { r.peers[i].round } }
+    if r.count > 1 && most_have(rounds) < barrier { return false }
+    // Balances must not count holds that ran out.
+    !r.db.expiry_is_due()?
+}
+
+// --- Time ---
+
+/// Tells the replica the time, in nanoseconds on a clock that only moves forward. Call it often:
+/// it is what makes leaders send word and followers notice that none came.
+pub fn Replica.tick(mut r: Replica, now: u64) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    r.now = std.num.max(r.now, now)
+    if r.count == 1 {
+        let _ = r.expire()?
+        return
+    }
+    if r.role != .Leader {
+        if r.now >= r.deadline { r.campaign(true)? }
+        return
+    }
+    // A leader that most of the cluster does not answer may have been replaced without knowing.
+    let near: u64 = 1
+    for i in 0..r.count {
+        if i != r.me && r.now < r.peers[i].heard + r.election_ns { near += 1 }
+    }
+    if near < r.most() {
+        r.notes.push("gives up leading: most of the cluster does not answer")
+        r.follow(NOBODY)
+        return
+    }
+    for i in 0..r.count {
+        if r.peers[i].waiting && r.now >= r.peers[i].sent_at + r.election_ns / 2 { r.lost_touch(i) }
+    }
+    if r.now >= r.beat_at { r.beat()? }
+    let _ = r.expire()?
+}
+
+/// Between one and two times the election timeout.
+priv fn Replica.timeout(mut r: Replica) -> u64 {
+    r.random ^= r.random << 13
+    r.random ^= r.random >> 7
+    r.random ^= r.random << 17
+    r.election_ns + r.random % r.election_ns
+}
+
+/// How many servers are more than half of the cluster.
+priv fn Replica.most(r: Replica) -> u64 { r.count / 2 + 1 }
+
+/// The largest number that more than half of the servers have reached, given how far each is.
+priv fn most_have(reached: [u64]) -> u64 {
+    let best: u64 = 0
+    for value in reached {
+        let with: u64 = 0
+        for other in reached {
+            if other >= value { with += 1 }
+        }
+        if with > reached.len() / 2 && value > best { best = value }
+    }
+    best
+}
+
+// --- Terms and elections ---
+
+/// Moves to a later term, in which nobody has this replica's vote yet. `remember` must follow.
+priv fn Replica.enter(mut r: Replica, term: u64) {
+    r.term = term
+    r.voted = NOBODY
+    r.verified = 0
+    r.follow(NOBODY)
+}
+
+/// Writes down the term and the vote. Nobody may hear of either before.
+priv fn Replica.remember(r: Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_membership(r.dir, Membership { cluster: r.cluster, index: r.me, count: r.count, term: r.term, voted: r.voted })?
+}
+
+priv fn Replica.follow(mut r: Replica, leader: u64) {
+    r.role = .Follower
+    r.pre = false
+    r.leader = leader
+    r.deadline = r.now + r.timeout()
+    if r.proposal != NO_PROPOSAL {
+        r.proposal = NO_PROPOSAL
+        r.outcome = .Some(.Lost)
+    }
+}
+
+/// Asks the others for their votes: first whether they would give them (`pre`), which changes
+/// nothing anywhere, so that a server that was cut off does not disturb a cluster that works.
+priv fn Replica.campaign(mut r: Replica, pre: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.role = .Candidate
+    r.pre = pre
+    r.leader = NOBODY
+    for peer in mut r.peers { peer.granted = false }
+    if !pre {
+        r.term += 1
+        r.voted = r.me
+        r.verified = 0
+        r.remember()?
+    }
+    r.deadline = r.now + r.timeout()
+    let term = if pre { r.term + 1 } else { r.term }
+    for i in 0..r.count {
+        if i != r.me { push_message(mut r.out[i], VOTE, [term, r.me, r.db.last_term(), r.db.log_end(), if pre { 1 } else { 0 }], []) }
+    }
+}
+
+priv fn Replica.on_vote(mut r: Replica, term: u64, r#from: u64, last_term: u64, end: u64, pre: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Its log must have all that this one has.
+    let complete = last_term > r.db.last_term() || (last_term == r.db.last_term() && end >= r.db.log_end())
+    if pre {
+        let granted = term > r.term && complete && r.role != .Leader && r.now >= r.loyal_until
+        push_message(mut r.out[r#from], VOTE_REPLY, [r.term, r.me, term, if granted { 1 } else { 0 }, 1], [])
+        return
+    }
+    let changed = false
+    if term > r.term {
+        r.enter(term)
+        changed = true
+    }
+    let granted = term == r.term && complete && (r.voted == NOBODY || r.voted == r#from)
+    if granted && r.voted != r#from {
+        r.voted = r#from
+        changed = true
+    }
+    if changed { r.remember()? }
+    if granted { r.deadline = r.now + r.timeout() }
+    push_message(mut r.out[r#from], VOTE_REPLY, [r.term, r.me, term, if granted { 1 } else { 0 }, 0], [])
+}
+
+priv fn Replica.on_vote_reply(mut r: Replica, term: u64, r#from: u64, asked: u64, granted: bool, pre: bool) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if term > r.term {
+        r.enter(term)
+        r.remember()?
+        return
+    }
+    if r.role != .Candidate || pre != r.pre || !granted || asked != (if pre { r.term + 1 } else { r.term }) { return }
+    r.peers[r#from].granted = true
+    let votes: u64 = 1
+    for i in 0..r.count {
+        if i != r.me && r.peers[i].granted { votes += 1 }
+    }
+    if votes < r.most() { return }
+    if pre { r.campaign(false)? } else { r.lead()? }
+}
+
+priv fn Replica.lead(mut r: Replica) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    r.role = .Leader
+    r.pre = false
+    r.leader = r.me
+    r.term_start = r.db.log_end()
+    for i in 0..r.count {
+        r.peers[i] = Member { next: r.term_start, matched: 0, waiting: false, sent_at: 0, sent_from: 0, hold_until: 0, heard: r.now, round: 0, behind: false, granted: false }
+    }
+    r.notes.push("leads the cluster in term ${r.term}")
+    // What earlier leaders left in the log is committed together with a frame of this term, never
+    // on its own: only then is it sure that no other leader can come and replace it.
+    r.db.stage_nothing(r.term) catch {
+        std.sys.IoError { path, kind } => {
+            r.could_not_stage()
+            fail std.sys.IoError { path, kind }
+        }
+        e => fail e
+    }
+    r.beat()?
+    r.sync()?
+}
+
+// --- Copying the log ---
+
+/// Sends every other server what it lacks, and word that this leader is there.
+priv fn Replica.beat(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    r.round += 1
+    r.beat_at = r.now + r.election_ns / BEATS
+    r.send_all(true)?
+}
+
+priv fn Replica.send_all(mut r: Replica, beat: bool) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    for i in 0..r.count {
+        if i != r.me { r.send(i, beat)? }
+    }
+}
+
+/// Sends server `i` the next frames of the log if it waits for none, and else, when `beat`, a
+/// message without frames.
+priv fn Replica.send(mut r: Replica, i: u64, beat: bool) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let p = r.peers[i]
+    let end = r.db.log_end()
+    let start = p.next
+    let sum: u64 = 0
+    let flags: u64 = 0
+    let frames = std.mem.take(mut r.frames)
+    frames.clear()
+    if !p.waiting && p.next < end && r.now >= p.hold_until {
+        match r.db.read_frames(p.next, MAX_BODY, mut frames)? {
+            .Some(count) => {
+                p.waiting = true
+                p.sent_at = r.now
+                p.sent_from = p.next
+                p.next += count
+                p.behind = false
+            }
+            .None => if !p.behind {
+                p.behind = true
+                r.notes.push("server $i is too far behind for the log that is kept here")
+            }
+        }
+    } else if !p.waiting && p.next == end {
+        flags = CHECK
+        sum = r.db.sum_before(end) ?? 0
+    }
+    if frames.len() > 0 || beat { push_message(mut r.out[i], APPEND, [r.term, r.me, start, sum, r.commit, r.round, flags], frames.view_of()) }
+    r.peers[i] = p
+    r.frames = move frames
+}
+
+priv fn Replica.on_append(mut r: Replica, term: u64, r#from: u64, start: u64, sum: u64, commit: u64, round: u64, flags: u64, frames: [u8])
+    needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError }
+{
+    if term < r.term || (term == r.term && r.role == .Leader) {
+        push_message(mut r.out[r#from], APPEND_REPLY, [r.term, r.me, 0, 0, round], [])
+        return
+    }
+    if term > r.term {
+        r.enter(term)
+        r.remember()?
+    }
+    if r.role != .Follower || r.leader != r#from {
+        r.follow(r#from)
+        r.notes.push("follows server ${r#from} in term $term")
+    }
+    r.loyal_until = r.now + r.election_ns
+    r.deadline = r.now + r.timeout()
+
+    // `end` is where this log is known to be the leader's, or where the leader should go on from.
+    let ok = true
+    // Whether what the leader has cannot follow what has run here.
+    let strange = false
+    let end = r.verified
+    if frames.len() > 0 {
+        let at: u64 = 0
+        let sequence = start
+        while at < frames.len() {
+            let info = ledger.frame_info(frames[at..]) ?? ledger.FrameInfo { sequence: NOBODY, term: 0, sum: 0, len: 0 }
+            if info.len == 0 || info.sequence != sequence {
+                ok = false
+                strange = true
+                end = r.db.applied()
+                break
+            }
+            if sequence > r.db.log_end() {
+                // Frames are missing in between.
+                ok = false
+                end = r.db.log_end()
+                break
+            }
+            if sequence == r.db.log_end() {
+                let fits = r.db.stage_frames(frames[at..]) catch {
+                    std.sys.IoError { path, kind } => {
+                        if r.db.is_broken() { fail std.sys.IoError { path, kind } }
+                        r.notes.push("could not write to the log: $path: $kind")
+                        return
+                    }
+                    e => fail e
+                }
+                if fits {
+                    sequence = r.db.log_end()
+                } else {
+                    // Most likely a frame of an earlier leader is in the way: start over from what is sure.
+                    ok = false
+                    strange = r.db.log_end() == r.db.applied()
+                    end = r.db.applied()
+                }
+                break
+            }
+            if sequence >= r.db.applied() && r.db.sum_before(sequence + 1) != .Some(info.sum) {
+                // Another leader left this here, and the cluster never agreed on it.
+                if sequence < r.verified { return }
+                r.db.drop_staged(sequence)?
+                continue
+            }
+            at += info.len
+            sequence += 1
+        }
+        if ok {
+            r.db.sync_staged()?
+            r.synced = r.db.log_end()
+            r.verified = std.num.max(r.verified, sequence)
+            end = r.verified
+        }
+    } else if flags & CHECK != 0 {
+        if start > r.db.log_end() {
+            ok = false
+            end = r.db.log_end()
+        } else if start < r.db.applied() {
+            // An old message that took its time. It says nothing new.
+        } else if r.db.sum_before(start) != .Some(sum) {
+            ok = false
+            strange = start == r.db.applied()
+            end = r.db.applied()
+        } else {
+            r.verified = std.num.max(r.verified, start)
+            end = r.verified
+        }
+    }
+    if ok && std.num.min(commit, r.verified) > r.commit {
+        r.commit = std.num.min(commit, r.verified)
+        r.apply()?
+    }
+    push_message(mut r.out[r#from], APPEND_REPLY, [r.term, r.me, if ok { ACCEPTED } else if strange { REFUSED } else { 0 }, end, round], [])
+}
+
+priv fn Replica.on_append_reply(mut r: Replica, term: u64, r#from: u64, answer: u64, end: u64, round: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if term > r.term {
+        r.enter(term)
+        r.remember()?
+        return
+    }
+    if r.role != .Leader || term != r.term { return }
+    let p = r.peers[r#from]
+    p.heard = r.now
+    p.round = std.num.max(p.round, round)
+    if answer == ACCEPTED {
+        if end > r.db.log_end() { return }
+        p.matched = std.num.max(p.matched, end)
+        if end >= p.next {
+            p.next = end
+            p.waiting = false
+        }
+    } else {
+        // It asks to go on from `end`.
+        if answer == REFUSED {
+            // No use in sending it the same again and again at full speed.
+            p.hold_until = r.now + r.election_ns
+            r.notes.push("server ${r#from} refuses the log from frame $end on: it does not belong to this cluster")
+        }
+        p.waiting = false
+        p.next = std.num.min(end, r.db.log_end())
+    }
+    r.peers[r#from] = p
+    r.advance()?
+    r.send(r#from, false)?
+}
+
+/// Commits what most of the cluster has, and runs it.
+priv fn Replica.advance(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if r.role != .Leader { return }
+    let reached = most_have(Vec.from_fn(r.count) { i => if i == r.me { r.synced } else { r.peers[i].matched } })
+    if reached > r.commit && reached > r.term_start {
+        r.commit = reached
+        r.apply()?
+    }
+}
+
+/// Runs the frames that are committed.
+priv fn Replica.apply(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    while r.db.applied() < r.commit {
+        let sequence = r.db.applied()
+        let committed = r.db.commit_next()?
+        if sequence == r.proposal {
+            r.proposal = NO_PROPOSAL
+            r.outcome = .Some(.Done { committed })
+        }
+    }
+}
+
+// --- Messages ---
+
+priv fn push_message(mut out: std.bytes.Bytes, number: u16, fields: [u64], frames: [u8]) {
+    let start = begin_frame(mut out, number, .Ok, 0)
+    for field in fields { out.push_u64_le(field) }
+    out.push_bytes(frames)
+    end_frame(mut out, start)
+}
+
+/// Takes a message from another server of the cluster: the number of its operation and its body.
+/// Answers false when it makes no sense.
+pub fn Replica.receive(mut r: Replica, number: u16, body: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if r.count == 1 || body.len() < 40 { return false }
+    let f = Vec.from_fn(7) { i => if i * 8 + 8 <= body.len() { std.bytes.load_u64_le(body, i * 8) } else { 0 } }
+    let r#from = f[1]
+    if r#from >= r.count || r#from == r.me { return false }
+    match number {
+        VOTE => {
+            if body.len() != 40 { return false }
+            r.on_vote(f[0], r#from, f[2], f[3], f[4] != 0)?
+        }
+        VOTE_REPLY => {
+            if body.len() != 40 { return false }
+            r.on_vote_reply(f[0], r#from, f[2], f[3] != 0, f[4] != 0)?
+        }
+        APPEND => {
+            if body.len() < 56 { return false }
+            r.on_append(f[0], r#from, f[2], f[3], f[4], f[5], f[6], body[56..])?
+        }
+        APPEND_REPLY => {
+            if body.len() != 40 { return false }
+            r.on_append_reply(f[0], r#from, f[2], f[3], f[4])?
+        }
+        _ => return false
+    }
+    true
+}

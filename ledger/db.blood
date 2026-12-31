@@ -160,8 +160,12 @@ pub fn close(move db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } 
     if db.sync == .Never { sync_log(db)? }
 }
 
-/// Whether the ledger was opened as a replica of a cluster.
+/// Whether the ledger is a replica of a cluster: it was opened as one, or its directory has the
+/// file `replica`, which is where a replica keeps what it must remember about its cluster.
 pub fn Db.is_replica(db: Db) -> bool { db.tuning.replica }
+
+/// The directory that the ledger is in.
+pub fn Db.directory(db: Db) -> str { db.dir.clone() }
 
 /// Lets go of the ledger as it is, as if the program had crashed: nothing that was confirmed is
 /// lost, but opening it again takes longer than after `close`.
@@ -789,6 +793,12 @@ priv fn open_checkpoint(path: str, sync: Sync, tuning: Tuning) -> Db needs { std
     let dir = if path == "" { "." } else { path.clone() }
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
     let names = ledger_files(dir)?
+    let tuning = tuning
+    if names.contains("replica") && !tuning.replica {
+        // A program that looks at the directory of a replica must leave it as the replica needs it.
+        tuning.replica = true
+        tuning.keep = 1 << 62
+    }
     let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
     errdefer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
@@ -921,6 +931,10 @@ priv fn replay(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError }
     if db.end < std.sys.Fs.size(db.log)? {
         // A batch that power loss cut short. It was never confirmed, so drop it.
         std.sys.Fs.truncate(db.log, db.end)?
+        sync_log(db)?
+    } else if db.end > RECORD && db.sync != .Never {
+        // After a crash of the program alone, the last batches may be here without being safe on
+        // disk yet. From now on they count: readers see them, and a replica vouches for them.
         sync_log(db)?
     }
     if db.sequence < db.applied { fail Error.Corrupt { file: "log-${db.log_number}", offset: db.end } }
