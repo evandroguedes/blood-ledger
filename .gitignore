@@ -1,3 +1,4 @@
 /target/
 /.blood/
 *.ledger
+/blood-ledger
