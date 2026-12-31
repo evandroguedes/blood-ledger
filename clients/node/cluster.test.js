@@ -2,7 +2,8 @@
 //   blood build blood_ledger.main -o blood-ledger
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { cp, rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Client, id } from './index.js'
 import { PROGRAM, withCluster } from './server.js'
@@ -124,5 +125,51 @@ test('a cluster works with one server down, and waits with two down', async () =
     assert.equal((await client.lookupAccounts([2]))[0].creditsPosted, 3n)
     await cluster.start(one)
     assert.ok((await agreed(cluster)).every((s) => s.transfers === 2))
+  })
+})
+
+test('a new server takes the place of one whose disk is lost', async () => {
+  await withCluster(async (client, cluster) => {
+    await client.createAccounts(ACCOUNTS)
+    const pay = async (count) => {
+      for (const r of await client.createTransfers(Array.from({ length: count }, () => deposit(1)))) assert.equal(r.status, 'Created')
+    }
+    /** Waits until server `i` has caught up, with a vote and this many transfers. */
+    const whole = async (i, transfers) => {
+      for (let tries = 0; tries < 300; tries++) {
+        const s = (await look(cluster))[i]
+        if (s && s.role !== 'joining' && s.transfers === transfers) return
+        await sleep(50)
+      }
+      assert.fail(`server ${i} did not catch up`)
+    }
+    await pay(300)
+
+    // Server 2 loses its disk. A new one starts with nothing, and gets it all from the others.
+    await cluster.stop(2)
+    await rm(cluster.directories[2], { recursive: true })
+    execFileSync(PROGRAM, ['replace', cluster.directories[2], '--replica', '2', '--replicas', '3'])
+    await cluster.start(2)
+    await whole(2, 300)
+    // Its vote counts: with server 0 gone too, the cluster still has two of three.
+    await cluster.stop(0)
+    await pay(100)
+
+    // Server 0's disk is lost as well. Its place is taken by a copy of server 1, made while
+    // server 1 was stopped, so there is little left to fetch.
+    await rm(cluster.directories[0], { recursive: true })
+    assert.equal(await cluster.stop(1, 'SIGTERM'), 0)
+    await cp(cluster.directories[1], cluster.directories[0], { recursive: true })
+    const said = execFileSync(PROGRAM, ['replace', cluster.directories[0], '--replica', '0'], { encoding: 'utf8' })
+    assert.match(said, /takes the place of server 0/)
+    await Promise.all([cluster.start(0), cluster.start(1)])
+    await whole(0, 400)
+    await cluster.stop(1)
+    await pay(100)
+    await cluster.start(1)
+
+    const all = await agreed(cluster)
+    assert.ok(all.every((s, i) => s.server === i && s.transfers === 500), `${all.map((s) => s.transfers)}`)
+    assert.equal((await client.lookupAccounts([2]))[0].creditsPosted, 500n)
   })
 })

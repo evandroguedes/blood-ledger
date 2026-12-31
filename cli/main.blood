@@ -67,6 +67,13 @@ pub enum Command {
         @cli.Command(help: "How many servers the cluster has: 3 survive the loss of one, 5 of two") replicas: u64
         @cli.Command(help: "A number of your choice, the same on every server, that keeps clusters apart", default: "0") cluster_id: u64
     }
+    /// Make a ledger take the place of a server whose disk is lost for good
+    Replace {
+        @cli.Command(positional: true, value_name: "DIRECTORY") path: str
+        @cli.Command(help: "Which of the cluster's servers it takes the place of, from 0") replica: u64
+        @cli.Command(help: "How many servers the cluster has; for a new directory, a copy knows") replicas: Option<u64>
+        @cli.Command(help: "The cluster's number, if it has one; for a new directory, a copy knows") cluster_id: Option<u64>
+    }
     /// Show how a server, or each server of a cluster, is doing
     Status {
         @cli.Command(positional: true, value_name: "ADDRESS") address: str
@@ -210,6 +217,29 @@ pub fn run(command: Command)
             ledger_net.format_replica(path, cluster_id, replica, replicas)?
             std.sys.Stdio.write_out("$path is now server $replica of a cluster of $replicas\n")?
         }
+        .Replace { path, replica, replicas, cluster_id } => {
+            let copy: Option<ledger_net.Membership> = if std.sys.Fs.exists(path)? { ledger_net.load_membership(path)? } else { .None }
+            match copy {
+                .Some(m) => {
+                    // A copy of another server's directory, made while that server was stopped.
+                    if replicas is .Some(n) && n != m.count { fail Failure { message: "this is a copy from a cluster of ${m.count} servers, not of $n" } }
+                    if cluster_id is .Some(id) && id != m.cluster { fail Failure { message: "this is a copy from the cluster with the number ${m.cluster}, not $id" } }
+                    if replica >= m.count { fail Failure { message: "--replica must be less than the number of servers: 0 to ${m.count - 1}" } }
+                    ledger.close(ledger.open(path)?)?
+                    ledger_net.join_replica(path, m.cluster, replica, m.count)?
+                }
+                .None => {
+                    let count = replicas ?? fail Failure { message: "a new directory needs --replicas, and --cluster-id if the cluster has a number" }
+                    if count < 2 || replica >= count { fail Failure { message: "--replicas must be 2 or more, and --replica less than it: 0 to ${count.saturating_sub(1)}" } }
+                    let db = ledger.open(path)?
+                    let empty = db.account_count() == 0 && db.log_end() == 0
+                    ledger.close(move db)?
+                    if !empty { fail Failure { message: "this ledger is not a copy of one of the cluster's servers: give a new directory, or such a copy" } }
+                    ledger_net.join_replica(path, cluster_id ?? 0, replica, count)?
+                }
+            }
+            std.sys.Stdio.write_out("$path now takes the place of server $replica. Start it while all the other servers are up, and never start the old server $replica again\n")?
+        }
         .Status { address } => {
             let servers = ledger_net.parse_addresses(address)?
             if servers.len() == 1 {
@@ -331,7 +361,7 @@ priv fn role_text(s: ledger_net.Stats) -> str {
     match s.role {
         .Leader => "leader"
         .Candidate => "asks for votes"
-        .Follower => if s.leader < s.servers { "follows ${s.leader}" } else { "has no leader" }
+        .Follower => if s.joining { "catches up" } else if s.leader < s.servers { "follows ${s.leader}" } else { "has no leader" }
     }
 }
 

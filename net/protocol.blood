@@ -66,6 +66,9 @@ priv const VOTE: u16 = 21
 priv const VOTE_REPLY: u16 = 22
 priv const APPEND: u16 = 23
 priv const APPEND_REPLY: u16 = 24
+/// A server that takes the place of another asks where the cluster is, and is told.
+priv const JOIN: u16 = 25
+priv const JOIN_REPLY: u16 = 26
 priv const PENDING: [ledger.PendingStatus; 5] = [.None, .Pending, .Posted, .Voided, .Expired]
 
 @derive(Copy)

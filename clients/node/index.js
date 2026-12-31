@@ -13,7 +13,7 @@ export const POST_ALL = (1n << 128n) - 1n
 
 const OPERATIONS = { createAccounts: 1, createTransfers: 2, lookupAccounts: 3, lookupTransfers: 4, accountTransfers: 5, pendingStatuses: 6, listAccounts: 7, stats: 8 }
 const STATUSES = ['Ok', 'BadFrame', 'BadRequest', 'TooManyClients', 'Full', 'DiskFailed', 'Damaged', 'NotLeader']
-const ROLES = ['follower', 'candidate', 'leader']
+const ROLES = ['follower', 'candidate', 'leader', 'joining']
 /** How long a client of a cluster waits for one server before it tries another, in milliseconds. */
 const PATIENCE = 5000
 const PENDING = [undefined, 'None', 'Pending', 'Posted', 'Voided', 'Expired']

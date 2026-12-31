@@ -65,6 +65,8 @@ pub struct Stats {
     /// Which of them this is, from 0.
     pub server: u64
     pub role: Role
+    /// A server that took the place of another and has not caught up: a follower without a vote.
+    pub joining: bool = false
     /// The server that leads, as far as this one knows, or `NOBODY`.
     pub leader: u64
     /// How many elections there have been.
@@ -232,11 +234,12 @@ pub fn Client.stats(mut c: Client) -> Stats needs { std.sys.Net, std.sys.Poll, s
     let role: Role = match v[11] {
         0 => .Follower
         1 => .Candidate
-        _ => .Leader
+        2 => .Leader
+        _ => .Follower
     }
     Stats {
         accounts: v[0], transfers: v[1], clients: v[2], uptime_ns: v[3], busy_ns: v[4], requests: v[5], refused: v[6], batches: v[7], events: v[8],
-        servers: v[9], server: v[10], role, leader: v[12], term: v[13], log: v[14], lag: v[15],
+        servers: v[9], server: v[10], role, joining: v[11] == 3, leader: v[12], term: v[13], log: v[14], lag: v[15],
     }
 }
 

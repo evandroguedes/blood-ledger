@@ -504,7 +504,7 @@ priv fn push_hello(mut out: std.bytes.Bytes, replica: Replica) {
 /// Hands the replica what the other servers sent.
 priv fn hear_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     for i in 0..s.conns.len() {
-        if s.conns[i].dialed { continue }
+        if s.conns[i].dialed || s.conns[i].gone { continue }
         while next_request(mut s.conns[i]) is .Some(header) {
             let first = s.conns[i].done + HEADER
             let body = s.conns[i].inbox.view_range(first, first + header.len)
@@ -520,7 +520,13 @@ priv fn hear_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.S
                     s.conns[i].leaving = true
                     break
                 }
-                s.conns[i].peer = std.bytes.load_u64_le(body, 8)
+                let peer = std.bytes.load_u64_le(body, 8)
+                // A server that connects anew has started again, or is a new one in its place.
+                // What its old connection still holds is not for this cluster any more.
+                for k in 0..s.conns.len() {
+                    if k != i && !s.conns[k].dialed && s.conns[k].peer == peer { s.conns[k].gone = true }
+                }
+                s.conns[i].peer = peer
             } else if body.len() < 16 || std.bytes.load_u64_le(body, 8) != s.conns[i].peer || !s.replica.receive(header.number, body)? {
                 s.conns[i].gone = true
                 break
@@ -629,7 +635,7 @@ priv fn is_create(header: Header, operation: Operation) -> bool {
 }
 
 /// A server that does not lead answers nothing but how it is doing, and says who leads.
-priv fn turn_away(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+priv fn turn_away(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error } {
     let leader = leader_address(s)
     for i in 0..s.conns.len() {
         while next_of_client(mut s.conns[i]) is .Some(header) {
@@ -836,7 +842,7 @@ priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Byt
             let t = s.totals
             let clients = s.conns.count({ conn => conn.peer == NOBODY })
             let role: u64 = match s.replica.role() {
-                .Follower => 0
+                .Follower => if s.replica.is_joining() { 3 } else { 0 }
                 .Candidate => 1
                 .Leader => 2
             }
