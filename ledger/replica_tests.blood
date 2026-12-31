@@ -1,0 +1,337 @@
+/// Writing in two steps, as the replicas of a cluster do: a batch is staged in the log first, and
+/// runs once the cluster has agreed on it. Until then it can be dropped again.
+namespace ledger
+
+priv const ROOMY: Tuning = Tuning { cache_pages: 256, interval: 100_000, replica: true }
+
+priv fn commit_all(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    while db.applied() < db.log_end() { let _ = db.commit_next()? }
+}
+
+test "a staged batch runs once it is committed, and not before" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_tuned(PATH, .EveryBatch, ROOMY)?
+        defer abandon(move db)
+        db.stage_accounts(two_accounts(), 1)?
+        db.stage_transfers([payment(1)], 1)?
+        db.sync_staged()?
+        assert db.log_end() == 2 && db.applied() == 0 && db.account_count() == 0
+        let _ = db.commit_next()?
+        assert db.applied() == 1 && db.account_count() == 2 && db.transfer_count() == 0
+        let _ = db.commit_next()?
+        assert db.transfer(u128(1))? is .Some(_)
+        // Only the cluster may change a replica.
+        assert try { db.create_transfers([payment(2)])?.len() == 9 } catch { Error.Replica => true, _ => false }
+    }
+}
+
+test "a dropped batch leaves no trace, and another takes its place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_tuned(PATH, .EveryBatch, ROOMY)?
+        defer abandon(move db)
+        db.stage_accounts(two_accounts(), 1)?
+        db.stage_transfers([payment(1)], 1)?
+        let at = db.sum_before(2)
+        db.stage_transfers([payment(2)], 1)?
+        db.stage_transfers([payment(3)], 1)?
+        db.drop_staged(2)?
+        assert db.log_end() == 2 && db.last_term() == 1 && db.sum_before(2) == at && db.sum_before(3) is .None
+        db.stage_nothing(2)?
+        db.stage_transfers([payment(4)], 2)?
+        assert db.last_term() == 2
+        // Opening it again changes nothing: what was staged still is.
+        let again = open_tuned("/other", .Never, ROOMY)?
+        abandon(std.mem.replace(mut db, move again))
+        abandon(std.mem.replace(mut db, open_tuned(PATH, .EveryBatch, ROOMY)?))
+        assert db.log_end() == 4 && db.applied() == 0 && db.last_term() == 2 && db.sum_before(2) == at
+        commit_all(mut db)?
+        assert db.transfer(u128(1))? is .Some(_) && db.transfer(u128(4))? is .Some(_)
+        assert db.transfer(u128(2))? is .None && db.transfer(u128(3))? is .None
+        assert is_sound(mut db)?
+    }
+}
+
+test "a checkpoint keeps the end of the log as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_tuned(PATH, .EveryBatch, ROOMY)?
+        defer abandon(move db)
+        db.stage_accounts(two_accounts(), 5)?
+        db.stage_transfers([payment(1)], 6)?
+        commit_all(mut db)?
+        db.stage_transfers([payment(2)], 7)?
+        let sums = [db.sum_before(2), db.sum_before(3)]
+        // Before the checkpoint only the last batch was staged, and so it is after.
+        db.checkpoint_now()?
+        assert db.applied() == 2 && db.log_end() == 3 && db.last_term() == 7 && [db.sum_before(2), db.sum_before(3)] == sums
+        abandon(std.mem.replace(mut db, open_tuned("/other", .Never, ROOMY)?))
+        abandon(std.mem.replace(mut db, open_tuned(PATH, .EveryBatch, ROOMY)?))
+        assert db.applied() == 2 && db.log_end() == 3 && db.last_term() == 7 && [db.sum_before(2), db.sum_before(3)] == sums
+        // With nothing staged, the new log is empty, and still knows the term of the last batch.
+        commit_all(mut db)?
+        db.checkpoint_now()?
+        abandon(std.mem.replace(mut db, open_tuned("/other", .Never, ROOMY)?))
+        abandon(std.mem.replace(mut db, open_tuned(PATH, .EveryBatch, ROOMY)?))
+        assert db.applied() == 3 && db.log_end() == 3 && db.last_term() == 7 && db.sum_before(3) == sums[1]
+        db.stage_transfers([payment(3)], 7)?
+        commit_all(mut db)?
+        assert db.transfer_count() == 3 && is_sound(mut db)?
+    }
+}
+
+test "frames of another log are refused unless they continue this one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let a = open_tuned("/a", .EveryBatch, ROOMY)?
+        defer abandon(move a)
+        let b = open_tuned("/b", .EveryBatch, ROOMY)?
+        defer abandon(move b)
+        a.stage_accounts(two_accounts(), 1)?
+        a.stage_transfers([payment(1)], 1)?
+        a.stage_transfers([payment(2)], 1)?
+        let all = std.bytes.Bytes.new()
+        assert a.read_frames(0, 1 << 20, mut all)? == .Some(3)
+        let rest = std.bytes.Bytes.new()
+        assert a.read_frames(1, 1 << 20, mut rest)? == .Some(2)
+        // Not from the start, cut short, or with a flipped bit.
+        assert !b.stage_frames(rest.view_of())?
+        assert !b.stage_frames(all.view_range(0, all.len() - 1))?
+        let damaged: Vec<u8> = Vec.from_fn(all.len()) { i => all.view_of()[i] }
+        damaged[300] = damaged[300] ^ 1
+        assert !b.stage_frames(damaged)?
+        assert b.log_end() == 0
+        assert b.stage_frames(all.view_of())? && b.log_end() == 3
+        assert !b.stage_frames(rest.view_of())?
+        assert b.sum_before(3) == a.sum_before(3)
+        // A small limit still gives one whole frame.
+        let one = std.bytes.Bytes.new()
+        assert a.read_frames(0, 100, mut one)? == .Some(1) && one.len() == 3 * RECORD
+        assert a.read_frames(3, 100, mut one)? == .Some(0)
+    }
+}
+
+/// Copies frames from one replica to another as a cluster would, and commits what the first has.
+priv fn follow(mut follower: Db, mut leader: Db, max: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frames = std.bytes.Bytes.new()
+    let count = leader.read_frames(follower.log_end(), max, mut frames)?
+    assert count is .Some(_)
+    assert follower.stage_frames(frames.view_of())?
+    follower.sync_staged()?
+}
+
+/// A leader runs random batches. A follower copies its log in pieces, late, with little memory,
+/// with frames of its own that must go again, and is closed or abandoned at any time. A ledger on
+/// its own runs the same batches. All three must end the same.
+test "a replica that copies the log of another ends the same" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let leading = Tuning { cache_pages: 110 + random.pick(200), interval: random.pick(40) + 1, replica: true, keep: 1 << 30 }
+        let following = Tuning { cache_pages: 110 + random.pick(200), interval: random.pick(40) + 1, replica: true, keep: random.pick(2) << 30 }
+        let leader = open_tuned("/leader", .EveryBatch, leading)?
+        defer abandon(move leader)
+        let follower = open_tuned("/follower", .EveryBatch, following)?
+        defer abandon(move follower)
+        let lazy = open_tuned("/lazy", .Never, LAZY)?
+        defer close(move lazy)?
+
+        leader.stage_accounts(random_accounts(), 1)?
+        let _ = leader.commit_next()?
+        let _ = lazy.create_accounts(random_accounts())?
+        let next_id: u64 = 1
+        for _ in 0..60u64 {
+            std.sys.Clock.Test.advance(std.time.nanos((random.pick(3) + 1) * NS_PER_SECOND))
+            let batch = random_batch(mut random, mut next_id, false)
+            if leader.stage_expiry(1)? == .Staged { let _ = leader.commit_next()? }
+            leader.stage_transfers(batch, 1)?
+            leader.sync_staged()?
+            let ours = match leader.commit_next()? {
+                .Transfers { results } => results
+                _ => []
+            }
+            assert ours == lazy.create_transfers(batch)?
+
+            if random.pick(3) == 0 {
+                // A frame that the cluster never agreed on, from a leader that is gone.
+                let end = follower.log_end()
+                follower.stage_nothing(7)?
+                if random.pick(2) == 0 {
+                    let frame = std.bytes.Bytes.new()
+                    assert follower.read_frames(end, 1 << 20, mut frame)? == .Some(1)
+                }
+                if random.pick(2) == 0 { follower.sync_staged()? }
+                if random.pick(2) == 0 { reopen_replica(mut follower, "/follower", following, true)? }
+                follower.drop_staged(end)?
+            }
+            for _ in 0..random.pick(4) { follow(mut follower, mut leader, 1 << (8 + random.pick(8)))? }
+            for _ in 0..random.pick(12) {
+                if follower.applied() < follower.log_end() && follower.applied() < leader.applied() { let _ = follower.commit_next()? }
+            }
+            if random.pick(6) == 0 { let _ = follower.tick()? }
+            // What the follower has is what the leader has, also read back from the log.
+            let at = random.pick(follower.log_end() + 1)
+            let ours = std.bytes.Bytes.new()
+            let theirs = std.bytes.Bytes.new()
+            if at < follower.log_end() && follower.read_frames(at, 1, mut ours)? is .Some(_) {
+                assert leader.read_frames(at, 1, mut theirs)? == .Some(1) && ours.view_of() == theirs.view_of()
+            }
+            if random.pick(8) == 0 { reopen_replica(mut follower, "/follower", following, random.pick(2) == 0)? }
+            if random.pick(12) == 0 {
+                reopen_replica(mut leader, "/leader", leading, random.pick(2) == 0)?
+                commit_all(mut leader)?
+            }
+        }
+        while follower.log_end() < leader.log_end() { follow(mut follower, mut leader, 1 << 16)? }
+        commit_all(mut follower)?
+        assert follower.sum_before(follower.log_end()) == leader.sum_before(leader.log_end())
+        let want = summary(mut lazy, next_id)?
+        assert summary(mut leader, next_id)? == want
+        assert summary(mut follower, next_id)? == want
+        assert is_sound(mut leader)? && is_sound(mut follower)?
+    }
+}
+
+priv fn reopen_replica(mut db: Db, path: str, tuning: Tuning, crash: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let other = open_tuned("/other", .Never, ROOMY)?
+    let old = std.mem.replace(mut db, move other)
+    if crash { abandon(move old) } else { close(move old)? }
+    let again = open_tuned(path, .EveryBatch, tuning)?
+    abandon(std.mem.replace(mut db, move again))
+}
+
+test "the log is kept for other replicas as long as asked, and no longer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for keep in [0u64, 2000, 1 << 30] {
+            let path = "/keep$keep"
+            let db = open_tuned(path, .EveryBatch, Tuning { cache_pages: 256, interval: 3, replica: true, keep })?
+            defer abandon(move db)
+            db.stage_accounts(two_accounts(), 1)?
+            for id in 1..=40u64 { db.stage_transfers([payment(id)], 1)? }
+            commit_all(mut db)?
+            db.checkpoint_now()?
+            let out = std.bytes.Bytes.new()
+            let first: u64 = 0
+            while db.read_frames(first, 1 << 20, mut out)? is .None { first += 1 }
+            // From there on everything is there, one log at a time. Every frame but the first is 256 bytes long.
+            let at = first
+            let bytes: u64 = 0
+            out.clear()
+            while db.read_frames(at, 1 << 20, mut out)? is .Some(count) {
+                if count == 0 { break }
+                at += count
+                bytes += out.len()
+                out.clear()
+            }
+            assert at == 41
+            if keep == 0 { assert first == 41 }
+            if keep == 2000 { assert first > 30 && first < 41 }
+            if keep == 1 << 30 { assert first == 0 && bytes == 41 * 256 + RECORD }
+            // The same after opening it again.
+            reopen_replica(mut db, path, Tuning { cache_pages: 256, interval: 3, replica: true, keep }, true)?
+            assert db.read_frames(first, 100, mut out)? is .Some(_)
+            assert first == 0 || db.read_frames(first - 1, 100, mut out)? is .None
+        }
+    }
+}
+
+/// Frames as a leader made them, and what a ledger looks like after each.
+priv struct Script {
+    frames: Vec<std.bytes.Bytes>
+    /// `after[n]` is the ledger with the first `n` frames run.
+    after: Vec<Summary>
+}
+
+/// Notes the newest frame, which is staged, and runs it.
+priv fn record(mut db: Db, mut script: Script) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    assert db.read_frames(db.log_end() - 1, 1 << 21, mut frame)? == .Some(1)
+    script.frames.push(frame)
+    let _ = db.commit_next()?
+    script.after.push(summary(mut db, IDS)?)
+}
+
+priv fn write_script(mut random: std.Tape) -> Script needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError } {
+    std.sys.Clock.Test.reset()
+    let db = open_tuned("/script", .Never, ROOMY)?
+    defer abandon(move db)
+    let script = Script { frames: [], after: [summary(mut db, IDS)?] }
+    db.stage_accounts(random_accounts(), 1)?
+    record(mut db, mut script)?
+    let next_id: u64 = 1
+    for _ in 0..12u64 {
+        std.sys.Clock.Test.advance(std.time.nanos((random.pick(3) + 1) * NS_PER_SECOND))
+        if db.stage_expiry(1)? == .Staged { record(mut db, mut script)? }
+        if random.pick(5) == 0 {
+            db.stage_nothing(2)?
+            record(mut db, mut script)?
+        }
+        db.stage_transfers(random_batch(mut random, mut next_id, false), 2)?
+        record(mut db, mut script)?
+    }
+    script
+}
+
+/// The term of frames that do not belong, and where the ids of their transfers begin.
+priv const STRANGE: u64 = 9000
+
+priv fn cramped(variant: u64) -> Tuning { Tuning { cache_pages: 110, interval: 9, replica: true, keep: variant % 2 * 4096 } }
+
+/// A replica gets the script: it stages each frame, syncs it, and commits a few frames behind.
+/// Now and then it drops the newest frame and gets it again, or takes a checkpoint. `confirmed`
+/// is how many frames it has synced and not dropped.
+priv fn receive(script: Script, variant: u64, mut confirmed: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let db = open_tuned(PATH, .EveryBatch, cramped(variant))?
+    defer abandon(move db)
+    for n in 0..script.frames.len() {
+        if (n + variant) % 5 == 3 {
+            // A batch from a leader that the cluster turned down, which must make way.
+            db.stage_transfers(Vec.from_fn(12) { i => payment(STRANGE + i) }, STRANGE)?
+            db.sync_staged()?
+            db.drop_staged(n)?
+        }
+        assert db.stage_frames(script.frames[n].view_of())?
+        db.sync_staged()?
+        confirmed = n + 1
+        let behind = (n * 7 + variant) % 4
+        while db.applied() + behind < db.log_end() { let _ = db.commit_next()? }
+        if (n + variant) % 6 == 5 { db.checkpoint_now()? }
+    }
+}
+
+/// Opens the replica after an accident. Its log must be the script's up to a point that is not
+/// before `confirmed`, and running it must give what the script says, also after the rest.
+priv fn replica_recovers(script: Script, variant: u64, confirmed: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let db = open_tuned(PATH, .EveryBatch, cramped(variant))?
+    defer abandon(move db)
+    let end = db.log_end()
+    if end < confirmed || end > confirmed + 1 || end > script.frames.len() || db.applied() > end { return false }
+    if end == confirmed + 1 && db.last_term() == STRANGE {
+        db.drop_staged(confirmed)?
+        end = confirmed
+    }
+    if end > 0 {
+        let .Some(last) = frame_info(script.frames[end - 1].view_of()) else { return false }
+        if db.sum_before(end) != .Some(last.sum) || db.last_term() != last.term { return false }
+    }
+    commit_all(mut db)?
+    if summary(mut db, IDS)? != script.after[end] || !is_sound(mut db)? { return false }
+    for n in end..script.frames.len() { if !db.stage_frames(script.frames[n].view_of())? { return false } }
+    db.sync_staged()?
+    commit_all(mut db)?
+    summary(mut db, IDS)? == script.after[script.frames.len()] && is_sound(mut db)?
+}
+
+test "power loss leaves a replica every frame that it synced" (seed: u64, mut random: std.Tape) {
+    let script = provide { std.sys.MemFs, std.sys.Clock.Test } { write_script(mut random)? }
+    let variant = random.pick(60)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        new_disk(0, false)?
+        let confirmed: u64 = 0
+        receive(script, variant, mut confirmed)?
+        let count = edges()?
+        assert confirmed == script.frames.len() && replica_recovers(script, variant, confirmed)?
+        for _ in 0..25u64 {
+            new_disk(random.pick(count) + 1, random.pick(2) == 0)?
+            confirmed = 0
+            receive(script, variant, mut confirmed) catch { _ => {} }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: random.pick(1000) })?
+            assert try { replica_recovers(script, variant, confirmed)? } catch { _ => false }
+        }
+    }
+}

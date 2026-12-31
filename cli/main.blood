@@ -95,6 +95,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         ledger.Error.Full => report("the ledger is full")
         ledger.Error.CacheTooSmall => report("the batch does not fit in the cache")
         ledger.Error.Broken => report("an earlier write failed")
+        ledger.Error.Replica => report("this ledger is a replica of a cluster: use the address of its servers")
         ledger_net.Error.BadAddress => report("this address is not known")
         ledger_net.Error.NoAnswer => report("the server does not answer")
         ledger_net.Error.Refused { status } => report("the server refused: ${short("$status")}")
