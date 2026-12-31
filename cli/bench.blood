@@ -1,5 +1,5 @@
 /// The `bench` command: random transfers between random accounts, in full batches.
-namespace blood_ledger
+namespace tiger_blood
 
 @derive(Copy)
 priv struct Load {

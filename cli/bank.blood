@@ -1,5 +1,5 @@
 /// The ledger that a command works on: a directory on this computer, or a server.
-namespace blood_ledger
+namespace tiger_blood
 
 pub linear enum Bank {
     Here { db: ledger.Db }

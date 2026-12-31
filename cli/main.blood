@@ -1,10 +1,10 @@
-/// `blood-ledger`: create accounts, move money, look at a ledger, and serve it to other programs.
+/// `tiger-blood`: create accounts, move money, look at a ledger, and serve it to other programs.
 /// LEDGER is a directory, the address of a server, or the addresses of the servers of a cluster
 /// with commas in between.
-namespace blood_ledger
+namespace tiger_blood
 
 @derive(cli.Command)
-@cli.Command(name: "blood-ledger")
+@cli.Command(name: "tiger-blood")
 pub enum Command {
     /// Create an account
     Account {
@@ -124,7 +124,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
 }
 
 priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("blood-ledger: $message")
+    std.sys.Stdio.eprintln("tiger-blood: $message")
     1
 }
 

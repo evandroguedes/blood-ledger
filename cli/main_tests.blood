@@ -1,6 +1,6 @@
 /// The commands end to end, on a computer that exists only in memory. `clients/node/client.test.js`
 /// runs the program on a real one.
-namespace blood_ledger
+namespace tiger_blood
 
 priv layer Machine = { std.sys.MemFs, std.sys.Stdio.Capture, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Signals.Test }
 

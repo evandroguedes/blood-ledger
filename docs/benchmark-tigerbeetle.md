@@ -1,9 +1,9 @@
 # Compared with TigerBeetle
 
-Both ledgers, on one machine, with the same transfers. Measured on 2026-12-31 with blood-ledger at `4a4e5b0` (Blood
+Both ledgers, on one machine, with the same transfers. Measured on 2026-12-31 with tiger-blood at `4a4e5b0` (Blood
 0.0.28) and the official build of TigerBeetle 0.18.2.
 
-| Workload | blood-ledger, transfers/s | TigerBeetle, transfers/s | Ratio |
+| Workload | tiger-blood, transfers/s | TigerBeetle, transfers/s | Ratio |
 |---|---:|---:|---:|
 | 5 million transfers, one client, batches of 8189 | **928,000** | 494,000 | 1.9 |
 | The same with four clients | **787,000** | 423,000 | 1.9 |
@@ -17,7 +17,7 @@ transfer**, so read [what is not equal](#what-is-not-equal) before you quote a n
 
 Batch waits in milliseconds, for the same runs:
 
-| Workload | blood-ledger: median, 99% within | TigerBeetle: median, 99% within |
+| Workload | tiger-blood: median, 99% within | TigerBeetle: median, 99% within |
 |---|---:|---:|
 | One client | 7.8, 22 | 14, 35 |
 | Four clients | 40, 67 | 69, 139 |
@@ -28,14 +28,14 @@ Batch waits in milliseconds, for the same runs:
 
 Size, measured the same way for both:
 
-| | blood-ledger | TigerBeetle |
+| | tiger-blood | TigerBeetle |
 |---|---:|---:|
 | Program file | 1.4 MB | 19.4 MB, with five releases in it; the code and constants of one are 3.6 MB |
 | Most memory used by a server, 5 million transfers | 0.84 GB | 3.1 GB |
 | Most memory used by a server, 40 million transfers | 1.17 GB | 3.1 GB |
 | Disk after 40 million transfers | 7.6 GB | 36.7 GB |
 
-Memory is the server's peak resident memory. TigerBeetle allocates all of its memory when it starts. blood-ledger's
+Memory is the server's peak resident memory. TigerBeetle allocates all of its memory when it starts. tiger-blood's
 grows until its cache is full, and it also uses the operating system's file cache, which is not in this number.
 
 ## What was equal
@@ -43,22 +43,22 @@ grows until its cache is full, and it also uses the operating system's file cach
 - **The machine:** a cloud virtual machine with 4 cores (Xeon, 2.3 GHz), 16 GB of memory and ext4. Only one ledger ran
   at a time, and they took turns at going first. The load generator and the servers shared the cores.
 - **The load:** one [program](../bench/load.c) makes the same transfers in the same order for both. It uses
-  TigerBeetle's own C client library for TigerBeetle, and blood-ledger's protocol over TCP for blood-ledger.
+  TigerBeetle's own C client library for TigerBeetle, and tiger-blood's protocol over TCP for tiger-blood.
 - **Durability:** both answer once a transfer is synced to disk: TigerBeetle writes with `O_DIRECT` and `O_DSYNC`,
-  blood-ledger calls `fsync`. In the cluster, both wait for two of three servers.
+  tiger-blood calls `fsync`. In the cluster, both wait for two of three servers.
 - **Memory:** both had a cache of 1 GiB for data. The servers ran under one limit of 4 GiB, or 12 GiB for the cluster,
   that includes the operating system's file cache.
-- **Processor features:** blood-ledger was built for `x86-64-v3`, not for this exact processor.
+- **Processor features:** tiger-blood was built for `x86-64-v3`, not for this exact processor.
 - **Correctness:** every result was checked, and at the end the accounts' totals had to add up to what was sent.
 
 ## What is not equal
 
 - **TigerBeetle indexes more.** It keeps indexes over a transfer's accounts, amount, code, ledger and more, and a
-  record of each balance change, so that it can answer queries that blood-ledger can't. This can't be turned off. It
+  record of each balance change, so that it can answer queries that tiger-blood can't. This can't be turned off. It
   costs time and explains much of the disk use.
 - **TigerBeetle protects against more.** For example, a server of a cluster repairs damaged data from the others.
-  blood-ledger notices damage and stops.
-- **TigerBeetle is ready for real money.** It has years of testing behind it. blood-ledger is new, and its language is
+  tiger-blood notices damage and stops.
+- **TigerBeetle is ready for real money.** It has years of testing behind it. tiger-blood is new, and its language is
   pre-alpha.
 - **The cluster ran on one machine.** Three servers and the client shared 4 cores and one disk. TigerBeetle uses more
   processor time, so this hurts it more. On three machines with a network between them, the result may differ.
@@ -121,12 +121,12 @@ You need Linux on x86-64, Clang, `libdeflate-dev`, and from TigerBeetle 0.18.2: 
 and `libtb_client.so` from its Python package (`pip download --no-deps tigerbeetle==0.18.2`, then unzip it).
 
 ```sh
-BLOOD_CPU=x86-64-v3 blood build blood_ledger.main --release -o blood-ledger
+BLOOD_CPU=x86-64-v3 blood build tiger_blood.main --release -o tiger-blood
 clang -O2 -march=native -I DIRECTORY_OF_THE_HEADER bench/load.c -o load \
     DIRECTORY_OF_THE_LIBRARY/libtb_client.so -Wl,-rpath,DIRECTORY_OF_THE_LIBRARY -ldeflate -lpthread
 
 # Repeats, servers, clients, accounts, transfers, batch, requests under way, ids:
-BLOOD=./blood-ledger TB=./tigerbeetle LOAD=./load bench/run.sh new-directory 3 1 1 10000 5000000 8189 1 growing
+BLOOD=./tiger-blood TB=./tigerbeetle LOAD=./load bench/run.sh new-directory 3 1 1 10000 5000000 8189 1 growing
 ```
 
 The first line of the table takes about a minute and 7 GB of disk, and the last about 15 minutes and 40 GB.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs one workload on both ledgers in turn, on this machine, and prints one line per run.
 #
-#   BLOOD=path/to/blood-ledger TB=path/to/tigerbeetle LOAD=path/to/load \
+#   BLOOD=path/to/tiger-blood TB=path/to/tigerbeetle LOAD=path/to/load \
 #       ./run.sh NEW_DIRECTORY REPEATS SERVERS CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random
 #
 # Each run starts from an empty ledger. With MEMORY_CGROUP set to a memory cgroup (v1), the servers run in it, so

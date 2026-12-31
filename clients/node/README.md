@@ -1,6 +1,6 @@
 # Node.js client
 
-Talks to a [blood-ledger](../../README.md) server. It has no dependencies and needs Node.js 20.15 or newer.
+Talks to a [tiger-blood](../../README.md) server. It has no dependencies and needs Node.js 20.15 or newer.
 
 It isn't on npm. Copy `index.js` and `index.d.ts` into your project, or install this folder:
 
@@ -9,7 +9,7 @@ npm install ./blood-ledger/clients/node
 ```
 
 ```js
-import { Client, id } from 'blood-ledger-client'
+import { Client, id } from 'tiger-blood-client'
 
 const client = new Client('127.0.0.1:7171')
 
@@ -63,6 +63,6 @@ show how to do common things.
 ## Tests
 
 ```sh
-blood build blood_ledger.main -o blood-ledger   # in the main folder
+blood build tiger_blood.main -o tiger-blood   # in the main folder
 cd clients/node && node --test
 ```

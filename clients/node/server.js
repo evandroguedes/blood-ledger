@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from './index.js'
 
-export const PROGRAM = process.env.BLOOD_LEDGER ?? new URL('../../blood-ledger', import.meta.url).pathname
+export const PROGRAM = process.env.TIGER_BLOOD ?? new URL('../../tiger-blood', import.meta.url).pathname
 
 /** Starts a server on `directory` and answers once it listens. */
 export async function serve(directory, port = 0) {

@@ -1,11 +1,11 @@
-// One load generator for blood-ledger and TigerBeetle: the same transfers, in the same order,
+// One load generator for tiger-blood and TigerBeetle: the same transfers, in the same order,
 // from the same number of clients, timed in the same way. Only the way to send them differs:
-// blood-ledger's protocol over a socket, or TigerBeetle's own C client library.
+// tiger-blood's protocol over a socket, or TigerBeetle's own C client library.
 //
 //   load blood|tb ADDRESSES CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random
 //
 // Each client keeps INFLIGHT requests of BATCH transfers under way. TigerBeetle's library packs
-// small requests that are waiting into one message, and blood-ledger's server does the same.
+// small requests that are waiting into one message, and tiger-blood's server does the same.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "tb_client.h"
 
-#define MAX_BATCH 8189 // TigerBeetle's most; blood-ledger takes one more
+#define MAX_BATCH 8189 // TigerBeetle's most; tiger-blood takes one more
 #define HEADER 24
 #define CREATED 0xffffffffu // the same in both
 
@@ -38,7 +38,7 @@ static tb_uint128_t make_id(uint64_t n) { return random_ids ? ((tb_uint128_t)mix
 
 typedef struct slot {
     tb_batch_t packet;
-    uint8_t *frame; // a header for blood-ledger, then the events
+    uint8_t *frame; // a header for tiger-blood, then the events
     uint32_t count;
     uint64_t sent;
     struct slot *next;
@@ -75,7 +75,7 @@ static void on_done(uintptr_t context, tb_batch_t *packet, uint64_t timestamp, c
     pthread_mutex_unlock(&c->lock);
 }
 
-// ---- blood-ledger
+// ---- tiger-blood
 
 static void send_all(int fd, const uint8_t *p, size_t n) {
     while (n) { ssize_t k = send(fd, p, n, MSG_NOSIGNAL); if (k <= 0) die("send"); p += k; n -= k; }

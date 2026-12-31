@@ -1,5 +1,5 @@
 // Runs a real cluster of three servers, and kills them. Build the server first:
-//   blood build blood_ledger.main -o blood-ledger
+//   blood build tiger_blood.main -o tiger-blood
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
