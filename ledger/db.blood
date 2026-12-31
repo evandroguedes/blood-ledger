@@ -631,3 +631,6 @@ priv fn keys_of(ids: [uint.U128]) -> Vec<Key> {
     for id in ids { keys.push(key_of(id)) }
     keys
 }
+
+/// Whether an earlier call failed half way, so that this ledger must be closed and opened again.
+pub fn Db.is_broken(db: Db) -> bool { db.broken }

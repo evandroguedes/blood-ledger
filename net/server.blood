@@ -1,0 +1,573 @@
+/// The server: one thread that owns the ledger and talks to every client.
+///
+/// It works in turns. In each turn it reads what clients sent, runs all complete requests, and
+/// sends the answers. Transfers that different clients sent in the meantime run as one batch with
+/// one disk sync, so the more clients are waiting, the more work each sync does.
+///
+/// An answer is only sent once its batch is safe on disk. A client that hears nothing, because
+/// the server or the network failed, sends the same events again: their ids make that harmless.
+namespace ledger_net
+
+pub const DEFAULT_PORT: u16 = 7171
+
+pub struct ServerOptions {
+    /// Anyone who can connect can move money, so listen only where nobody else can.
+    pub listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(DEFAULT_PORT)
+    /// More are turned away. Each can use up to 3 MiB of memory.
+    pub max_clients: u64 = 128
+}
+
+/// A client's requests are read up to this many bytes ahead. One frame always fits.
+priv const MAX_INBOX: u64 = 1 << 20
+/// A client with this many unread bytes of answers gets no more until it reads some.
+priv const MAX_OUTBOX: u64 = 1 << 20
+/// When a new client finds the server full, one that said nothing for this long makes way.
+priv const IDLE: u64 = 60_000_000_000
+/// How long the server waits when there is nothing to do.
+priv const REST: u64 = 1_000_000_000
+/// How long clients get to read their last answers when the server stops.
+priv const FAREWELL: u64 = 5_000_000_000
+
+priv const LISTENER: u64 = 0
+priv const SIGNALS: u64 = 1
+priv const FIRST_CLIENT: u64 = 2
+
+priv linear struct Socket { fd: std.os.Fd }
+
+/// What the server knows about a client, apart from the socket.
+priv struct Conn {
+    /// Names the client in poll events. Never used twice.
+    token: u64
+    /// Bytes received. Those before `done` are handled.
+    inbox: std.bytes.Bytes
+    done: u64
+    /// The request at `done`, once it is whole and checked.
+    next: Option<Header>
+    /// Answers. Those before `sent` are gone.
+    outbox: std.bytes.Bytes
+    sent: u64
+    /// When it last sent something.
+    heard: u64
+    /// What the poller watches for.
+    reads: bool
+    writes: bool
+    /// It will send no more. What it did send is still answered.
+    ended: bool
+    /// Hang up once the outbox is empty.
+    leaving: bool
+    /// Hang up now.
+    gone: bool
+}
+
+/// Part of a batch: the events of one request.
+@derive(Copy)
+priv struct Part {
+    conn: u64
+    id: u64
+    count: u64
+}
+
+/// Totals since the server started.
+@derive(Copy, Default)
+priv struct Totals {
+    requests: u64
+    refused: u64
+    batches: u64
+    events: u64
+    busy_ns: u64
+}
+
+pub linear struct Server {
+    priv db: ledger.Db
+    priv poll: std.sys.Poller
+    priv listener: std.os.Fd
+    /// Each client's socket, and the rest of it at the same place in `conns`.
+    priv sockets: Vec<Socket>
+    priv conns: Vec<Conn>
+    priv max_clients: u64
+    priv next_token: u64
+    priv ready: Vec<std.sys.PollEvent>
+    /// Whether the ledger may have background work.
+    priv work_left: bool
+    priv stopping: bool
+    priv started: u64
+    priv totals: Totals
+    // The batch being put together. Only one of the first two is in use.
+    priv accounts: Vec<ledger.Account>
+    priv transfers: Vec<ledger.Transfer>
+    priv parts: Vec<Part>
+}
+
+/// Starts listening. The server owns the ledger until `Server.stop` gives it back.
+pub fn start(move db: ledger.Db, options: ServerOptions = .{}) -> Server
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let db = move db
+    errdefer ledger.abandon(move db)
+    let listener = std.sys.Net.listen(options.listen, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), token(LISTENER), std.sys.Interest.of(.Readable))?
+    Server {
+        db: move db
+        poll
+        listener: move listener
+        sockets: Vec.new_linear<Socket>()
+        conns: []
+        max_clients: options.max_clients
+        next_token: FIRST_CLIENT
+        ready: Vec.with_capacity(std.sys.POLL_BATCH)
+        work_left: true
+        stopping: false
+        started: std.sys.Clock.now()
+        totals: Totals.default()
+        accounts: []
+        transfers: []
+        parts: []
+    }
+}
+
+/// Serves until the process is told to stop (SIGINT or SIGTERM), then finishes what it has
+/// received and closes the ledger. Fails when the ledger can't go on, most likely because the disk
+/// failed: start again to continue from what is safe on disk.
+pub fn serve(move db: ledger.Db, options: ServerOptions = .{})
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ledger.Error, std.sys.IoError }
+{
+    let accounts = db.account_count()
+    let transfers = db.transfer_count()
+    let s = start(move db, options)?
+    {
+        errdefer ledger.abandon(s.stop())
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+            std.sys.Poll.register_fd(mut s.poll, fd, token(SIGNALS), std.sys.Interest.of(.Readable))?
+        }
+        std.sys.Stdio.eprintln("listening on ${options.listen.text()} with $accounts accounts and $transfers transfers")
+        while !s.stopping { s.turn(REST)? }
+        std.sys.Stdio.eprintln("stopping")
+        s.say_goodbye()?
+    }
+    ledger.close(s.stop())?
+}
+
+/// Hangs up on everyone and gives the ledger back.
+pub fn Server.stop(move s: Server) -> ledger.Db needs { std.sys.Net, std.sys.Poll } {
+    let Server { db, poll, listener, sockets, .. } = move s
+    Vec.drain_with<Socket>(move sockets, |move socket: Socket| {
+        let Socket { fd } = move socket
+        std.sys.Net.close_quiet(move fd)
+    })
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Poll.close(mut poll) ?? ()
+    move db
+}
+
+/// The port the server listens on, for when `ServerOptions.listen` left it to the system.
+pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(s.listener)? }
+
+/// Waits up to `wait_ns` for clients and does all there is to do.
+pub fn Server.turn(mut s: Server, wait_ns: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ledger.Error, std.sys.IoError }
+{
+    let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(if s.work_left { 0 } else { wait_ns }))?
+    let start = std.sys.Clock.now()
+    if s.ready.len() == 0 {
+        s.work_left = s.db.tick()?
+        for conn in mut s.conns {
+            // Quiet clients need no room for a big batch.
+            if conn.inbox.is_empty() && conn.outbox.is_empty() {
+                conn.inbox = std.bytes.Bytes.new()
+                conn.outbox = std.bytes.Bytes.new()
+            }
+        }
+    }
+    let accepting = false
+    for n in 0..s.ready.len() {
+        let event = s.ready[n]
+        match event.token.raw {
+            LISTENER => accepting = true
+            SIGNALS => s.stopping = true
+            _ => if s.conns.find_index({ conn => conn.token == event.token.raw }) is .Some(i) {
+                if event.writable { send(mut s.conns[i], s.sockets.view_linear()[i].fd) }
+                if event.readable || event.hangup || event.error { receive(mut s.conns[i], s.sockets.view_linear()[i].fd, start) }
+            }
+        }
+    }
+    run_requests(mut s)?
+    for i in 0..s.conns.len() {
+        s.conns[i].inbox.consume(s.conns[i].done)
+        s.conns[i].done = 0
+        if s.conns[i].ended && s.conns[i].next is .None { s.conns[i].leaving = true }
+        send(mut s.conns[i], s.sockets.view_linear()[i].fd)
+        watch(mut s.poll, mut s.conns[i], s.sockets.view_linear()[i].fd)?
+    }
+    hang_up(mut s)
+    if accepting { accept(mut s, start)? }
+    s.totals.busy_ns += std.sys.Clock.now() - start
+}
+
+priv fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
+
+// --- Sockets ---
+
+priv fn accept(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    loop () {
+        let fd = std.sys.Net.accept_nonblocking(s.listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { kind, .. } => {
+                // The client gave up already, or there are no descriptors left. Clients who are here
+                // go on, and the short pause keeps this from taking all the time.
+                std.sys.Stdio.eprintln("cannot accept a client: $kind")
+                std.sys.Clock.sleep(std.time.millis(10))
+                return
+            }
+        }
+        if s.conns.len() >= s.max_clients { make_way(mut s, now) }
+        let full = s.conns.len() >= s.max_clients
+        let conn = Conn {
+            token: s.next_token
+            inbox: std.bytes.Bytes.new()
+            done: 0
+            next: .None
+            outbox: std.bytes.Bytes.new()
+            sent: 0
+            heard: now
+            reads: true
+            writes: false
+            ended: false
+            leaving: false
+            gone: false
+        }
+        s.next_token += 1
+        if full {
+            // Tell it why, if it listens, and forget it.
+            let start = begin_frame(mut conn.outbox, 0, .TooManyClients, 0)
+            end_frame(mut conn.outbox, start)
+            let _ = try std.sys.Net.send_from(fd, conn.outbox, 0)
+            std.sys.Net.close_quiet(move fd)
+            continue()
+        }
+        std.sys.Poll.register_fd(mut s.poll, fd.borrow(), token(conn.token), std.sys.Interest.of(.Readable)) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+        s.sockets.push_linear(Socket { fd: move fd })
+        s.conns.push(conn)
+        continue()
+    }
+}
+
+/// Hangs up on the client that has been quiet for longest, if that is long enough.
+priv fn make_way(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let quiet: u64 = 0
+    for i in 0..s.conns.len() { if s.conns[i].heard < s.conns[quiet].heard { quiet = i } }
+    if quiet < s.conns.len() && now.saturating_sub(s.conns[quiet].heard) >= IDLE {
+        s.conns[quiet].gone = true
+        hang_up(mut s)
+    }
+}
+
+/// Drops the clients marked as gone.
+priv fn hang_up(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < s.conns.len() {
+        if !s.conns[i].gone {
+            i += 1
+            continue
+        }
+        let _ = s.conns.swap_remove(i) catch { std.NotFound {} => return }
+        let Socket { fd } = s.sockets.swap_remove(i) catch { std.NotFound {} => return }
+        std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Reads what the client sent, as far as there is room.
+priv fn receive(mut conn: Conn, fd: std.os.Fd, now: u64) needs { std.sys.Net } {
+    loop () {
+        let have = conn.inbox.len()
+        if conn.ended || conn.leaving || conn.gone || have >= MAX_INBOX { return }
+        let room = std.num.min(MAX_INBOX - have, std.num.max<u64>(have, 64 * 1024))
+        let got = std.sys.Net.recv_upto(fd, mut conn.inbox, room) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                conn.gone = true
+                return
+            }
+        }
+        if got == 0 { conn.ended = true }
+        conn.heard = now
+        continue()
+    }
+}
+
+/// Sends the client as much of its answers as it takes.
+priv fn send(mut conn: Conn, fd: std.os.Fd) needs { std.sys.Net } {
+    while !conn.gone && conn.sent < conn.outbox.len() {
+        conn.sent += std.sys.Net.send_from(fd, conn.outbox, conn.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                conn.gone = true
+                return
+            }
+        }
+    }
+    conn.outbox.clear()
+    conn.sent = 0
+    if conn.leaving { conn.gone = true }
+}
+
+
+/// Tells the poller what to wait for next from the client.
+priv fn watch(mut poll: std.sys.Poller, mut conn: Conn, fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if conn.gone { return }
+    let writes = conn.outbox.len() > 0
+    let reads = !writes || (!conn.ended && !conn.leaving && conn.inbox.len() < MAX_INBOX && has_room(conn))
+    if reads == conn.reads && writes == conn.writes { return }
+    let interest = std.sys.Interest.empty()
+    if reads { interest = interest.with(.Readable) }
+    if writes { interest = interest.with(.Writable) }
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), token(conn.token), interest)?
+    conn.reads = reads
+    conn.writes = writes
+}
+
+/// Runs what was received and gives clients a moment to read the answers.
+priv fn Server.say_goodbye(mut s: Server)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ledger.Error, std.sys.IoError }
+{
+    run_requests(mut s)?
+    let end = std.sys.Clock.now() + FAREWELL
+    loop () {
+        for i in 0..s.conns.len() {
+            s.conns[i].leaving = true
+            send(mut s.conns[i], s.sockets.view_linear()[i].fd)
+        }
+        hang_up(mut s)
+        if s.conns.len() == 0 || std.sys.Clock.now() >= end { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+        continue()
+    }
+}
+
+// --- Requests ---
+
+/// Runs every whole request. Each client's requests run in the order it sent them.
+priv fn run_requests(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    loop () {
+        let before = s.totals.requests
+        // Whatever stands first in line with each client: transfers together, then accounts, then reads.
+        run_creates(mut s, .CreateTransfers)?
+        run_creates(mut s, .CreateAccounts)?
+        run_reads(mut s)?
+        if s.totals.requests == before { return }
+        s.work_left = true
+        continue()
+    }
+}
+
+/// Whether the client may have more answers before it reads those it has.
+priv fn has_room(conn: Conn) -> bool { conn.outbox.len() - conn.sent < MAX_OUTBOX }
+
+/// The client's next request, once it is whole.
+priv fn next_request(mut conn: Conn) -> Option<Header> {
+    if conn.leaving || conn.gone { return .None }
+    if conn.next is .None {
+        match next_frame(conn.inbox.view_range(conn.done, conn.inbox.len())) {
+            .Partial => {}
+            .Whole { header } => conn.next = .Some(header)
+            .Bad => {
+                refuse(mut conn, 0, 0, .BadFrame)
+                conn.leaving = true
+            }
+        }
+    }
+    if !has_room(conn) { return .None }
+    conn.next
+}
+
+/// Marks the request at the front as handled.
+priv fn request_done(mut s: Server, i: u64, header: Header) {
+    s.conns[i].next = .None
+    s.conns[i].done += HEADER + header.len
+    s.totals.requests += 1
+}
+
+priv fn refuse(mut conn: Conn, number: u16, id: u64, status: Status) {
+    let start = begin_frame(mut conn.outbox, number, status, id)
+    end_frame(mut conn.outbox, start)
+}
+
+/// Whether this is a well-formed request to create something.
+priv fn is_create(header: Header, operation: Operation) -> bool {
+    header.operation == .Some(operation) && header.len % ledger.RECORD == 0
+}
+
+/// Runs all requests of one kind that come next with some client, in as few batches as possible.
+priv fn run_creates(mut s: Server, operation: Operation) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    let size: u64 = 0
+    for i in 0..s.conns.len() {
+        while next_request(mut s.conns[i]) is .Some(header) {
+            if !is_create(header, operation) { break }
+            let count = header.len / ledger.RECORD
+            if size + count > ledger.MAX_BATCH {
+                run_batch(mut s, operation, size)?
+                size = 0
+            }
+            let first = s.conns[i].done + HEADER
+            let body = s.conns[i].inbox.view_range(first, first + header.len)
+            let open_chain = false
+            for n in 0..count {
+                if operation == .CreateTransfers {
+                    let t = ledger.load_transfer(body, n * ledger.RECORD)
+                    open_chain = t.flags.linked
+                    s.transfers.push(t)
+                } else {
+                    let a = ledger.load_account(body, n * ledger.RECORD)
+                    open_chain = a.flags.linked
+                    s.accounts.push(a)
+                }
+            }
+            s.parts.push(Part { conn: i, id: header.id, count })
+            size += count
+            request_done(mut s, i, header)
+            // A chain left open must not go on in the events of someone else.
+            if open_chain {
+                run_batch(mut s, operation, size)?
+                size = 0
+            }
+        }
+    }
+    if s.parts.len() > 0 { run_batch(mut s, operation, size)? }
+}
+
+/// Runs the collected events and answers everyone who sent some.
+priv fn run_batch(mut s: Server, operation: Operation, size: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    let parts = std.mem.take(mut s.parts)
+    s.totals.batches += 1
+    s.totals.events += size
+    let results = std.bytes.Bytes.with_capacity(size * RESULT)
+    let status: Status = try {
+        if operation == .CreateTransfers {
+            for r in s.db.create_transfers(s.transfers)? { push_result(mut results, r.timestamp, code_of<ledger.TransferStatus>(TRANSFER_CODES, r.status)) }
+        } else {
+            for r in s.db.create_accounts(s.accounts)? { push_result(mut results, r.timestamp, code_of<ledger.AccountStatus>(ACCOUNT_CODES, r.status)) }
+        }
+        .Ok
+    } catch {
+        ledger.Error.Full => .Full
+        std.sys.IoError { path, kind } => {
+            // When the log could not take the batch, nothing happened and the ledger goes on.
+            if s.db.is_broken() { fail std.sys.IoError { path, kind } }
+            std.sys.Stdio.eprintln("a batch could not be saved: $path: $kind")
+            .DiskFailed
+        }
+        e => fail e
+    }
+    s.transfers.clear()
+    s.accounts.clear()
+    let at: u64 = 0
+    for part in parts {
+        let start = begin_frame(mut s.conns[part.conn].outbox, number_of(operation), status, part.id)
+        if status == .Ok { s.conns[part.conn].outbox.push_bytes(results.view_range(at, at + part.count * RESULT)) }
+        end_frame(mut s.conns[part.conn].outbox, start)
+        at += part.count * RESULT
+    }
+    if status != .Ok { s.totals.refused += parts.len() }
+}
+
+/// Answers requests that change nothing, and those that make no sense.
+priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    let current = false
+    for i in 0..s.conns.len() {
+        while next_request(mut s.conns[i]) is .Some(header) {
+            if is_create(header, .CreateTransfers) || is_create(header, .CreateAccounts) { break }
+            if !current {
+                // Balances must not count holds that ran out.
+                s.db.expire_pending()?
+                current = true
+            }
+            run_read(mut s, i, header)?
+            request_done(mut s, i, header)
+        }
+    }
+}
+
+priv fn run_read(mut s: Server, i: u64, header: Header) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    let first = s.conns[i].done + HEADER
+    let body = s.conns[i].inbox.view_range(first, first + header.len)
+    let out = std.mem.take(mut s.conns[i].outbox)
+    let start = begin_frame(mut out, header.number, .Ok, header.id)
+    let status: Status = try {
+        if answer(mut s, header, body, mut out)? { .Ok } else { .BadRequest }
+    } catch {
+        ledger.Error.Corrupt { file, offset } => {
+            std.sys.Stdio.eprintln("the ledger is damaged: file $file at byte $offset")
+            .Damaged
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("a read failed: $path: $kind")
+            .DiskFailed
+        }
+        e => fail e
+    }
+    if status != .Ok {
+        s.totals.refused += 1
+        out.truncate(start)
+        start = begin_frame(mut out, header.number, status, header.id)
+    }
+    end_frame(mut out, start)
+    s.conns[i].outbox = move out
+}
+
+/// Pushes the answer's body to `out`, or answers false when the request makes no sense.
+priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError }
+{
+    let .Some(operation) = header.operation else { return false }
+    match operation {
+        .LookupAccounts | .LookupTransfers | .PendingStatuses => {
+            if body.len() % ID != 0 || body.len() / ID > ledger.MAX_BATCH { return false }
+            let ids = Vec.from_fn(body.len() / ID) { n => ledger.load_u128(body, n * ID) }
+            match operation {
+                .LookupAccounts => for a in s.db.lookup_accounts(ids)? { push_account(mut out, a) }
+                .LookupTransfers => for t in s.db.lookup_transfers(ids)? { push_transfer(mut out, t) }
+                _ => for id in ids {
+                    // Zero is for a transfer that does not exist.
+                    let code = match s.db.pending_status(id)? {
+                        .Some(status) => place<ledger.PendingStatus>(PENDING, status) + 1
+                        .None => 0
+                    }
+                    out.push_u32_le(code.to_u32())
+                }
+            }
+        }
+        .AccountTransfers => {
+            if body.len() != 32 { return false }
+            let limit = std.num.min(std.bytes.load_u64_le(body, 24), ledger.MAX_BATCH)
+            let before = std.bytes.load_u64_le(body, 16)
+            for t in s.db.account_transfers(ledger.load_u128(body, 0), limit, before)? { push_transfer(mut out, t) }
+        }
+        .ListAccounts => {
+            if body.len() != 16 { return false }
+            let limit = std.num.min(std.bytes.load_u64_le(body, 8), ledger.MAX_BATCH)
+            for a in s.db.accounts(limit, std.bytes.load_u64_le(body, 0))? { push_account(mut out, a) }
+        }
+        .Stats => {
+            if body.len() != 0 { return false }
+            let t = s.totals
+            for value in [
+                s.db.account_count(), s.db.transfer_count(), s.conns.len(), std.sys.Clock.now() - s.started, t.busy_ns,
+                t.requests, t.refused, t.batches, t.events,
+            ] { out.push_u64_le(value) }
+        }
+        // Create requests of a wrong length end up here.
+        .CreateAccounts | .CreateTransfers => return false
+    }
+    true
+}

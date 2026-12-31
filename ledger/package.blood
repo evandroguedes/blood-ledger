@@ -1,8 +1,9 @@
 /// A double-entry ledger with TigerBeetle's accounting rules: accounts, transfers, two-phase
-/// transfers, linked chains and balance limits, kept in memory and logged durably to one file.
+/// transfers, linked chains and balance limits, kept in a directory on disk with a fixed amount
+/// of memory.
 Package {
     name: "ledger"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [Dep { name: "uint", source: .Blood }]
     caps: [.Fs, .Clock]
 }

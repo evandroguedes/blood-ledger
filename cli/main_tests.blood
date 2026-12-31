@@ -1,12 +1,19 @@
-/// The commands end to end, on an in-memory disk.
+/// The commands end to end, on a computer that exists only in memory. `tests/end_to_end.sh` runs
+/// them on a real one, with a server.
 namespace blood_ledger
 
-priv fn cmd(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { cli.Usage, Failure, ledger.Error, std.sys.IoError } {
+priv layer Machine = { std.sys.MemFs, std.sys.Stdio.Capture, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Signals.Test }
+
+priv fn cmd(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals }
+    fails { cli.Usage, Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
+{
     run(cli.parse<Command>(line.split(" "))?)?
 }
 
 /// Two accounts, 5000 paid in, 1500 held and 1200 of it posted.
-priv fn story() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { cli.Usage, Failure, ledger.Error, std.sys.IoError } {
+priv fn story() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals }
+    fails { cli.Usage, Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
+{
     cmd("account /b 1")?
     cmd("account /b 2 --no-overdraft")?
     cmd("transfer /b 100 --debit 1 --credit 2 --amount 5000")?
@@ -15,7 +22,7 @@ priv fn story() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { cli.U
 }
 
 test "a hold is made, posted in part and listed" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, Machine } {
         story()?
         cmd("accounts /b")?
         cmd("audit /b")?
@@ -27,7 +34,7 @@ test "a hold is made, posted in part and listed" {
 }
 
 test "history names what each transfer did" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, Machine } {
         story()?
         cmd("history /b 2")?
         let text = std.sys.Stdio.Capture.stdout_text()?
@@ -36,7 +43,7 @@ test "history names what each transfer did" {
 }
 
 test "a refused transfer and a mistyped file say why" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, Machine } {
         story()?
         let refused = try { cmd("transfer /b 103 --debit 2 --credit 1 --amount 9999")?; "" } catch { Failure { message } => message, e => fail e }
         assert refused == "transfer 103: ExceedsCredits"
@@ -44,4 +51,19 @@ test "a refused transfer and a mistyped file say why" {
         assert missing == "no such ledger: /nope"
         assert !std.sys.Fs.exists("/nope")?
     }
+}
+
+test "a server that is not there is reported, not waited for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, Machine } {
+        for line in ["status 127.0.0.1:7171", "accounts 127.0.0.1:7171", "transfer 127.0.0.1:7171 1 --debit 1 --credit 2 --amount 1"] {
+            let start = std.sys.Clock.now()
+            assert try { cmd(line)?; false } catch { ledger_net.Error.NoAnswer => true, e => fail e }
+            assert std.sys.Clock.now() - start <= 10_000_000_000
+        }
+    }
+}
+
+test "an address is told from a directory" {
+    for text in ["127.0.0.1:7171", "[::1]:80", "ledger.internal:7171"] { assert is_address(text) }
+    for text in ["bank", "./bank:1", "/data/bank", "C:", "bank:x"] { assert !is_address(text) }
 }

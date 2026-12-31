@@ -1,0 +1,385 @@
+/// The server on a simulated network, disk and clock. The network delivers late and in pieces, and
+/// breaks connections, in a different way for every seed.
+namespace ledger_net
+
+priv const PATH: str = "/data/bank"
+priv const ACCOUNTS: u64 = 6
+
+/// A client that never waits, so that a test can take turns between several of these and the
+/// server. It keeps every request until the answer is there.
+priv linear struct Peer {
+    fd: std.os.Fd
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    /// The server or the network hung up.
+    lost: bool
+    asked: Vec<Asked>
+    answered: u64
+}
+
+/// A request to create transfers, and its answer.
+priv struct Asked {
+    transfers: Vec<ledger.Transfer>
+    results: Vec<ledger.TransferResult>
+}
+
+priv fn peer_new(port: u16) -> Peer needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    Peer { fd: move fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, lost: false, asked: [], answered: 0 }
+}
+
+priv fn peer_close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn peer_ask(mut p: Peer, transfers: Vec<ledger.Transfer>) {
+    push_request(mut p.outbox, p.asked.len(), transfers)
+    p.asked.push(Asked { transfers: transfers.clone(), results: [] })
+}
+
+priv fn push_request(mut out: std.bytes.Bytes, id: u64, transfers: Vec<ledger.Transfer>) {
+    let start = begin_frame(mut out, number_of(.CreateTransfers), .Ok, id)
+    for t in transfers { push_transfer(mut out, t) }
+    end_frame(mut out, start)
+}
+
+/// Sends and receives what goes without waiting.
+priv fn peer_move(mut p: Peer) needs { std.sys.Net } {
+    if p.lost { return }
+    if p.sent < p.outbox.len() {
+        p.sent += std.sys.Net.send_from(p.fd, p.outbox, p.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { .. } => {
+                p.lost = true
+                return
+            }
+        }
+    }
+    let got = std.sys.Net.recv_upto(p.fd, mut p.inbox, 1 << 20) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        std.sys.IoError { .. } => 0
+    }
+    if got == 0 { p.lost = true }
+}
+
+/// Takes the next answer to `peer_ask` that arrived.
+priv fn peer_answer(mut p: Peer) -> bool needs { std.test.Asserts } {
+    let .Whole { header } = next_frame(p.inbox.view_of()) else { return false }
+    // Answers come in the order of the questions.
+    assert header.id == p.answered && header.status == .Ok
+    assert header.len == p.asked[header.id].transfers.len() * RESULT
+    for i in 0..header.len / RESULT {
+        let at = HEADER + i * RESULT
+        let code = std.bytes.load_u32_le(p.inbox.view_of(), at + 8)
+        let status = status_of<ledger.TransferStatus>(TRANSFER_CODES, code) ?? .IdMustNotBeZero
+        p.asked[header.id].results.push(ledger.TransferResult { status, timestamp: std.bytes.load_u64_le(p.inbox.view_of(), at) })
+    }
+    p.inbox.consume(HEADER + header.len)
+    p.answered += 1
+    true
+}
+
+priv fn open_server() -> Server
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, std.sys.IoError }
+{
+    let db = ledger.open(PATH)?
+    {
+        errdefer ledger.abandon(move db)
+        let _ = db.create_accounts(sample_accounts())?
+    }
+    start(move db, ServerOptions { listen: std.sys.SocketAddr.localhost(DEFAULT_PORT), max_clients: 4 })?
+}
+
+priv fn sample_accounts() -> Vec<ledger.Account> {
+    Vec.from_fn(ACCOUNTS) { i => ledger.Account { id: ledger.u128(i + 1), ledger: 1, code: 1, flags: ledger.AccountFlags { debits_must_not_exceed_credits: i % 2 == 0 } } }
+}
+
+/// Few ids and accounts, so that clients get in each other's way.
+priv fn random_transfer(mut random: std.Tape) -> ledger.Transfer {
+    let id = ledger.u128(random.pick(200) + 1)
+    let linked = random.pick(4) == 0
+    let amount = ledger.u128(random.pick(20))
+    let kind = random.pick(6)
+    if kind < 2 {
+        let post = kind == 0
+        return ledger.Transfer {
+            id
+            pending_id: ledger.u128(random.pick(200) + 1)
+            amount: if post { amount } else { uint.U128.ZERO }
+            flags: ledger.TransferFlags { linked, post_pending: post, void_pending: !post }
+        }
+    }
+    ledger.Transfer {
+        id
+        debit_account_id: ledger.u128(random.pick(ACCOUNTS) + 1)
+        credit_account_id: ledger.u128(random.pick(ACCOUNTS) + 1)
+        amount
+        ledger: 1
+        code: 1
+        flags: ledger.TransferFlags { linked, pending: kind == 2 }
+    }
+}
+
+priv fn payment(id: u64) -> ledger.Transfer {
+    ledger.Transfer { id: ledger.u128(id), debit_account_id: ledger.u128(2), credit_account_id: ledger.u128(1), amount: ledger.u128(1), ledger: 1, code: 1 }
+}
+
+/// When the server ran a request, or `.None` when nothing in it was new.
+priv fn time_of(asked: Asked) -> Option<u64> {
+    for i in 0..asked.results.len() {
+        if asked.results[i].status != .Exists { return .Some(asked.results[i].timestamp - i) }
+    }
+    .None
+}
+
+/// Whatever the server put into one batch, the answers must be those of a ledger that ran one
+/// request after the other.
+test "clients that talk at the same time get the answers of a ledger of their own" (seed: u64, mut random: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: random.pick(2) == 0, eagain_one_in: [0u64, 2, 3, 9][random.pick(4)], base_delay_ns: 1000, max_jitter_ns: 100_000 })
+        let s = open_server()?
+        defer ledger.abandon(s.stop())
+        let peers = Vec.new_linear<Peer>()
+        defer Vec.drain_with<Peer>(move peers, |move p: Peer| peer_close(move p))
+        for _ in 0..4u64 { peers.push_linear(peer_new(DEFAULT_PORT)?) }
+
+        let left: u64 = 30
+        let rounds: u64 = 0
+        let answers: u64 = 0
+        while answers < 30 {
+            rounds += 1
+            assert rounds < 10_000
+            let p = peers.swap_remove(random.pick(4))?
+            if left > 0 && random.pick(2) == 0 {
+                peer_ask(mut p, Vec.from_fn(random.pick(5)) { _ => random_transfer(mut random) })
+                left -= 1
+            }
+            peer_move(mut p)
+            while peer_answer(mut p) { answers += 1 }
+            assert !p.lost
+            peers.push_linear(move p)
+            if random.pick(3) == 0 { s.turn(1_000_000)? }
+        }
+
+        let order: Vec<(u64, u64, u64)> = []
+        let all = peers.view_linear()
+        for n in 0..all.len() {
+            for i in 0..all[n].asked.len() { if time_of(all[n].asked[i]) is .Some(time) { order.push((time, n, i)) } }
+        }
+        order.sort()
+        let alone = ledger.open("/data/alone")?
+        defer ledger.abandon(move alone)
+        let _ = alone.create_accounts(sample_accounts())?
+        for (_, n, i) in order {
+            let expected = alone.create_transfers(all[n].asked[i].transfers)?.map { r => r.status }
+            assert all[n].asked[i].results.map({ r => r.status }) == expected
+        }
+        let ids = sample_accounts().map { a => a.id }
+        let mine = s.db.lookup_accounts(ids)?
+        let theirs = alone.lookup_accounts(ids)?
+        for i in 0..mine.len() {
+            assert mine[i].debits_posted == theirs[i].debits_posted && mine[i].credits_posted == theirs[i].credits_posted
+            assert mine[i].debits_pending == theirs[i].debits_pending && mine[i].credits_pending == theirs[i].credits_pending
+        }
+        assert s.db.audit()?.problems.len() == 0
+    }
+}
+
+/// Connections break and the server loses power, again and again. Clients that repeat what was not
+/// answered end up with every payment made exactly once.
+test "payments survive lost connections and power loss of the server" (seed: u64, mut random: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null } {
+        std.sim.Env.seed(seed)
+        let paid: u64 = 0
+        let lives: u64 = 0
+        while paid < 25 {
+            lives += 1
+            assert lives < 200
+            {
+                std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: random.pick(2) == 0, reset_one_in: 60, base_delay_ns: 1000, max_jitter_ns: 100_000 })
+                let s = open_server()?
+                defer ledger.abandon(s.stop())
+                for id in 1..=paid { assert s.db.transfer(ledger.u128(id))? is .Some(_) }
+                live(mut s, mut paid, mut random)?
+                // The last payments may be saved without an answer.
+                let saved = s.db.transfer_count()
+                assert saved >= paid && saved <= paid + 3
+                assert s.db.account(ledger.u128(1))?.map({ move a => a.credits_posted }) == .Some(ledger.u128(saved))
+                assert s.db.audit()?.problems.len() == 0
+            }
+            std.sim.NetCtrl.reset()
+            std.sim.Env.disk_crash()
+        }
+        assert lives > 1
+    }
+}
+
+/// Pays with one client after the other, until the power goes.
+priv fn live(mut s: Server, mut paid: u64, mut random: std.Tape)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.test.Asserts } fails { ledger.Error, std.sys.IoError }
+{
+    for _ in 0..random.pick(6) + 1 {
+        let peer = try peer_new(DEFAULT_PORT)
+        let .Ok(p) = move peer else { continue }
+        defer peer_close(move p)
+        peer_ask(mut p, Vec.from_fn(3) { i => payment(paid + i + 1) })
+        while !p.lost {
+            peer_move(mut p)
+            s.turn(1_000_000)?
+            if random.pick(20) == 0 { return }
+            if peer_answer(mut p) {
+                assert p.asked[0].results.all({ r => r.status == .Created || r.status == .Exists })
+                paid += 3
+                break
+            }
+        }
+    }
+}
+
+test "nonsense is refused without harm to others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, std.sys.Stdio.Null } {
+        let s = open_server()?
+        defer ledger.abandon(s.stop())
+        let good = peer_new(DEFAULT_PORT)?
+        defer peer_close(move good)
+
+        // An operation that does not exist, and bodies of a wrong length. The connection goes on.
+        for (number, len) in [(99u16, 0u64), (0, 16), (1, 127), (2, 129), (3, 15), (5, 31), (7, 17), (8, 1)] {
+            let start = begin_frame(mut good.outbox, number, .Ok, number.to_u64())
+            good.outbox.resize(good.outbox.len() + len, 0)
+            end_frame(mut good.outbox, start)
+            assert ask(mut s, mut good)? == .BadRequest
+        }
+        // Other protocols, and a frame that was damaged on the way. The server hangs up.
+        for i in 0..3u64 {
+            let bad = peer_new(DEFAULT_PORT)?
+            defer peer_close(move bad)
+            if i == 0 { bad.outbox.push_str("GET / HTTP/1.1") }
+            if i == 1 { bad.outbox.push_str("hi") }
+            if i == 2 {
+                push_request(mut bad.outbox, 0, [payment(1)])
+                bad.outbox.set(50, 1)
+            }
+            assert ask(mut s, mut bad)? == .BadFrame
+            for _ in 0..3u64 { peer_move(mut bad) }
+            assert bad.lost
+        }
+        assert s.db.transfer_count() == 0 && s.conns.len() == 1
+        peer_ask(mut good, [payment(1)])
+        assert ask(mut s, mut good)? == .Ok
+    }
+}
+
+/// Lets the server answer, and takes the answer's status.
+priv fn ask(mut s: Server, mut p: Peer) -> Status
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ledger.Error, std.sys.IoError }
+{
+    for _ in 0..100u64 {
+        peer_move(mut p)
+        s.turn(1_000_000)?
+        if next_frame(p.inbox.view_of()) is .Whole { header } {
+            p.inbox.consume(HEADER + header.len)
+            return header.status
+        }
+    }
+    .Unknown
+}
+
+priv fn pay_with(mut s: Server, mut peers: Vec<Peer>, i: u64, id: u64) -> Status
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.NotFound }
+{
+    let p = peers.swap_remove(i)?
+    peer_ask(mut p, [payment(id)])
+    let status = ask(mut s, mut p) catch { _ => .Unknown }
+    peers.push_linear(move p)
+    status
+}
+
+test "a full server turns clients away, unless one has been quiet for long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, std.sys.Stdio.Null } {
+        let s = open_server()?
+        defer ledger.abandon(s.stop())
+        let peers = Vec.new_linear<Peer>()
+        defer Vec.drain_with<Peer>(move peers, |move p: Peer| peer_close(move p))
+        for i in 0..4u64 {
+            peers.push_linear(peer_new(DEFAULT_PORT)?)
+            assert pay_with(mut s, mut peers, i, i + 1)? == .Ok
+        }
+        {
+            let fifth = peer_new(DEFAULT_PORT)?
+            defer peer_close(move fifth)
+            assert ask(mut s, mut fifth)? == .TooManyClients
+        }
+        std.sim.Env.advance(std.time.seconds(61))
+        assert pay_with(mut s, mut peers, 0, 5)? == .Ok
+        let sixth = peer_new(DEFAULT_PORT)?
+        defer peer_close(move sixth)
+        peer_ask(mut sixth, [payment(6)])
+        assert ask(mut s, mut sixth)? == .Ok
+        // Not the one who had just spoken.
+        assert s.conns.len() == 4 && s.conns.any({ conn => conn.token == FIRST_CLIENT })
+    }
+}
+
+/// A client that asks for more than it reads must not fill the server's memory. Its requests
+/// wait, but never longer than it takes the client to read.
+test "a client that reads slowly is served slowly" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sim.Env.seed(seed)
+        let s = open_server()?
+        defer ledger.abandon(s.stop())
+        let p = peer_new(DEFAULT_PORT)?
+        defer peer_close(move p)
+        // Each answer is close to 1 MiB: account 1, over and over.
+        let asked: u64 = 12
+        for i in 0..asked {
+            let start = begin_frame(mut p.outbox, number_of(.LookupAccounts), .Ok, i)
+            for _ in 0..ledger.MAX_BATCH { push_id(mut p.outbox, ledger.u128(1)) }
+            end_frame(mut p.outbox, start)
+        }
+        s.turn(REST)?
+        let start = std.sys.Clock.now()
+        let answers: u64 = 0
+        let most: u64 = 0
+        while answers < asked {
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            for _ in 0..4u64 { peer_move(mut p) }
+            // Often the server's socket takes nothing, as when the client reads nothing.
+            std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+            s.turn(REST)?
+            assert s.conns[0].inbox.len() <= MAX_INBOX
+            most = std.num.max(most, s.conns[0].outbox.len())
+            while next_frame(p.inbox.view_of()) is .Whole { header } {
+                assert header.id == answers && header.len == MAX_BODY
+                p.inbox.consume(HEADER + header.len)
+                answers += 1
+            }
+        }
+        assert most > 0 && most <= MAX_OUTBOX + MAX_BODY + HEADER
+        // The server never went to rest with a request waiting.
+        assert std.sys.Clock.now() - start < REST
+    }
+}
+
+test "a client may stop sending and still gets its answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, std.sys.Stdio.Null } {
+        let s = open_server()?
+        defer ledger.abandon(s.stop())
+        let p = peer_new(DEFAULT_PORT)?
+        defer peer_close(move p)
+        peer_ask(mut p, [payment(1), payment(2)])
+        peer_ask(mut p, [payment(3)])
+        peer_move(mut p)
+        std.sys.Net.shutdown_write(p.fd)?
+        for _ in 0..5u64 {
+            s.turn(1_000_000)?
+            peer_move(mut p)
+        }
+        assert peer_answer(mut p) && peer_answer(mut p) && p.lost && s.conns.len() == 0
+    }
+}

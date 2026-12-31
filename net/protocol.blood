@@ -1,0 +1,197 @@
+/// What clients and the server say to each other. A frame is a header of 24 bytes and a body:
+///
+///      0  4  "BLG1"
+///      4  2  operation
+///      6  2  status: zero in a request
+///      8  8  id, chosen by the client and repeated in the reply
+///     16  4  length of the body
+///     20  4  CRC-32 of the first 20 bytes and the body
+///
+/// All numbers are little-endian. docs/protocol.md has the bodies.
+namespace ledger_net
+
+pub const HEADER: u64 = 24
+/// The longest body: a full batch.
+pub const MAX_BODY: u64 = ledger.MAX_BATCH * ledger.RECORD
+priv const MAGIC: u32 = 0x3147_4c42
+/// Bytes per event in the answer to a batch.
+priv const RESULT: u64 = 16
+priv const ID: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    CreateAccounts
+    CreateTransfers
+    LookupAccounts
+    LookupTransfers
+    AccountTransfers
+    PendingStatuses
+    ListAccounts
+    Stats
+}
+
+/// Whether the server did what a request asked.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ok
+    /// These bytes are not a frame, or were damaged on the way. The server hangs up.
+    BadFrame
+    /// No such operation, or a body of the wrong length.
+    BadRequest
+    /// The server serves as many clients as it may. It hangs up.
+    TooManyClients
+    /// The ledger holds as many accounts or transfers as it can.
+    Full
+    /// The disk refused, most likely because it is full. Nothing was changed.
+    DiskFailed
+    /// A page needed for the answer is damaged on disk.
+    Damaged
+    /// A status of a newer server.
+    Unknown
+}
+
+// Numbers on the wire. New ones go at the end and old ones never change.
+priv const OPERATIONS: [Operation; 8] = [.CreateAccounts, .CreateTransfers, .LookupAccounts, .LookupTransfers, .AccountTransfers, .PendingStatuses, .ListAccounts, .Stats]
+priv const STATUSES: [Status; 7] = [.Ok, .BadFrame, .BadRequest, .TooManyClients, .Full, .DiskFailed, .Damaged]
+priv const PENDING: [ledger.PendingStatus; 5] = [.None, .Pending, .Posted, .Voided, .Expired]
+
+@derive(Copy)
+priv struct Header {
+    /// `.None` when the number is not of any operation.
+    operation: Option<Operation>
+    /// The operation's number, to repeat it in the reply.
+    number: u16
+    status: Status
+    id: u64
+    /// Length of the body.
+    len: u64
+}
+
+// --- Frames ---
+
+/// Adds a header to `out`. Push the body next, then call `end_frame` with the answer.
+priv fn begin_frame(mut out: std.bytes.Bytes, number: u16, status: Status, id: u64) -> u64 {
+    let start = out.len()
+    out.push_u32_le(MAGIC)
+    out.push_u16_le(number)
+    out.push_u16_le(place<Status>(STATUSES, status).to_u16())
+    out.push_u64_le(id)
+    out.push_u64_le(0)
+    start
+}
+
+priv fn end_frame(mut out: std.bytes.Bytes, start: u64) {
+    out.put_u32_le(start + 16, (out.len() - start - HEADER).to_u32())
+    let sum = checksum(out.view_range(start, out.len()))
+    out.put_u32_le(start + 20, sum)
+}
+
+/// Operations count from one.
+priv fn number_of(operation: Operation) -> u16 { place<Operation>(OPERATIONS, operation).to_u16() + 1 }
+
+priv fn place<T: Eq + Copy>(all: [T], one: T) -> u64 {
+    let i: u64 = 0
+    while i < all.len() && all[i] != one { i += 1 }
+    i
+}
+
+priv fn checksum(frame: [u8]) -> u32 { std.hash.crc32_from(std.hash.crc32(frame[0..20]), frame[HEADER..]) }
+
+@derive(Copy)
+priv enum Next {
+    /// More bytes must arrive first.
+    Partial
+    /// This is not a frame. Where the next one starts is anybody's guess.
+    Bad
+    Whole { header: Header }
+}
+
+/// Looks at the frame that `bytes` starts with.
+priv fn next_frame(bytes: [u8]) -> Next {
+    if bytes.len() < HEADER {
+        // Someone who speaks something else may never send that much.
+        for i in 0..std.num.min<u64>(bytes.len(), 4) {
+            if bytes[i].to_u32() != (MAGIC >> (i * 8).to_u32()) & 0xff { return .Bad }
+        }
+        return .Partial
+    }
+    let len = std.bytes.load_u32_le(bytes, 16).to_u64()
+    if std.bytes.load_u32_le(bytes, 0) != MAGIC || len > MAX_BODY { return .Bad }
+    if bytes.len() < HEADER + len { return .Partial }
+    if checksum(bytes[0..HEADER + len]) != std.bytes.load_u32_le(bytes, 20) { return .Bad }
+    let number = std.bytes.load_u16_le(bytes, 4)
+    let status = std.bytes.load_u16_le(bytes, 6).to_u64()
+    .Whole(Header {
+        operation: if number > 0 && number.to_u64() <= OPERATIONS.len() { .Some(OPERATIONS[number.to_u64() - 1]) } else { .None }
+        number
+        status: if status < STATUSES.len() { STATUSES[status] } else { .Unknown }
+        id: std.bytes.load_u64_le(bytes, 8)
+        len
+    })
+}
+
+// --- Bodies ---
+
+priv fn push_id(mut out: std.bytes.Bytes, id: uint.U128) {
+    let at = out.len()
+    out.resize(at + ID, 0)
+    ledger.put_u128(mut out, at, id)
+}
+
+priv fn push_account(mut out: std.bytes.Bytes, a: ledger.Account) {
+    let at = out.len()
+    out.resize(at + ledger.RECORD, 0)
+    ledger.put_account(mut out, at, a)
+}
+
+priv fn push_transfer(mut out: std.bytes.Bytes, t: ledger.Transfer) {
+    let at = out.len()
+    out.resize(at + ledger.RECORD, 0)
+    ledger.put_transfer(mut out, at, t)
+}
+
+priv fn push_result(mut out: std.bytes.Bytes, timestamp: u64, code: u32) {
+    out.push_u64_le(timestamp)
+    out.push_u64_le(code.to_u64())
+}
+
+// The same numbers as TigerBeetle's. The most common status comes first.
+priv const ACCOUNT_CODES: [(ledger.AccountStatus, u32); 20] = [
+    (.Created, 0xffff_ffff), (.Exists, 21), (.LinkedEventFailed, 1), (.LinkedEventChainOpen, 2), (.TimestampMustBeZero, 3),
+    (.IdMustNotBeZero, 6), (.IdMustNotBeIntMax, 7), (.FlagsAreMutuallyExclusive, 8), (.DebitsPendingMustBeZero, 9),
+    (.DebitsPostedMustBeZero, 10), (.CreditsPendingMustBeZero, 11), (.CreditsPostedMustBeZero, 12), (.LedgerMustNotBeZero, 13),
+    (.CodeMustNotBeZero, 14), (.ExistsWithDifferentFlags, 15), (.ExistsWithDifferentUserData128, 16),
+    (.ExistsWithDifferentUserData64, 17), (.ExistsWithDifferentUserData32, 18), (.ExistsWithDifferentLedger, 19),
+    (.ExistsWithDifferentCode, 20),
+]
+
+priv const TRANSFER_CODES: [(ledger.TransferStatus, u32); 59] = [
+    (.Created, 0xffff_ffff), (.Exists, 46), (.LinkedEventFailed, 1), (.LinkedEventChainOpen, 2), (.TimestampMustBeZero, 3),
+    (.IdMustNotBeZero, 5), (.IdMustNotBeIntMax, 6), (.FlagsAreMutuallyExclusive, 7), (.DebitAccountIdMustNotBeZero, 8),
+    (.DebitAccountIdMustNotBeIntMax, 9), (.CreditAccountIdMustNotBeZero, 10), (.CreditAccountIdMustNotBeIntMax, 11),
+    (.AccountsMustBeDifferent, 12), (.PendingIdMustBeZero, 13), (.PendingIdMustNotBeZero, 14), (.PendingIdMustNotBeIntMax, 15),
+    (.PendingIdMustBeDifferent, 16), (.TimeoutReservedForPendingTransfer, 17), (.LedgerMustNotBeZero, 19), (.CodeMustNotBeZero, 20),
+    (.DebitAccountNotFound, 21), (.CreditAccountNotFound, 22), (.AccountsMustHaveTheSameLedger, 23),
+    (.TransferMustHaveTheSameLedgerAsAccounts, 24), (.PendingTransferNotFound, 25), (.PendingTransferNotPending, 26),
+    (.PendingTransferHasDifferentDebitAccountId, 27), (.PendingTransferHasDifferentCreditAccountId, 28),
+    (.PendingTransferHasDifferentLedger, 29), (.PendingTransferHasDifferentCode, 30), (.ExceedsPendingTransferAmount, 31),
+    (.PendingTransferHasDifferentAmount, 32), (.PendingTransferAlreadyPosted, 33), (.PendingTransferAlreadyVoided, 34),
+    (.PendingTransferExpired, 35), (.ExistsWithDifferentFlags, 36), (.ExistsWithDifferentDebitAccountId, 37),
+    (.ExistsWithDifferentCreditAccountId, 38), (.ExistsWithDifferentAmount, 39), (.ExistsWithDifferentPendingId, 40),
+    (.ExistsWithDifferentUserData128, 41), (.ExistsWithDifferentUserData64, 42), (.ExistsWithDifferentUserData32, 43),
+    (.ExistsWithDifferentTimeout, 44), (.ExistsWithDifferentCode, 45), (.OverflowsDebitsPending, 47), (.OverflowsCreditsPending, 48),
+    (.OverflowsDebitsPosted, 49), (.OverflowsCreditsPosted, 50), (.OverflowsDebits, 51), (.OverflowsCredits, 52), (.OverflowsTimeout, 53),
+    (.ExceedsCredits, 54), (.ExceedsDebits, 55), (.ClosingTransferMustBePending, 64), (.DebitAccountAlreadyClosed, 65),
+    (.CreditAccountAlreadyClosed, 66), (.ExistsWithDifferentLedger, 67), (.IdAlreadyFailed, 68),
+]
+
+priv fn code_of<T: Eq + Copy>(codes: [(T, u32)], status: T) -> u32 {
+    for entry in codes { if entry.0 == status { return entry.1 } }
+    0
+}
+
+/// The status with this number, or `.None` when a newer server sent one that did not exist yet.
+priv fn status_of<T: Eq + Copy>(codes: [(T, u32)], code: u32) -> Option<T> {
+    for entry in codes { if entry.1 == code { return .Some(entry.0) } }
+    .None
+}

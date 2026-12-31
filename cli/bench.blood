@@ -9,38 +9,59 @@ priv struct Load {
     random_ids: bool
 }
 
-priv fn bench(path: str, load: Load, options: ledger.Options)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError }
+priv fn bench(place: str, load: Load, options: ledger.Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns }
+    fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
 {
-    if std.sys.Fs.exists(path)? { fail Failure { message: "$path exists; bench needs a new directory" } }
     if load.accounts < 2 || load.transfers == 0 { fail Failure { message: "bench needs 2 accounts and 1 transfer or more" } }
     if load.batch == 0 || load.batch > ledger.MAX_BATCH { fail Failure { message: "--batch must be 1 to 8190" } }
-    write_bench(path, load, options)?
+    if !is_address(place) && std.sys.Fs.exists(place)? { fail Failure { message: "$place exists; bench needs a new directory" } }
+    let bank = bank_open(place, true, options)?
+    {
+        errdefer bank_abandon(move bank)
+        if bank.accounts(1, 0)?.len() > 0 { fail Failure { message: "bench needs an empty ledger" } }
+        create_bench_accounts(mut bank, load)?
+        run_bench(mut bank, load)?
+    }
+    bank_abandon(move bank)
+    if is_address(place) { return }
+
+    // It was abandoned rather than closed, so that opening it has as much to do as after a crash.
     let start = std.perf.now_ns()
-    let db = ledger.open(path, options)?
+    let db = ledger.open(place, options)?
     defer ledger.close(move db)?
     let took = std.perf.now_ns() - start
     if db.transfer_count() != load.transfers { fail Failure { message: "the reopened ledger is wrong" } }
     std.sys.Stdio.write_out("reopen    ${took / 1_000_000} ms\n")?
 }
 
-priv fn write_bench(path: str, load: Load, options: ledger.Options)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError }
+priv fn bank_abandon(move bank: Bank) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match move bank {
+        .Here { db } => ledger.abandon(move db)
+        .There { client } => client.close()
+    }
+}
+
+priv fn create_bench_accounts(mut bank: Bank, load: Load)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
 {
-    let db = ledger.open(path, options)?
-    // Abandoned rather than closed, so that opening it again has as much to do as after a crash.
-    defer ledger.abandon(move db)
     let made: u64 = 0
     let start = std.perf.now_ns()
     while made < load.accounts {
         let count = std.num.min(load.accounts - made, ledger.MAX_BATCH)
         let some = Vec.from_fn(count) { i => ledger.Account { id: bench_id(load, made + i + 1), ledger: 1, code: 1 } }
-        let results = db.create_accounts(some)?
+        let results = bank.create_accounts(some)?
         if results.any({ r => r.status != .Created }) { fail Failure { message: "an account was refused" } }
         made += count
     }
     std.sys.Stdio.write_out("accounts  ${rate(load.accounts, std.perf.now_ns() - start)} accounts/s\n")?
+}
 
+priv fn run_bench(mut bank: Bank, load: Load)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
+{
     let random = std.rand.seeded(42)
     let times: Vec<u64> = []
     let events: Vec<ledger.Transfer> = []
@@ -61,7 +82,7 @@ priv fn write_bench(path: str, load: Load, options: ledger.Options)
         }
         // Only the ledger is timed, not making up the transfers.
         let start = std.perf.now_ns()
-        let results = db.create_transfers(events)?
+        let results = bank.create_transfers(events)?
         times.push(std.perf.now_ns() - start)
         if results.any({ r => r.status != .Created }) { fail Failure { message: "a transfer was refused" } }
         sent += events.len()

@@ -1,4 +1,5 @@
-/// `blood-ledger`: create accounts, move money and look at a ledger from the shell.
+/// `blood-ledger`: create accounts, move money, look at a ledger, and serve it to other programs.
+/// LEDGER is a directory, or the address of a server.
 namespace blood_ledger
 
 @derive(cli.Command)
@@ -36,9 +37,11 @@ pub enum Command {
         @cli.Command(positional: true, value_name: "ID") id: str
         @cli.Command(positional: true, value_name: "PENDING_ID") pending_id: str
     }
-    /// List the accounts and their balances
+    /// List accounts and their balances, oldest first
     Accounts {
         @cli.Command(positional: true, value_name: "LEDGER") path: str
+        @cli.Command(help: "Most accounts to show", default: "100") limit: u64
+        @cli.Command(help: "How many to leave out first", default: "0") skip: u64
     }
     /// List an account's transfers, newest first
     History {
@@ -46,11 +49,22 @@ pub enum Command {
         @cli.Command(positional: true, value_name: "ACCOUNT") account: str
         @cli.Command(help: "Most transfers to show", default: "20") limit: u64
     }
-    /// Check every page, and every balance against the transfers behind it
-    Audit {
-        @cli.Command(positional: true, value_name: "LEDGER") path: str
+    /// Serve a ledger to other programs over TCP
+    Serve {
+        @cli.Command(positional: true, value_name: "DIRECTORY") path: str
+        @cli.Command(help: "Address to listen on; anyone who can reach it can move money", default: "127.0.0.1:7171") listen: str
+        @cli.Command(help: "Memory for data pages, in MiB", default: "1024") cache: u64
+        @cli.Command(help: "Most clients at a time", default: "128") max_clients: u64
     }
-    /// Measure speed on a new ledger
+    /// Show how a server is doing
+    Status {
+        @cli.Command(positional: true, value_name: "ADDRESS") address: str
+    }
+    /// Check every page, and every balance against the transfers behind it. Stop the server first
+    Audit {
+        @cli.Command(positional: true, value_name: "DIRECTORY") path: str
+    }
+    /// Measure speed on a new ledger, or on a server with an empty one
     Bench {
         @cli.Command(positional: true, value_name: "LEDGER") path: str
         @cli.Command(help: "How many accounts", default: "10000") accounts: u64
@@ -67,7 +81,7 @@ pub struct Failure {
     pub message: str
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals } {
     let command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(usage) }
     try {
         run(command)?
@@ -75,12 +89,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     } catch {
         Failure { message } => report(message)
         ledger.Error.NotALedger => report("this is not a ledger")
-        ledger.Error.Locked => report("another program has this ledger open")
+        ledger.Error.Locked => report("another program has this ledger open; if it is a server, use its address")
         ledger.Error.Corrupt { file, offset } => report("the ledger is damaged: file $file at byte $offset; nothing was changed")
         ledger.Error.BatchTooLarge => report("too many events in one batch")
         ledger.Error.Full => report("the ledger is full")
         ledger.Error.CacheTooSmall => report("the batch does not fit in the cache")
         ledger.Error.Broken => report("an earlier write failed")
+        ledger_net.Error.BadAddress => report("this address is not known")
+        ledger_net.Error.NoAnswer => report("the server does not answer")
+        ledger_net.Error.Refused { status } => report("the server refused: ${short("$status")}")
+        ledger_net.Error.BatchTooLarge => report("too many events in one batch")
+        ledger_net.Error.BadAnswer => report("the server's answer makes no sense; is it a newer version?")
         std.sys.IoError { path, kind } => report("$path: ${short("$kind")}")
     }
 }
@@ -90,14 +109,17 @@ priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-pub fn run(command: Command) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError } {
+pub fn run(command: Command)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals }
+    fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
+{
     match command {
         .Account { path, id, ledger: number, code, no_overdraft } => {
             let flags = ledger.AccountFlags { debits_must_not_exceed_credits: no_overdraft }
             let account = ledger.Account { id: parse_number("ID", id)?, ledger: number, code, flags }
-            let db = ledger.open(path)?
-            defer ledger.close(move db)?
-            let status = db.create_accounts([account])?[0].status
+            let bank = bank_open(path, true)?
+            defer bank_close(move bank)?
+            let status = bank.create_accounts([account])?[0].status
             if status != .Created && status != .Exists { fail Failure { message: "account $id: ${short("$status")}" } }
             std.sys.Stdio.write_out("account $id: ${short("$status")}\n")?
         }
@@ -131,20 +153,30 @@ pub fn run(command: Command) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } 
                 flags: ledger.TransferFlags { void_pending: true }
             })?
         }
-        .Accounts { path } => {
-            let db = open_existing(path)?
-            defer ledger.close(move db)?
-            std.sys.Stdio.write_out(accounts_table(mut db)?)?
+        .Accounts { path, limit, skip } => {
+            let bank = bank_open(path, false)?
+            defer bank_close(move bank)?
+            std.sys.Stdio.write_out(accounts_table(bank.accounts(limit, skip)?))?
         }
         .History { path, account, limit } => {
             let id = parse_number("ACCOUNT", account)?
-            let db = open_existing(path)?
-            defer ledger.close(move db)?
-            if db.account(id)? is .None { fail Failure { message: "no account $account" } }
-            std.sys.Stdio.write_out(history_table(mut db, id, limit)?)?
+            let bank = bank_open(path, false)?
+            defer bank_close(move bank)?
+            if bank.account(id)? is .None { fail Failure { message: "no account $account" } }
+            std.sys.Stdio.write_out(history_table(mut bank, id, limit)?)?
+        }
+        .Serve { path, listen, cache, max_clients } => {
+            let options = ledger_net.ServerOptions { listen: ledger_net.parse_address(listen)?, max_clients }
+            ledger_net.serve(ledger.open(path, ledger.Options { cache_mib: cache })?, options)?
+        }
+        .Status { address } => {
+            let client = ledger_net.connect(address, 5_000)?
+            defer client.close()
+            std.sys.Stdio.write_out(status_table(client.stats()?))?
         }
         .Audit { path } => {
-            let db = open_existing(path)?
+            if !std.sys.Fs.exists(path)? { fail Failure { message: "no such ledger: $path" } }
+            let db = ledger.open(path)?
             defer ledger.close(move db)?
             let audit = db.audit()?
             for problem in audit.problems { std.sys.Stdio.eprintln(problem) }
@@ -158,23 +190,16 @@ pub fn run(command: Command) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } 
     }
 }
 
-/// Commands that only look must not create a file because of a typing mistake. Holds that ran out
-/// are given back first, so that the balances shown are current.
-priv fn open_existing(path: str) -> ledger.Db needs { std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { fail Failure { message: "no such ledger: $path" } }
-    let db = ledger.open(path)?
-    errdefer ledger.abandon(move db)
-    db.expire_pending()?
-    move db
-}
-
-priv fn create_transfer(path: str, t: ledger.Transfer) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError } {
-    let db = open_existing(path)?
-    defer ledger.close(move db)?
+priv fn create_transfer(path: str, t: ledger.Transfer)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns }
+    fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    let bank = bank_open(path, false)?
+    defer bank_close(move bank)?
     let transfer = t
     // The accounts know which ledger they are in, so nobody has to type it.
-    if db.account(t.debit_account_id)? is .Some(account) { transfer.ledger = account.ledger }
-    let status = db.create_transfers([transfer])?[0].status
+    if bank.account(t.debit_account_id)? is .Some(account) { transfer.ledger = account.ledger }
+    let status = bank.create_transfers([transfer])?[0].status
     if status != .Created && status != .Exists { fail Failure { message: "transfer ${t.id}: ${short("$status")}" } }
     std.sys.Stdio.write_out("transfer ${t.id}: ${short("$status")}\n")?
 }
@@ -207,19 +232,21 @@ priv fn table(rows: Vec<Vec<str>>) -> str {
     out
 }
 
-priv fn accounts_table(mut db: ledger.Db) -> str needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+priv fn accounts_table(accounts: Vec<ledger.Account>) -> str {
     let rows: Vec<Vec<str>> = [["ACCOUNT", "LEDGER", "CODE", "DEBITS", "CREDITS", "PENDING DEBITS", "PENDING CREDITS"]]
-    for a in db.accounts(db.account_count())? {
+    for a in accounts {
         rows.push(["${a.id}", "${a.ledger}", "${a.code}", "${a.debits_posted}", "${a.credits_posted}", "${a.debits_pending}", "${a.credits_pending}"])
     }
     table(rows)
 }
 
-priv fn history_table(mut db: ledger.Db, account: uint.U128, limit: u64) -> str needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+priv fn history_table(mut bank: Bank, account: uint.U128, limit: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
     let rows: Vec<Vec<str>> = [["TRANSFER", "DEBIT", "CREDIT", "AMOUNT", "KIND", "TIME"]]
-    for t in db.account_transfers(account, limit)? {
+    for t in bank.account_transfers(account, limit)? {
         let kind = if t.flags.post_pending { "post ${t.pending_id}" } else if t.flags.void_pending { "void ${t.pending_id}" } else {
-            match db.pending_status(t.id)? {
+            match bank.pending_status(t.id)? {
                 .Some(status) if status != .None => short("$status")
                 _ => "Transfer"
             }
@@ -228,4 +255,20 @@ priv fn history_table(mut db: ledger.Db, account: uint.U128, limit: u64) -> str 
         rows.push(["${t.id}", "${t.debit_account_id}", "${t.credit_account_id}", "${t.amount}", kind, time])
     }
     table(rows)
+}
+
+priv fn status_table(s: ledger_net.Stats) -> str {
+    let busy = s.busy_ns.to_f64() * 100.0 / std.num.max<u64>(s.uptime_ns, 1).to_f64()
+    let per_batch = s.events / std.num.max<u64>(s.batches, 1)
+    table([
+        ["accounts", "${s.accounts}"]
+        ["transfers", "${s.transfers}"]
+        ["clients", "${s.clients}"]
+        ["up for", "${s.uptime_ns / 1_000_000_000} s"]
+        ["busy", "${busy.to_u64()} %"]
+        ["requests", "${s.requests}"]
+        ["refused", "${s.refused}"]
+        ["batches", "${s.batches}"]
+        ["events per batch", "$per_batch"]
+    ])
 }

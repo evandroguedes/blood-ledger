@@ -191,18 +191,27 @@ priv struct Batch {
 
 /// Remembers the rows of accounts used lately, because looking an id up in the runs is slower.
 /// Each id has one place, which it takes over from whichever id was there.
-priv struct KnownAccounts { entries: Vec<Entry> }
+priv struct KnownAccounts {
+    entries: Vec<Entry>
+    /// The size it may grow to: the more accounts there are, the more it pays to remember.
+    most: u64
+}
 
 priv fn known_new(frames: u64) -> KnownAccounts {
-    let size: u64 = 1024
-    while size < frames * 32 { size *= 2 }
-    KnownAccounts { entries: Vec.filled(size, Entry { key: ZERO_KEY, value: NOT_FOUND }) }
+    let most: u64 = 1024
+    while most < frames * 32 { most *= 2 }
+    KnownAccounts { entries: known_entries(1024), most }
 }
+
+priv fn known_entries(size: u64) -> Vec<Entry> { Vec.filled(size, Entry { key: ZERO_KEY, value: NOT_FOUND }) }
 
 /// Looks up the rows of `keys`, with `NOT_FOUND` for those that are not accounts.
 priv fn find_accounts(mut s: State, keys: Vec<Key>, mut rows: Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     rows.clear()
-    let mask = s.known.entries.len() - 1
+    let size = s.known.entries.len()
+    while size < s.known.most && size < s.accounts * 2 { size *= 2 }
+    if size > s.known.entries.len() { s.known.entries = known_entries(size) }
+    let mask = size - 1
     let unknown: Vec<Key> = []
     let places: Vec<u64> = []
     for i in 0..keys.len() {
