@@ -45,7 +45,7 @@ priv struct Batch {
 
 /// A batch that a server was asked for and has not answered.
 @derive(Copy)
-priv struct Flight {
+priv struct Waiting {
     server: u64
     batch: Batch
 }
@@ -84,7 +84,7 @@ priv linear struct World {
     // The client.
     next_id: u64
     has_accounts: bool
-    flights: Vec<Flight>
+    flights: Vec<Waiting>
     again: Vec<Batch>
     confirmed: Vec<u64>
     reads: Vec<Read>
@@ -293,7 +293,7 @@ priv fn World.ask(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs, std
     } else {
         r.propose_transfers(Vec.from_fn(batch.count) { n => world_payment(batch.first + n) })?
     }
-    w.flights.push(Flight { server: id, batch })
+    w.flights.push(Waiting { server: id, batch })
     r.sync()?
 }
 
@@ -383,7 +383,7 @@ priv fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Cl
                     } else {
                         r.propose_transfers(Vec.from_fn(batch.count) { n => world_payment(batch.first + n) })?
                     }
-                    w.flights.push(Flight { server: id, batch })
+                    w.flights.push(Waiting { server: id, batch })
                     r.sync()?
                     w.collect(mut r, id)
                 }

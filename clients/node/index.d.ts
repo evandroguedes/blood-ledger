@@ -116,6 +116,19 @@ export interface Stats {
   refused: number
   batches: number
   events: number
+  /** How many servers the cluster has. 1 for a ledger on its own. */
+  servers: number
+  /** Which of them answered, from 0. */
+  server: number
+  role: 'leader' | 'follower' | 'candidate'
+  /** The server that leads, as far as this one knows. */
+  leader: number | null
+  /** How many elections there have been. */
+  term: number
+  /** How many batches of the log have run on this server. */
+  log: number
+  /** For the leader: how many batches the slowest of the others has yet to confirm. */
+  lag: number
 }
 
 export class LedgerError extends Error {
@@ -126,9 +139,12 @@ export class LedgerError extends Error {
 /**
  * Talks to a server over one connection, which it opens when needed and opens again when it breaks.
  * Calls can overlap: there is no need to wait for one before the next.
+ *
+ * For a cluster, give the addresses of all its servers, as a list or with commas in between. The
+ * client finds the one that leads, and the next one when the lead changes hands.
  */
 export class Client {
-  constructor(address?: string, options?: { timeout?: number })
+  constructor(address?: string | string[], options?: { timeout?: number })
   createAccounts(accounts: NewAccount[]): Promise<Result[]>
   createTransfers(transfers: NewTransfer[]): Promise<Result[]>
   /** Leaves out ids that do not exist. */

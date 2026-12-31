@@ -156,7 +156,10 @@ pub fn close(move db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } 
     let db = move db
     defer abandon(move db)
     if db.broken { return }
-    if db.checkpoint is .Some(_) || db.since >= db.tuning.interval / 8 { return db.checkpoint_now()? }
+    // A replica that opens its log does not know which of the last batches its cluster agreed on,
+    // and waits to be told. After a checkpoint it knows all that it ever ran.
+    let much = if db.tuning.replica { 1 } else { db.tuning.interval / 8 }
+    if db.checkpoint is .Some(_) || db.since >= much { return db.checkpoint_now()? }
     if db.sync == .Never { sync_log(db)? }
 }
 

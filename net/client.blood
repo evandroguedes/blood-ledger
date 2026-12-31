@@ -7,7 +7,13 @@
 /// When the connection fails, the client connects again and repeats the request until it gets an
 /// answer or the timeout passes. Creating the same event twice does nothing, but the second answer
 /// says `Exists` instead of `Created`: take both to mean that it is there.
+///
+/// For a cluster, give the addresses of all its servers, with commas in between. The client finds
+/// the one that leads, and finds the next one when the lead changes hands.
 namespace ledger_net
+
+/// How long a client of a cluster waits for one server before it tries another.
+priv const PATIENCE: u64 = 5_000_000_000
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -25,7 +31,9 @@ pub enum Error {
 }
 
 pub linear struct Client {
-    priv address: std.sys.SocketAddr
+    /// The servers, and which of them to ask.
+    priv addresses: Vec<std.sys.SocketAddr>
+    priv current: u64
     priv timeout_ns: u64
     /// `.None` before the first request, and after the connection failed.
     priv socket: Option<std.os.Fd>
@@ -52,16 +60,31 @@ pub struct Stats {
     /// Batches run and the events in them.
     pub batches: u64
     pub events: u64
+    /// How many servers the cluster has. 1 for a ledger on its own.
+    pub servers: u64
+    /// Which of them this is, from 0.
+    pub server: u64
+    pub role: Role
+    /// The server that leads, as far as this one knows, or `NOBODY`.
+    pub leader: u64
+    /// How many elections there have been.
+    pub term: u64
+    /// How many batches of the log have run here.
+    pub log: u64
+    /// For the leader: how many batches the slowest of the others has yet to confirm.
+    pub lag: u64
 }
 
-/// A client of the server at `address`, such as `127.0.0.1:7171` or `ledger.internal:7171`. It
-/// connects with the first request. Each request waits at most `timeout_ms`.
+/// A client of the server at `address`, such as `127.0.0.1:7171` or `ledger.internal:7171`, or of
+/// the cluster whose servers are at `address`, such as `10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171`.
+/// It connects with the first request. Each request waits at most `timeout_ms`.
 pub fn connect(address: str, timeout_ms: u64 = 30_000) -> Client
     needs { std.sys.Poll, std.sys.Dns } fails { Error, std.sys.IoError }
 {
-    let address = parse_address(address)?
+    let addresses = parse_addresses(address)?
     Client {
-        address
+        addresses
+        current: 0
         timeout_ns: timeout_ms * 1_000_000
         socket: .None
         poll: std.sys.Poll.open()?
@@ -70,6 +93,13 @@ pub fn connect(address: str, timeout_ms: u64 = 30_000) -> Client
         request: std.bytes.Bytes.new()
         answer: std.bytes.Bytes.new()
     }
+}
+
+/// The addresses in `text`, which has commas between them.
+pub fn parse_addresses(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let addresses: Vec<std.sys.SocketAddr> = []
+    for part in text.split(",") { addresses.push(parse_address(part.trim())?) }
+    addresses
 }
 
 /// The address in `text`, asking DNS when it has a name instead of numbers.
@@ -194,9 +224,20 @@ pub fn Client.accounts(mut c: Client, limit: u64, skip: u64 = 0) -> Vec<ledger.A
 pub fn Client.stats(mut c: Client) -> Stats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let start = begin(mut c, .Stats, 0)?
     call(mut c, start)?
-    if count_of(c, 8)? < 9 { fail Error.BadAnswer }
-    let v = Vec.from_fn(9) { i => std.bytes.load_u64_le(c.answer.view_of(), HEADER + i * 8) }
-    Stats { accounts: v[0], transfers: v[1], clients: v[2], uptime_ns: v[3], busy_ns: v[4], requests: v[5], refused: v[6], batches: v[7], events: v[8] }
+    let count = count_of(c, 8)?
+    if count < 9 { fail Error.BadAnswer }
+    // A server from before there were clusters says less: it is a ledger on its own.
+    let alone: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0]
+    let v = Vec.from_fn(16) { i => if i < count { std.bytes.load_u64_le(c.answer.view_of(), HEADER + i * 8) } else { alone[i] } }
+    let role: Role = match v[11] {
+        0 => .Follower
+        1 => .Candidate
+        _ => .Leader
+    }
+    Stats {
+        accounts: v[0], transfers: v[1], clients: v[2], uptime_ns: v[3], busy_ns: v[4], requests: v[5], refused: v[6], batches: v[7], events: v[8],
+        servers: v[9], server: v[10], role, leader: v[12], term: v[13], log: v[14], lag: v[15],
+    }
 }
 
 // --- Asking and answering ---
@@ -220,18 +261,40 @@ priv fn call(mut c: Client, start: u64) needs { std.sys.Net, std.sys.Poll, std.s
     let end = std.sys.Clock.now() + c.timeout_ns
     let pause: u64 = 10_000_000
     loop () {
-        if (try attempt(mut c, end)) is .Ok(status) {
+        // With other servers to turn to, none gets to use up all the time.
+        let patience = if c.addresses.len() > 1 { std.num.min(end, std.sys.Clock.now() + PATIENCE) } else { end }
+        let known = false
+        if (try attempt(mut c, patience)) is .Ok(status) {
             if status == .Ok { return }
             // These two come with a hang-up.
             if status == .TooManyClients || status == .BadFrame { disconnect(mut c) }
-            fail Error.Refused { status }
+            if status != .NotLeader { fail Error.Refused { status } }
+            known = follow_leader(mut c)
         }
         disconnect(mut c)
-        if std.sys.Clock.now() + pause >= end { fail Error.NoAnswer }
-        std.sys.Clock.sleep(std.time.nanos(pause))
-        pause = std.num.min(pause * 2, 1_000_000_000)
+        if !known {
+            // Another server may answer, or know who leads.
+            c.current = (c.current + 1) % c.addresses.len()
+            if std.sys.Clock.now() + pause >= end { fail Error.NoAnswer }
+            std.sys.Clock.sleep(std.time.nanos(pause))
+            // A cluster needs a moment to elect a leader, not longer.
+            pause = std.num.min(pause * 2, if c.addresses.len() > 1 { 200_000_000 } else { 1_000_000_000 })
+        } else if std.sys.Clock.now() >= end {
+            fail Error.NoAnswer
+        }
         continue()
     }
+}
+
+/// Turns to the server that the answer names as the leader. Answers false when it names none
+/// that this client knows and was not already asking.
+priv fn follow_leader(mut c: Client) -> bool {
+    let text = std.text.from_utf8_lossy(c.answer.view_range(HEADER, c.answer.len()))
+    let .Ok(leader) = try std.sys.SocketAddr.parse(text) else { return false }
+    let .Some(i) = c.addresses.find_index({ address => address == leader }) else { return false }
+    if i == c.current { return false }
+    c.current = i
+    true
 }
 
 priv fn disconnect(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
@@ -246,7 +309,7 @@ priv fn disconnect(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
 priv fn attempt(mut c: Client, end: u64) -> Status needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     if c.socket is .None {
         let left = end.saturating_sub(std.sys.Clock.now())
-        let fd = std.sys.Net.connect(c.address, .Some(std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }))?
+        let fd = std.sys.Net.connect(c.addresses[c.current], .Some(std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }))?
         errdefer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true)?
         std.sys.Poll.register_fd(mut c.poll, fd.borrow(), token(0), std.sys.Interest.of(.Readable).with(.Writable))?

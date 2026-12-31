@@ -180,13 +180,13 @@ test "clients that talk at the same time get the answers of a ledger of their ow
             assert all[n].asked[i].results.map({ r => r.status }) == expected
         }
         let ids = sample_accounts().map { a => a.id }
-        let mine = s.db.lookup_accounts(ids)?
+        let mine = s.replica.db.lookup_accounts(ids)?
         let theirs = alone.lookup_accounts(ids)?
         for i in 0..mine.len() {
             assert mine[i].debits_posted == theirs[i].debits_posted && mine[i].credits_posted == theirs[i].credits_posted
             assert mine[i].debits_pending == theirs[i].debits_pending && mine[i].credits_pending == theirs[i].credits_pending
         }
-        assert s.db.audit()?.problems.len() == 0
+        assert s.replica.db.audit()?.problems.len() == 0
     }
 }
 
@@ -204,13 +204,13 @@ test "payments survive lost connections and power loss of the server" (seed: u64
                 std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: random.pick(2) == 0, reset_one_in: 60, base_delay_ns: 1000, max_jitter_ns: 100_000 })
                 let s = open_server()?
                 defer ledger.abandon(s.stop())
-                for id in 1..=paid { assert s.db.transfer(ledger.u128(id))? is .Some(_) }
+                for id in 1..=paid { assert s.replica.db.transfer(ledger.u128(id))? is .Some(_) }
                 live(mut s, mut paid, mut random)?
                 // The last payments may be saved without an answer.
-                let saved = s.db.transfer_count()
+                let saved = s.replica.db.transfer_count()
                 assert saved >= paid && saved <= paid + 3
-                assert s.db.account(ledger.u128(1))?.map({ move a => a.credits_posted }) == .Some(ledger.u128(saved))
-                assert s.db.audit()?.problems.len() == 0
+                assert s.replica.db.account(ledger.u128(1))?.map({ move a => a.credits_posted }) == .Some(ledger.u128(saved))
+                assert s.replica.db.audit()?.problems.len() == 0
             }
             std.sim.NetCtrl.reset()
             std.sim.Env.disk_crash()
@@ -269,7 +269,7 @@ test "nonsense is refused without harm to others" {
             for _ in 0..3u64 { peer_move(mut bad) }
             assert bad.lost
         }
-        assert s.db.transfer_count() == 0 && s.conns.len() == 1
+        assert s.replica.db.transfer_count() == 0 && s.conns.len() == 1
         peer_ask(mut good, [payment(1)])
         assert ask(mut s, mut good)? == .Ok
     }
