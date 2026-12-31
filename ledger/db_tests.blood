@@ -1,7 +1,10 @@
-/// The log file: reopening, locking, damage and power loss.
+/// The ledger's directory: reopening, locking, damage and power loss.
 namespace ledger
 
-priv const PATH: str = "/bank.ledger"
+priv const PATH: str = "/data/bank"
+
+/// So few events that no checkpoint is taken unless asked for.
+priv const CALM: Tuning = Tuning { cache_pages: 256, interval: 100_000 }
 
 priv fn two_accounts() -> [Account; 2] {
     [Account { id: u128(1), ledger: 1, code: 1 }, Account { id: u128(2), ledger: 1, code: 1 }]
@@ -11,11 +14,11 @@ priv fn payment(id: u64) -> Transfer {
     Transfer { id: u128(id), debit_account_id: u128(1), credit_account_id: u128(2), amount: u128(10), ledger: 1, code: 1 }
 }
 
-/// A ledger of two accounts and transfers 1 to 3, one batch each. Every frame is 256 bytes, but
-/// for the accounts' (384), so the frames start at 128, 512, 768 and 1024.
-priv fn write_sample() needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Two accounts and transfers 1 to 3, one batch each, all in the first log. Every frame there is
+/// 256 bytes, but for the accounts' (384), so the frames start at 128, 512, 768 and 1024.
+priv fn write_sample() needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     provide { std.sys.Clock.Fixed } {
-        let db = open(PATH)?
+        let db = open_tuned(PATH, .EveryBatch, CALM)?
         defer close(move db)?
         let _ = db.create_accounts(two_accounts())?
         for id in 1..=3u64 { let _ = db.create_transfers([payment(id)])? }
@@ -23,18 +26,39 @@ priv fn write_sample() needs { std.sys.Fs } fails { std.sys.IoError, Error } {
 }
 
 /// Opens the ledger and answers how many transfers it holds.
-priv fn count_transfers() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let db = open(PATH)?
+priv fn count_transfers() -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let db = open_tuned(PATH, .EveryBatch, CALM)?
     defer close(move db)?
-    assert db.state().audit()
-    db.state().transfer_count()
+    assert is_sound(mut db)?
+    db.transfer_count()
+}
+
+/// Whether opening fails with the given damage.
+priv fn is_corrupt(at: str) -> bool needs { std.sys.Fs } {
+    try { count_transfers()? == 999 } catch { Error.Corrupt { file, offset } => "$file:$offset" == at, _ => false }
 }
 
 test "transfers survive closing and opening" {
     provide { std.sys.MemFs } {
         write_sample()?
-        assert std.sys.Fs.read(PATH)?.len() == 1280
+        assert std.sys.Fs.read("/data/bank/log-1")?.len() == 1280
         assert count_transfers()? == 3
+    }
+}
+
+test "after a checkpoint the log starts over" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_sample()?
+        {
+            let db = open_tuned(PATH, .EveryBatch, CALM)?
+            defer close(move db)?
+            db.checkpoint_now()?
+            assert db.create_transfers([payment(3), payment(4)])?.map { r => r.status } == [TransferStatus.Exists, .Created]
+        }
+        let names = std.sys.Fs.list(PATH)?.map { entry => entry.name.clone() }
+        names.sort()
+        assert names == ["accounts", "checkpoint", "lock", "log-2", "run-3", "run-4", "transfers"]
+        assert count_transfers()? == 4
     }
 }
 
@@ -45,7 +69,27 @@ test "an empty batch does nothing, and a huge one is refused" {
         assert db.create_transfers([])?.len() == 0
         let many = Vec.filled(MAX_BATCH + 1, payment(1))
         assert try { db.create_transfers(many)?.len() == 9 } catch { Error.BatchTooLarge => true, _ => false }
-        assert db.file_size() == RECORD
+        assert db.transfer_count() == 0 && db.sequence == 0
+    }
+}
+
+test "the largest batch fits, also with cold random accounts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = open(PATH, Options { cache_mib: 1 })?
+        defer close(move db)?
+        for first in 0..3u64 {
+            let batch = Vec.from_fn(MAX_BATCH) { i => Account { id: u128(first * MAX_BATCH + i + 1), ledger: 1, code: 1 } }
+            assert db.create_accounts(batch)?.all { r => r.status == .Created }
+        }
+        for round in 0..3u64 {
+            let batch = Vec.from_fn(MAX_BATCH) { i =>
+                let from = (i * 7 + round) % (MAX_BATCH * 3) + 1
+                let to = (i * 11 + round + 5000) % (MAX_BATCH * 3) + 1
+                Transfer { id: u128(round * MAX_BATCH + i + 1), debit_account_id: u128(from), credit_account_id: u128(if to == from { from % 100 + 101 } else { to }), ..payment(1) }
+            }
+            assert db.create_transfers(batch)?.all { r => r.status == .Created }
+        }
+        assert is_sound(mut db)?
     }
 }
 
@@ -59,107 +103,124 @@ test "a second opener is told the ledger is locked" {
     }
 }
 
-test "a file that is not a ledger is refused and left alone" {
+test "a path with other things in it is refused and left alone" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write(PATH, b"dear diary")?
-        assert try { count_transfers()? == 9 } catch { Error.NotALedger => true, _ => false }
-        assert std.sys.Fs.read(PATH)? == b"dear diary"
+        std.sys.Fs.make_dir_all(PATH)?
+        for name in ["diary", "log-book"] {
+            std.sys.Fs.write("$PATH/$name", b"dear diary")?
+            assert try { count_transfers()? == 9 } catch { Error.NotALedger => true, _ => false }
+            assert std.sys.Fs.list(PATH)?.len() == 1
+            std.sys.Fs.remove("$PATH/$name")?
+        }
+    }
+}
+
+test "a ledger that lost its checkpoint is not mistaken for a new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_sample()?
+        {
+            let db = open_tuned(PATH, .EveryBatch, CALM)?
+            defer close(move db)?
+            db.checkpoint_now()?
+        }
+        std.sys.Fs.remove("/data/bank/checkpoint")?
+        assert is_corrupt("checkpoint:0")
     }
 }
 
 test "a last frame cut short is dropped, wherever the cut falls" {
     provide { std.sys.MemFs } {
         write_sample()?
-        let whole = std.sys.Fs.read(PATH)?
+        let whole = std.sys.Fs.read("/data/bank/log-1")?
         for cut in 1025..1280u64 {
-            std.sys.Fs.write(PATH, whole.slice(0, cut))?
+            std.sys.Fs.write("/data/bank/log-1", whole.slice(0, cut))?
             assert count_transfers()? == 2
-            assert std.sys.Fs.read(PATH)?.len() == 1024
+            assert std.sys.Fs.read("/data/bank/log-1")?.len() == 1024
         }
     }
 }
 
-test "a flipped bit anywhere is reported, never dropped" {
+test "a flipped bit anywhere in the log is reported, never dropped" {
     provide { std.sys.MemFs } {
         write_sample()?
-        let whole = std.sys.Fs.read(PATH)?
-        for at in 128..1280u64 {
+        let whole = std.sys.Fs.read("/data/bank/log-1")?
+        for at in 0..1280u64 {
             let bad = whole.clone()
             bad[at] = bad[at] ^ 4
-            std.sys.Fs.write(PATH, bad.clone())?
-            let start: u64 = if at < 512 { 128 } else { at / 256 * 256 }
-            assert try { count_transfers()? == 9 } catch { Error.Corrupt { offset } => offset == start, _ => false }
-            assert std.sys.Fs.read(PATH)? == bad
+            std.sys.Fs.write("/data/bank/log-1", bad.clone())?
+            let start: u64 = if at < 128 { 0 } else if at < 512 { 128 } else { at / 256 * 256 }
+            assert is_corrupt("log-1:$start")
+            assert std.sys.Fs.read("/data/bank/log-1")? == bad
         }
     }
+}
+
+/// Damages one byte in one of the files of a ledger with several checkpoints behind it. The
+/// ledger must say so, unless the byte did not matter: then everything must read as before.
+test "damage in any file is reported or harmless, never wrong data" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let before = busy_ledger()?
+        let files = std.sys.Fs.list(PATH)?.map { entry => entry.name.clone() }
+        for _ in 0..12u64 {
+            let file = files[random.pick(files.len())]
+            let path = "$PATH/$file"
+            let good = std.sys.Fs.read(path)?
+            if good.len() == 0 { continue }
+            let bad = good.clone()
+            let at = random.pick(good.len())
+            bad[at] = bad[at] ^ (1u8 << random.pick(8).to_u8())
+            std.sys.Fs.write(path, bad)?
+            let silent = try { summary_of(40)? != before } catch {
+                Error.Corrupt { .. } | Error.NotALedger => false
+                _ => true
+            }
+            assert !silent
+            // Opening may have copied good pages over the bad ones, or not. Start afresh.
+            std.sys.Fs.remove_tree(PATH)?
+            std.sys.Clock.Test.reset()
+            assert busy_ledger()? == before
+        }
+    }
+}
+
+/// Two-phase and plain transfers in small batches, with a checkpoint every few of them.
+priv fn busy_ledger() -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError } {
+    let db = open_tuned(PATH, .EveryBatch, Tuning { cache_pages: 256, interval: 7 })?
+    defer close(move db)?
+    let _ = db.create_accounts(random_accounts())?
+    for i in 0..10u64 {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let hold = Transfer { id: u128(i * 3 + 1), flags: TransferFlags { pending: true }, timeout: if i % 2 == 0 { 3 } else { 300 }, ..payment(1) }
+        let post = Transfer { id: u128(i * 3 + 2), pending_id: u128(i * 3 + 1), amount: POST_ALL, flags: TransferFlags { post_pending: true } }
+        let _ = db.create_transfers([Transfer { debit_account_id: u128(3), ..hold }])?
+        let _ = db.create_transfers(if i % 3 == 0 { [post] } else { [Transfer { id: u128(i * 3 + 3), debit_account_id: u128(5), ..payment(1) }] })?
+    }
+    summary(mut db, 40)?
+}
+
+priv fn summary_of(transfers: u64) -> Summary needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let db = open_tuned(PATH, .EveryBatch, CALM)?
+    defer abandon(move db)
+    if !is_sound(mut db)? { fail Error.Corrupt { file: "", offset: 0 } }
+    summary(mut db, transfers)?
 }
 
 test "an expired hold is written to the log" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        hold_then_expire()?
-        let again = open(PATH)?
-        defer close(move again)?
-        assert again.state().pending_status(u128(1)) == .Some(PendingStatus.Expired)
-    }
-}
-
-priv fn hold_then_expire() needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError, Error } {
-    let db = open(PATH)?
-    defer close(move db)?
-    let _ = db.create_accounts(two_accounts())?
-    let hold = Transfer { flags: TransferFlags { pending: true }, timeout: 60, ..payment(1) }
-    assert db.create_transfers([hold])?[0].status == .Created
-    db.expire_pending()?
-    assert db.state().pending_status(u128(1)) == .Some(PendingStatus.Pending)
-    std.sys.Clock.Test.advance(std.time.seconds(61))
-    db.expire_pending()?
-    assert db.state().pending_status(u128(1)) == .Some(PendingStatus.Expired)
-}
-
-/// Cuts the power at every write and sync of creating a ledger and making three transfers.
-/// What opens afterwards must hold every transfer that was confirmed, in full.
-priv layer PowerLoss(): std.sim.CutSweepTarget needs { std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } { std.sys.Fs.make_dir_all("/data")?; std.sys.Fs.make_dir_all("/notes")? }
-    fn run() fails { std.sys.IoError } { power_loss_run()? }
-    fn verify() -> bool fails { std.sys.IoError } { power_loss_verify()? }
-}
-
-/// Notes the confirmed count in a file of its own, synced after each confirmation. It has its own
-/// directory too, so that syncing it cannot save the ledger's name by accident.
-priv fn power_loss_run() needs { std.sys.Fs } fails { std.sys.IoError } {
-    provide { std.sys.Clock.Fixed } {
-        let db = open("/data/bank.ledger") catch {
-            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
-            _ => return
-        }
-        let ok = try {
+        {
+            let db = open_tuned(PATH, .EveryBatch, CALM)?
+            defer close(move db)?
             let _ = db.create_accounts(two_accounts())?
-            for id in 1..=3u64 {
-                let _ = db.create_transfers([payment(id)])?
-                std.sys.Fs.write_durable("/notes/confirmed", [id.to_u8()], .Stable)?
-            }
-            Option<std.sys.IoError>.None
-        } catch {
-            std.sys.IoError { path, kind } => Option.Some(std.sys.IoError { path, kind })
-            _ => Option<std.sys.IoError>.None
+            let hold = Transfer { flags: TransferFlags { pending: true }, timeout: 60, ..payment(1) }
+            assert db.create_transfers([hold])?[0].status == .Created
+            db.expire_pending()?
+            assert db.pending_status(u128(1))? == .Some(PendingStatus.Pending)
+            std.sys.Clock.Test.advance(std.time.seconds(61))
+            db.expire_pending()?
+            assert db.pending_status(u128(1))? == .Some(PendingStatus.Expired)
         }
-        close(move db)?
-        if ok is .Some(e) { fail std.sys.IoError { path: e.path.clone(), kind: e.kind } }
+        let again = open_tuned(PATH, .EveryBatch, CALM)?
+        defer close(move again)?
+        assert again.pending_status(u128(1))? == .Some(PendingStatus.Expired)
     }
-}
-
-priv fn power_loss_verify() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let confirmed: u64 = if std.sys.Fs.exists("/notes/confirmed")? { std.sys.Fs.read("/notes/confirmed")?[0].to_u64() } else { 0 }
-    let db = open("/data/bank.ledger") catch { _ => return false }
-    let count = db.state().transfer_count()
-    let good = db.state().audit() && count >= confirmed && count <= confirmed + 1
-    close(move db)?
-    good
-}
-
-test "power loss at any moment keeps every confirmed transfer" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, PowerLoss } { std.sim.sim_fs_cut_sweep()? }
-    assert sweep.baseline()
-    assert sweep.first_bad() == (0, false)
-    assert sweep.passed() && sweep.edges() > 10
 }

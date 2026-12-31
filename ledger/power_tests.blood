@@ -1,0 +1,182 @@
+/// Power loss and disk errors, on a simulated disk. The disk drops or tears whatever was not
+/// synced, in a different way for every seed.
+///
+/// Each test first lives a ledger's life undisturbed and notes what it looks like after every
+/// batch. Then it lives the same life again with an accident in the middle, opens the ledger, and
+/// demands exactly one of the noted states: the last confirmed one, or the one after it.
+namespace ledger
+
+/// What a ledger goes through. A big one has more accounts than fit in its memory.
+priv struct Life {
+    big: bool
+    steps: Vec<Step>
+}
+
+/// One batch, and how much time passes before it.
+priv struct Step {
+    seconds: u64
+    batch: Vec<Transfer>
+    checkpoint: bool
+}
+
+/// The ledger after a step, by how many batches its log had by then.
+priv struct Noted {
+    sequence: u64
+    state: Summary
+}
+
+priv const IDS: u64 = 60
+priv const TINY: Tuning = Tuning { cache_pages: 110, interval: 9 }
+
+priv fn random_life(mut random: std.Tape) -> Life {
+    let life = Life { big: random.pick(4) == 0, steps: [] }
+    let next_id: u64 = 1
+    for _ in 0..10u64 {
+        life.steps.push(Step { seconds: random.pick(4) + 1, batch: random_batch(mut random, mut next_id, life.big), checkpoint: random.pick(6) == 0 })
+    }
+    life
+}
+
+/// Lives until the end or the accident. `confirmed` is the number of batches in the log when a
+/// call last succeeded.
+priv fn live(life: Life, mut confirmed: u64, mut notes: Vec<Noted>, take_notes: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError }
+{
+    std.sys.Clock.Test.reset()
+    let db = open_tuned(PATH, .EveryBatch, TINY)?
+    defer abandon(move db)
+    if life.big { add_many(mut db)? }
+    note_state(mut db, mut confirmed, mut notes, take_notes)?
+    let _ = db.create_accounts(random_accounts())?
+    note_state(mut db, mut confirmed, mut notes, take_notes)?
+    for step in life.steps {
+        std.sys.Clock.Test.advance(std.time.nanos(step.seconds * NS_PER_SECOND))
+        db.expire_pending()?
+        note_state(mut db, mut confirmed, mut notes, take_notes)?
+        let _ = db.create_transfers(step.batch)?
+        note_state(mut db, mut confirmed, mut notes, take_notes)?
+        if step.checkpoint { db.checkpoint_now()? }
+    }
+}
+
+priv fn note_state(mut db: Db, mut confirmed: u64, mut notes: Vec<Noted>, take_notes: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    confirmed = db.sequence
+    if take_notes && (notes.len() == 0 || notes[notes.len() - 1].sequence < db.sequence) {
+        notes.push(Noted { sequence: db.sequence, state: summary(mut db, IDS)? })
+    }
+}
+
+/// Opens the ledger after an accident and compares it with the notes. Then makes sure that it
+/// still works.
+priv fn recovers(notes: Vec<Noted>, confirmed: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    {
+        let db = open_tuned(PATH, .EveryBatch, TINY)?
+        defer abandon(move db)
+        if db.sequence < confirmed { return false }
+        // Only while the accounts of a big ledger are being added, more than one may follow.
+        if db.sequence > confirmed + 1 && db.sequence > notes[0].sequence { return false }
+        let sequence = db.sequence
+        let state = summary(mut db, IDS)?
+        if sequence >= notes[0].sequence && !notes.any({ n => n.sequence == sequence && n.state == state }) { return false }
+        provide { std.sys.Clock.Fixed } {
+            let _ = db.create_accounts(random_accounts())?
+            for id in 1000..1008u64 { if db.create_transfers([payment(id)])?[0].status == .IdAlreadyFailed { return false } }
+        }
+        if !is_sound(mut db)? { return false }
+    }
+    let again = open_tuned(PATH, .EveryBatch, TINY)?
+    defer abandon(move again)
+    is_sound(mut again)?
+}
+
+/// Empties the simulated disk and makes the directory above the ledger.
+priv fn new_disk(cut_at: u64, before: bool) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    std.sys.Fs.make_dir_all("/data")?
+    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: cut_at, before })?
+}
+
+/// How many writes, syncs, renames and the like the life made since `new_disk`.
+priv fn edges() -> u64 needs { std.sim.Disk } fails { std.sys.IoError } {
+    match std.sim.Disk.run(std.sim.SimOp.CutState)? { .Cut { edges, .. } => edges, _ => 0 }
+}
+
+/// Lives the life with the power cut at one edge. Answers whether all was well afterwards.
+priv fn survives_cut(life: Life, notes: Vec<Noted>, at: u64, before: bool, seed: u64) -> bool
+    needs { std.sys.Fs, std.sim.Disk, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError }
+{
+    new_disk(at, before)?
+    let confirmed: u64 = 0
+    let unused: Vec<Noted> = []
+    live(life, mut confirmed, mut unused, false) catch { _ => {} }
+    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+    try { recovers(notes, confirmed)? } catch { _ => false }
+}
+
+test "power loss at every write, sync and rename keeps every confirmed batch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let hold = Transfer { flags: TransferFlags { pending: true }, timeout: 2, ..payment(1) }
+        let life = Life { big: false, steps: [
+            Step { seconds: 1, batch: [hold, payment(2), payment(3)], checkpoint: false }
+            Step { seconds: 1, batch: [payment(4), payment(5), payment(6), payment(7)], checkpoint: false }
+            Step { seconds: 1, batch: [payment(8), payment(9)], checkpoint: true }
+            Step { seconds: 1, batch: [payment(10)], checkpoint: false }
+        ] }
+        new_disk(0, false)?
+        let confirmed: u64 = 0
+        let notes: Vec<Noted> = []
+        live(life, mut confirmed, mut notes, true)?
+        let count = edges()?
+        assert count > 60 && notes.len() == 7
+        for at in 1..=count {
+            for seed in 0..4u64 {
+                assert survives_cut(life, notes, at, seed % 2 == 0, seed)?
+            }
+        }
+    }
+}
+
+test "power loss at a random moment of a random life" (seed: u64, mut random: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let life = random_life(mut random)
+        new_disk(0, false)?
+        let confirmed: u64 = 0
+        let notes: Vec<Noted> = []
+        live(life, mut confirmed, mut notes, true)?
+        let count = edges()?
+        for _ in 0..20u64 {
+            assert survives_cut(life, notes, random.pick(count) + 1, random.pick(2) == 0, random.pick(1000))?
+        }
+    }
+}
+
+/// The disk fills up, or fails a write or a sync. The ledger must report it, and hold everything
+/// it confirmed once it is opened again with the disk repaired.
+test "a full or failing disk loses nothing that was confirmed" (seed: u64, mut random: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let life = random_life(mut random)
+        new_disk(0, false)?
+        let confirmed: u64 = 0
+        let notes: Vec<Noted> = []
+        live(life, mut confirmed, mut notes, true)?
+        let count = edges()?
+        for round in 0..12u64 {
+            new_disk(0, false)?
+            let faults = if round % 2 == 0 {
+                std.sim.SimFsFaults { eio_at: random.pick(count) + 1, space: 0, drop_dirty_on_sync_eio: random.pick(2) == 0 }
+            } else {
+                std.sim.SimFsFaults { eio_at: 0, space: random.pick(400_000) + 1 }
+            }
+            std.sim.Disk.faults(faults)
+            confirmed = 0
+            let unused: Vec<Noted> = []
+            live(life, mut confirmed, mut unused, false) catch {
+                std.sys.IoError { path, .. } => { assert path != "" }
+                _ => {}
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert recovers(notes, confirmed)?
+        }
+    }
+}

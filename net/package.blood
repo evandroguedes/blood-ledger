@@ -1,0 +1,7 @@
+/// Serves a ledger to many programs over TCP, and the client they use to talk to it.
+Package {
+    name: "ledger_net"
+    version: "0.2.0"
+    deps: [Dep { name: "ledger", caps: [.Fs, .Clock, .Random] }, Dep { name: "uint", source: .Blood }]
+    caps: [.Fs, .Clock, .Net, .Random]
+}

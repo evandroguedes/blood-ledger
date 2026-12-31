@@ -1,0 +1,35 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: blood check
+      - name: Test on simulated disks and networks
+        run: blood test
+      - name: Try cases that no run before this one has tried
+        run: |
+          blood test ledger/random_tests.blood --seeds ${{ github.run_number }}0000:30
+          blood test ledger/power_tests.blood --seeds ${{ github.run_number }}0000:30
+          blood test net/server_tests.blood --seeds ${{ github.run_number }}0000:100
+      - name: Test a real server and the documentation
+        run: |
+          blood build blood_ledger.main -o blood-ledger
+          cd clients/node && node --test

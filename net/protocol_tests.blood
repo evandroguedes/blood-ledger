@@ -1,0 +1,43 @@
+/// Frames and numbers on the wire.
+namespace ledger_net
+
+priv fn sample_frame() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let start = begin_frame(mut out, number_of(.LookupAccounts), .Ok, 77)
+    push_id(mut out, ledger.u128(5))
+    push_id(mut out, uint.U128.MAX)
+    end_frame(mut out, start)
+    out
+}
+
+test "a frame comes out as it went in, once all of it is there" {
+    let frame = sample_frame()
+    assert frame.len() == HEADER + 32
+    for len in 0..frame.len() { assert next_frame(frame.view_range(0, len)) is .Partial }
+    let .Whole { header } = next_frame(frame.view_of()) else { return assert false }
+    assert header.operation == .Some(.LookupAccounts) && header.id == 77 && header.len == 32 && header.status == .Ok
+    assert ledger.load_u128(frame.view_of(), HEADER) == ledger.u128(5)
+}
+
+test "any flipped bit is noticed" {
+    let frame = sample_frame()
+    for bit in 0..frame.len() * 8 {
+        frame.set(bit / 8, frame.byte(bit / 8) ^ (1u8 << (bit % 8).to_u8()))
+        // A longer length can also ask for bytes that never come.
+        assert !(next_frame(frame.view_of()) is .Whole { .. })
+        frame.set(bit / 8, frame.byte(bit / 8) ^ (1u8 << (bit % 8).to_u8()))
+    }
+}
+
+test "every status has its own number" {
+    for i in 0..TRANSFER_CODES.len() {
+        let (status, code) = TRANSFER_CODES[i]
+        assert code_of<ledger.TransferStatus>(TRANSFER_CODES, status) == code
+        assert status_of<ledger.TransferStatus>(TRANSFER_CODES, code) == .Some(status)
+    }
+    for i in 0..ACCOUNT_CODES.len() {
+        let (status, code) = ACCOUNT_CODES[i]
+        assert code_of<ledger.AccountStatus>(ACCOUNT_CODES, status) == code
+        assert status_of<ledger.AccountStatus>(ACCOUNT_CODES, code) == .Some(status)
+    }
+}

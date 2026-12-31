@@ -1,6 +1,11 @@
+/// `blood-ledger`: the command line tool and the server program.
 Package {
     name: "blood_ledger"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "blood_ledger.main"
-    deps: [Dep { name: "ledger", caps: [.Fs, .Clock] }, Dep { name: "uint", source: .Blood }]
+    deps: [
+        Dep { name: "ledger", caps: [.Fs, .Clock, .Random] }
+        Dep { name: "ledger_net", caps: [.Fs, .Clock, .Net, .Random] }
+        Dep { name: "uint", source: .Blood }
+    ]
 }

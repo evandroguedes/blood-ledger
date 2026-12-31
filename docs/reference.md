@@ -1,0 +1,243 @@
+# Reference
+
+What the ledger stores, what each field and flag does, and what every answer means. The rules, their names and
+their order follow [TigerBeetle](https://docs.tigerbeetle.com/reference/), so its documentation is a good second
+explanation.
+
+Names here are as in Blood (`debit_account_id`). The Node.js client writes the same names in camelCase
+(`debitAccountId`).
+
+- [Accounts](#accounts)
+- [Transfers](#transfers)
+- [Two-phase transfers](#two-phase-transfers)
+- [Linked events](#linked-events)
+- [Calls](#calls)
+- [Results for transfers](#results-for-transfers)
+- [Results for accounts](#results-for-accounts)
+- [Limits](#limits)
+
+## Accounts
+
+An account is four running totals. Only transfers change them.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | u128 | Yours to choose. Unique, not 0 and not 2^128 - 1 |
+| `debits_posted`, `credits_posted` | u128 | All that was ever debited and credited. They only grow |
+| `debits_pending`, `credits_pending` | u128 | What pending transfers have reserved |
+| `ledger` | u32 | The currency or asset, such as 840 for US dollars. Money only moves between accounts of the same ledger. Not 0 |
+| `code` | u16 | Your number for the kind of account: cash, customer, fees. Not 0 |
+| `user_data_128`, `_64`, `_32` | | Yours to use, for example for the id of a customer |
+| `flags` | | See below |
+| `timestamp` | u64 | When the account was created, in nanoseconds since 1970. Set by the ledger: send 0 |
+
+There is no `balance` field. A balance is one total minus the other, and which way round depends on the account:
+
+- Customer deposits, fees earned, equity: `credits_posted - debits_posted`
+- Cash, money owed to you: `debits_posted - credits_posted`
+- What a customer can still spend: `credits_posted - debits_posted - debits_pending`
+
+| Account flag | Meaning |
+|---|---|
+| `debits_must_not_exceed_credits` | Refuse transfers that would take debits, posted plus pending, past `credits_posted`. For customers who can't overdraw |
+| `credits_must_not_exceed_debits` | The reverse, for example for a cash box |
+| `linked` | This account and the next one in the batch are created together or not at all |
+| `closed` | Refuse every transfer except voiding a pending one |
+
+An account can't be changed or deleted.
+
+## Transfers
+
+A transfer moves `amount` from one account to another: it adds it to the debits of one and the credits of the other.
+Total debits therefore always equal total credits. A transfer can't be changed or deleted: to undo one, make the
+opposite one.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | u128 | Yours to choose. Unique, not 0 and not 2^128 - 1. Use `new_id()`, and see [ids and retries](#ids-and-retries) |
+| `debit_account_id`, `credit_account_id` | u128 | Two different accounts of the same ledger |
+| `amount` | u128 | In the smallest unit, such as cents. 0 is allowed |
+| `ledger` | u32 | Must be the ledger of both accounts |
+| `code` | u16 | Your number for why the money moved. Not 0 |
+| `pending_id` | u128 | Only with `post_pending` and `void_pending`: the transfer to finish |
+| `timeout` | u32 | Only with `pending`: seconds until it expires. 0 means never |
+| `user_data_128`, `_64`, `_32` | | Yours to use, for example for an order number |
+| `flags` | | See below |
+| `timestamp` | u64 | When the transfer was created, in nanoseconds since 1970. Unique, and in the order in which the ledger ran them. Send 0 |
+
+| Transfer flag | Meaning |
+|---|---|
+| `linked` | This transfer and the next one in the batch succeed or fail together. See [linked events](#linked-events) |
+| `pending` | Only reserve the amount. See [two-phase transfers](#two-phase-transfers) |
+| `post_pending`, `void_pending` | Finish a pending transfer |
+| `balancing_debit` | Move at most `amount`: as much as the debit account has (its credits minus its debits) |
+| `balancing_credit` | Move at most `amount`: as much as the credit account is owed (its debits minus its credits) |
+| `closing_debit`, `closing_credit` | Close that account. Needs `pending`. Voiding the transfer opens the account again |
+
+### Ids and retries
+
+Every program loses an answer sometimes: the network breaks, or something restarts. **When you don't know whether a
+transfer went through, send the same transfer again with the same id.** If it did, the answer is `Exists` and
+nothing moves twice. If it didn't, it happens now.
+
+So create the id first, store it with your order or payment, and only then send the transfer. A new id for every
+attempt would pay twice.
+
+`new_id()` makes ids from the time and 80 random bits. They grow over time, which is what the ledger stores fastest.
+Any other unique number works too.
+
+When a transfer fails for a reason that could change, such as too little money, its id is used up: sending it again
+answers `IdAlreadyFailed`, even if there is enough money by then. So a late duplicate can never succeed after you
+told someone that the payment failed. To try again, use a new id.
+
+## Two-phase transfers
+
+Card payments, bookings and withdrawals reserve money first and settle later.
+
+1. A transfer with `pending` adds its amount to `debits_pending` and `credits_pending`. Reserved money counts against
+   the balance limits, so it can't be spent twice.
+2. A second transfer finishes it, with the first one's id as `pending_id` and a new id of its own:
+   - `post_pending` moves the money for good. With `amount` set to `POST_ALL` it posts everything, with less it posts
+     that much and gives the rest back.
+   - `void_pending` gives everything back. Leave `amount` at 0.
+3. With a `timeout`, the ledger voids the transfer by itself when the time is up.
+
+Fields left at 0 in the second transfer are copied from the first. A pending transfer can be finished once.
+
+`pending_status(id)` tells where a transfer stands: `None` (it was never pending), `Pending`, `Posted`, `Voided` or
+`Expired`.
+
+## Linked events
+
+Events flagged `linked`, plus the first one after them that isn't, form a chain: all of them succeed or none does. Use
+it for payments with a fee, or for exchanges between currencies.
+
+When one event of a chain fails, it gets its own result and every other one gets `LinkedEventFailed`. A batch that ends
+within a chain gets `LinkedEventChainOpen` for its last event, and that chain fails.
+
+## Calls
+
+| Call | Answer |
+|---|---|
+| `create_accounts([...])` | A result for each account, in order |
+| `create_transfers([...])` | A result for each transfer, in order |
+| `lookup_accounts([id, ...])` | The accounts, in the same order, without those that don't exist |
+| `lookup_transfers([id, ...])` | The transfers, in the same order, without those that don't exist |
+| `pending_status(id)` | Where a two-phase transfer stands |
+| `account_transfers(id, limit, before)` | An account's transfers, newest first. For the next page, pass the last `timestamp` you got as `before` |
+| `accounts(limit, skip)` | Accounts in the order they were created |
+| `stats()` (server) | Totals since the server started |
+| `audit()` (directory only) | Reads everything and checks it, see [operations](operations.md#checking-a-ledger) |
+
+The events of a batch run in order, and each one sees the effects of those before it. Events that fail don't stop
+the others, unless they are linked. Each result has a `status` and a `timestamp`: when the event was created, or for
+a failure, when it was tried.
+
+An answer to a `create` call means that the batch is on disk. Reads always see every batch that was answered before.
+
+## Results for transfers
+
+The numbers are those on the [wire](protocol.md), and the same as TigerBeetle's.
+
+**It is there**
+
+| Status | Number | Meaning |
+|---|---:|---|
+| `Created` | 4294967295 | The transfer was made now |
+| `Exists` | 46 | The same transfer was made before. Nothing moved |
+
+**Not possible right now.** The id is used up: to try again, use a new one.
+
+| Status | Number | Meaning |
+|---|---:|---|
+| `ExceedsCredits` | 54 | Not enough money: the debit account's debits would pass its credits |
+| `ExceedsDebits` | 55 | The credit account's credits would pass its debits |
+| `DebitAccountNotFound`, `CreditAccountNotFound` | 21, 22 | No account with this id |
+| `PendingTransferNotFound` | 25 | No transfer with the id in `pending_id` |
+| `DebitAccountAlreadyClosed`, `CreditAccountAlreadyClosed` | 65, 66 | The account is closed |
+| `IdAlreadyFailed` | 68 | This id failed before for one of the reasons above |
+
+**Chains**
+
+| Status | Number | Meaning |
+|---|---:|---|
+| `LinkedEventFailed` | 1 | Another event of the chain failed |
+| `LinkedEventChainOpen` | 2 | The batch ended in the middle of a chain |
+
+**The pending transfer can't be finished like this**
+
+| Status | Number | Meaning |
+|---|---:|---|
+| `PendingTransferNotPending` | 26 | It was an ordinary transfer |
+| `PendingTransferAlreadyPosted`, `PendingTransferAlreadyVoided` | 33, 34 | It was finished before |
+| `PendingTransferExpired` | 35 | Its time was up |
+| `ExceedsPendingTransferAmount` | 31 | Can't post more than was reserved |
+| `PendingTransferHasDifferentAmount` | 32 | Voiding part of the amount is not possible |
+| `PendingTransferHasDifferentDebitAccountId`, `...CreditAccountId`, `...Ledger`, `...Code` | 27, 28, 29, 30 | This field is neither 0 nor the same as in the pending transfer |
+
+**This id belongs to another transfer.** Look at your program: two different payments share an id.
+
+| Status | Number |
+|---|---:|
+| `ExistsWithDifferentFlags` | 36 |
+| `ExistsWithDifferentDebitAccountId`, `ExistsWithDifferentCreditAccountId` | 37, 38 |
+| `ExistsWithDifferentAmount` | 39 |
+| `ExistsWithDifferentPendingId` | 40 |
+| `ExistsWithDifferentUserData128`, `...64`, `...32` | 41, 42, 43 |
+| `ExistsWithDifferentTimeout`, `ExistsWithDifferentCode`, `ExistsWithDifferentLedger` | 44, 45, 67 |
+
+**The transfer makes no sense.** Look at your program: the same transfer can never succeed.
+
+| Status | Number | Meaning |
+|---|---:|---|
+| `TimestampMustBeZero` | 3 | The ledger sets the time |
+| `IdMustNotBeZero`, `IdMustNotBeIntMax` | 5, 6 | |
+| `FlagsAreMutuallyExclusive` | 7 | For example `post_pending` with `void_pending`, or with `pending` |
+| `DebitAccountIdMustNotBeZero`, `...IntMax` | 8, 9 | |
+| `CreditAccountIdMustNotBeZero`, `...IntMax` | 10, 11 | |
+| `AccountsMustBeDifferent` | 12 | |
+| `PendingIdMustBeZero` | 13 | Only `post_pending` and `void_pending` use `pending_id` |
+| `PendingIdMustNotBeZero`, `...IntMax`, `PendingIdMustBeDifferent` | 14, 15, 16 | |
+| `TimeoutReservedForPendingTransfer` | 17 | Only `pending` transfers can have a `timeout` |
+| `LedgerMustNotBeZero`, `CodeMustNotBeZero` | 19, 20 | |
+| `AccountsMustHaveTheSameLedger` | 23 | See [currency exchange](recipes.md#exchange-currencies) |
+| `TransferMustHaveTheSameLedgerAsAccounts` | 24 | |
+| `ClosingTransferMustBePending` | 64 | |
+| `OverflowsDebitsPending`, `OverflowsCreditsPending` | 47, 48 | A total would pass 2^128 - 1 |
+| `OverflowsDebitsPosted`, `OverflowsCreditsPosted` | 49, 50 | |
+| `OverflowsDebits`, `OverflowsCredits` | 51, 52 | |
+| `OverflowsTimeout` | 53 | |
+
+When several apply, the ledger answers the first one it checks, in the order of `TransferStatus` in
+[`types.blood`](../ledger/types.blood).
+
+## Results for accounts
+
+| Status | Number | Meaning |
+|---|---:|---|
+| `Created` | 4294967295 | The account was made now |
+| `Exists` | 21 | The same account was made before |
+| `LinkedEventFailed`, `LinkedEventChainOpen` | 1, 2 | As for transfers |
+| `TimestampMustBeZero` | 3 | |
+| `IdMustNotBeZero`, `IdMustNotBeIntMax` | 6, 7 | |
+| `FlagsAreMutuallyExclusive` | 8 | An account can have one of the two limits, not both |
+| `DebitsPendingMustBeZero`, `DebitsPostedMustBeZero` | 9, 10 | Balances start at zero. To bring in balances, make transfers |
+| `CreditsPendingMustBeZero`, `CreditsPostedMustBeZero` | 11, 12 | |
+| `LedgerMustNotBeZero`, `CodeMustNotBeZero` | 13, 14 | |
+| `ExistsWithDifferentFlags` | 15 | This id belongs to another account |
+| `ExistsWithDifferentUserData128`, `...64`, `...32` | 16, 17, 18 | |
+| `ExistsWithDifferentLedger`, `ExistsWithDifferentCode` | 19, 20 | |
+
+## Limits
+
+| | |
+|---|---:|
+| Events or ids in one call | 8,190 |
+| Accounts | 4,294,967,280 |
+| Transfers | 100,000,000,000 |
+| Amounts and balances | 2^128 - 1 |
+
+## Not included from TigerBeetle
+
+Replication, the `history` and `imported` flags, balance history, change data capture, and queries by `user_data`,
+`code` or time.

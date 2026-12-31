@@ -1,38 +1,41 @@
-/// The ledger's state and rules. Everything here is in memory and deterministic: the same batches
-/// with the same timestamps always give the same results. `Db` relies on that to rebuild the
-/// state from its log.
+/// The ledger's rules: what happens to a batch of accounts or transfers. The same batches with the
+/// same timestamps always have the same results, which is what lets `Db` rebuild the latest state
+/// from a checkpoint and the log after it.
 namespace ledger
 
-/// Row numbers fit in 31 bits; the top bit marks a remembered failure.
-priv const MAX_ROWS: u64 = 0x7fff_fff0
-priv const FAILED: u64 = 0x8000_0000
+/// Account rows fit in 32 bits, and page numbers too: at 25 transfers a page, that is about 107
+/// billion transfers.
+priv const MAX_ACCOUNTS: u64 = 0xffff_fff0
+priv const MAX_TRANSFERS: u64 = 100_000_000_000
 /// "No earlier transfer": the end of an account's list.
-priv const NO_ROW: u32 = 0xffff_ffff
+priv const NO_ROW: u64 = 0xffff_ffff_ffff_ffff
 priv const NS_PER_SECOND: u64 = 1_000_000_000
 /// Timestamps stay below 2^63.
 priv const MAX_TIMESTAMP: u64 = 0x7fff_ffff_ffff_ffff
 
+/// How many bytes an account and a transfer take on disk, and how many fit in a page.
+priv const ACCOUNT_SIZE: u64 = 136
+priv const ACCOUNTS_PER_PAGE: u64 = 30
+priv const TRANSFER_SIZE: u64 = 160
+priv const TRANSFERS_PER_PAGE: u64 = 25
+
+/// An account as stored. Rows are numbered from zero, in the order of creation.
+@derive(Copy)
 priv struct AccountRow {
     account: Account
     /// The newest transfer touching this account: the head of a list through `TransferRow`.
-    newest: u32
+    newest: u64
 }
 
+@derive(Copy)
 priv struct TransferRow {
     transfer: Transfer
-    debit_row: u32
-    credit_row: u32
+    debit_row: u64
+    credit_row: u64
     /// The next older transfer of the debit account, and of the credit account.
-    debit_older: u32
-    credit_older: u32
+    debit_older: u64
+    credit_older: u64
     status: PendingStatus
-}
-
-/// A pending transfer that times out. Ordered by time, then row.
-@derive(Copy, Eq, Ord)
-priv struct Expiry {
-    at: u64
-    row: u64
 }
 
 /// The outcome of one event. `timestamp` is when the account or transfer was created, both for
@@ -49,124 +52,234 @@ pub struct TransferResult {
     pub timestamp: u64
 }
 
-pub struct State {
-    priv accounts: Vec<AccountRow>
-    priv account_index: IdIndex
-    /// Every transfer ever made, oldest first.
-    priv transfers: Vec<TransferRow>
-    /// Rows of `transfers`, or `FAILED | i` for the `i`th entry of `failed_ids`.
-    priv transfer_index: IdIndex
-    priv failed_ids: Vec<uint.U128>
-    priv expiries: std.BinaryHeap<std.Reverse<Expiry>>
-    priv last_timestamp: u64
+priv linear struct State {
+    pager: Pager
+    /// How many rows the two data files have.
+    accounts: u64
+    transfers: u64
+    account_index: Index
+    transfer_index: Index
+    expiries: Expiries
+    last_timestamp: u64
+    known: KnownAccounts
+    batch: Batch
 }
 
-pub fn State.new() -> State {
+priv fn state_new(move pager: Pager) -> State {
+    let known = known_new(pager.keys.len())
     State {
-        accounts: []
+        pager: move pager
+        accounts: 0
+        transfers: 0
         account_index: index_new()
-        transfers: []
         transfer_index: index_new()
-        failed_ids: []
-        expiries: std.BinaryHeap.new()
+        expiries: expiries_new()
         last_timestamp: 0
+        known
+        batch: Batch.default()
     }
 }
 
-/// The timestamp of the last event. The next batch must start after it.
-pub fn State.last_timestamp(s: State) -> u64 { s.last_timestamp }
-
-pub fn State.account_count(s: State) -> u64 { s.accounts.len() }
-
-pub fn State.transfer_count(s: State) -> u64 { s.transfers.len() }
-
-/// Sizes the index for `transfers` in all, so that reaching that many never pauses to grow it.
-pub fn State.reserve(mut s: State, transfers: u64) {
-    let have = s.transfer_index.len
-    let want = std.num.min(transfers, MAX_ROWS)
-    if want > have { index_reserve(mut s.transfer_index, want - have) }
+priv fn state_close(move s: State) needs { std.sys.Fs } {
+    let State { pager, .. } = move s
+    pager_close(move pager)
 }
 
-/// Whether another `count` events surely fit.
-pub fn State.has_room(s: State, count: u64) -> bool {
-    s.accounts.len() + count <= MAX_ROWS && s.transfers.len() + s.failed_ids.len() + count <= MAX_ROWS
+// --- Rows ---
+
+@inline
+priv fn account_page(row: u64) -> u64 { page_key(ACCOUNTS_FILE, row / ACCOUNTS_PER_PAGE) }
+
+@inline
+priv fn transfer_page(row: u64) -> u64 { page_key(TRANSFERS_FILE, row / TRANSFERS_PER_PAGE) }
+
+@inline
+priv fn read_account(mut s: State, row: u64) -> AccountRow needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let at = page_load(mut s.pager, account_page(row))? * PAGE + row % ACCOUNTS_PER_PAGE * ACCOUNT_SIZE
+    account_row_at(s.pager.frames.view_of(), at)
 }
 
 @inline
-priv fn account_row(s: State, id: uint.U128) -> Option<u64> {
-    index_find(s.account_index, id) { row => s.accounts[row].account.id == id }
+priv fn account_row_at(bytes: [u8], at: u64) -> AccountRow {
+    AccountRow { account: load_account(bytes, at), newest: std.bytes.load_u64_le(bytes, at + RECORD) }
 }
 
-/// The transfer row, or `FAILED | i` for an id remembered as failed.
+/// Stores what a transfer changed in an account.
 @inline
-priv fn transfer_row(s: State, id: uint.U128) -> Option<u64> {
-    index_find(s.transfer_index, id) { row =>
-        if row < FAILED { s.transfers[row].transfer.id == id } else { s.failed_ids[row - FAILED] == id }
+priv fn save_account(mut s: State, row: u64, a: AccountRow) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = page_load(mut s.pager, account_page(row))?
+    page_changed(mut s.pager, frame)
+    let at = frame * PAGE + row % ACCOUNTS_PER_PAGE * ACCOUNT_SIZE
+    put_balances(mut s.pager.frames, at, a.account)
+    s.pager.frames.put_u64_le(at + RECORD, a.newest)
+}
+
+priv fn push_account(mut s: State, a: Account) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let row = s.accounts
+    let slot = row % ACCOUNTS_PER_PAGE
+    let frame = if slot == 0 { page_new(mut s.pager, account_page(row))? } else { page_load(mut s.pager, account_page(row))? }
+    page_changed(mut s.pager, frame)
+    let at = frame * PAGE + slot * ACCOUNT_SIZE
+    put_account(mut s.pager.frames, at, a)
+    s.pager.frames.put_u64_le(at + RECORD, NO_ROW)
+    s.accounts = row + 1
+}
+
+@inline
+priv fn read_transfer(mut s: State, row: u64) -> TransferRow needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let at = page_load(mut s.pager, transfer_page(row))? * PAGE + row % TRANSFERS_PER_PAGE * TRANSFER_SIZE
+    transfer_row_at(s.pager.frames.view_of(), at)
+}
+
+@inline
+priv fn transfer_row_at(bytes: [u8], at: u64) -> TransferRow {
+    TransferRow {
+        transfer: load_transfer(bytes, at)
+        debit_row: std.bytes.load_u32_le(bytes, at + 128).to_u64()
+        credit_row: std.bytes.load_u32_le(bytes, at + 132).to_u64()
+        debit_older: std.bytes.load_u64_le(bytes, at + 136)
+        credit_older: std.bytes.load_u64_le(bytes, at + 144)
+        status: match bytes[at + 152] { 0 => .None, 1 => .Pending, 2 => .Posted, 3 => .Voided, _ => .Expired }
     }
 }
 
-pub fn State.account(s: State, id: uint.U128) -> Option<Account> {
-    match account_row(s, id) {
-        .Some(row) => .Some(s.accounts[row].account)
-        .None => .None
-    }
+@inline
+priv fn status_byte(status: PendingStatus) -> u8 {
+    match status { .None => 0, .Pending => 1, .Posted => 2, .Voided => 3, .Expired => 4 }
 }
 
-/// Every account, in creation order.
-pub fn State.accounts(s: State) -> Vec<Account> {
-    s.accounts.map { row => row.account }
+@inline
+priv fn push_transfer(mut s: State, t: TransferRow) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let row = s.transfers
+    let slot = row % TRANSFERS_PER_PAGE
+    let frame = if slot == 0 { page_new(mut s.pager, transfer_page(row))? } else { page_load(mut s.pager, transfer_page(row))? }
+    page_changed(mut s.pager, frame)
+    let at = frame * PAGE + slot * TRANSFER_SIZE
+    put_transfer(mut s.pager.frames, at, t.transfer)
+    s.pager.frames.put_u32_le(at + 128, t.debit_row.to_u32())
+    s.pager.frames.put_u32_le(at + 132, t.credit_row.to_u32())
+    s.pager.frames.put_u64_le(at + 136, t.debit_older)
+    s.pager.frames.put_u64_le(at + 144, t.credit_older)
+    s.pager.frames.put_u64_le(at + 152, status_byte(t.status).to_u64())
+    s.transfers = row + 1
 }
 
-pub fn State.transfer(s: State, id: uint.U128) -> Option<Transfer> {
-    match transfer_row(s, id) {
-        .Some(row) if row < FAILED => .Some(s.transfers[row].transfer)
-        _ => .None
-    }
+priv fn save_status(mut s: State, row: u64, status: PendingStatus) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = page_load(mut s.pager, transfer_page(row))?
+    page_changed(mut s.pager, frame)
+    s.pager.frames.set(frame * PAGE + row % TRANSFERS_PER_PAGE * TRANSFER_SIZE + 152, status_byte(status))
 }
 
-/// Where the transfer `id` stands, or `.None` when there is no such transfer.
-pub fn State.pending_status(s: State, id: uint.U128) -> Option<PendingStatus> {
-    match transfer_row(s, id) {
-        .Some(row) if row < FAILED => .Some(s.transfers[row].status)
-        _ => .None
-    }
+// --- Finding what a batch needs, before running it ---
+
+/// The rows that the events of a batch refer to. Collecting them first lets the disk fetch
+/// everything side by side, and makes running the batch itself fast.
+@derive(Default)
+priv struct Batch {
+    keys: Vec<Key>
+    /// For each transfer: the row already stored under its id, `FAILED_ID` or `NOT_FOUND`. Only
+    /// what is older than `transfer_index.recent`, which must be asked separately.
+    same: Vec<u64>
+    /// The same for `pending_id`. Empty when no transfer in the batch has one.
+    pending_keys: Vec<Key>
+    pending: Vec<u64>
+    /// For each transfer: its debit account, then its credit account.
+    account_keys: Vec<Key>
+    account_rows: Vec<u64>
+    pages: Vec<u64>
 }
 
-/// Up to `limit` transfers that touched the account, newest first. For the next page, pass the
-/// `timestamp` of the last one you got as `before`; zero starts from the newest.
-pub fn State.account_transfers(s: State, id: uint.U128, limit: u64, before: u64 = 0) -> Vec<Transfer> {
-    let found: Vec<Transfer> = []
-    let .Some(owner) = account_row(s, id) else { return found }
-    let row = s.accounts[owner].newest
-    if before != 0 {
-        // Jump straight to the cursor when it is one of this account's transfers.
-        let at = first_row_from(s, before)
-        if at < s.transfers.len() && s.transfers[at].transfer.timestamp == before && touches(s.transfers[at], owner) {
-            row = at.to_u32()
+/// Remembers the rows of accounts used lately, because looking an id up in the runs is slower.
+/// Each id has one place, which it takes over from whichever id was there.
+priv struct KnownAccounts {
+    entries: Vec<Entry>
+    /// The size it may grow to: the more accounts there are, the more it pays to remember.
+    most: u64
+}
+
+priv fn known_new(frames: u64) -> KnownAccounts {
+    let most: u64 = 1024
+    while most < frames * 32 { most *= 2 }
+    KnownAccounts { entries: known_entries(1024), most }
+}
+
+priv fn known_entries(size: u64) -> Vec<Entry> { Vec.filled(size, Entry { key: ZERO_KEY, value: NOT_FOUND }) }
+
+/// Looks up the rows of `keys`, with `NOT_FOUND` for those that are not accounts.
+priv fn find_accounts(mut s: State, keys: Vec<Key>, mut rows: Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    rows.clear()
+    let size = s.known.entries.len()
+    while size < s.known.most && size < s.accounts * 2 { size *= 2 }
+    if size > s.known.entries.len() { s.known.entries = known_entries(size) }
+    let mask = size - 1
+    let unknown: Vec<Key> = []
+    let places: Vec<u64> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let at = key_hash(key) & mask
+        let known = s.known.entries[at]
+        if known.key == key {
+            rows.push(known.value)
+            continue
+        }
+        let row = recent_find(s.account_index.recent, key)
+        rows.push(row)
+        if row == NOT_FOUND {
+            unknown.push(key)
+            places.push(i)
+        } else {
+            s.known.entries[at] = Entry { key, value: row }
         }
     }
-    while row != NO_ROW && found.len() < limit {
-        let entry = s.transfers[row.to_u64()]
-        if before == 0 || entry.transfer.timestamp < before { found.push(entry.transfer) }
-        row = if entry.debit_row.to_u64() == owner { entry.debit_older } else { entry.credit_older }
+    if unknown.len() == 0 { return }
+    let found: Vec<u64> = []
+    index_find_old(mut s.pager, s.account_index, unknown, mut found)?
+    for i in 0..unknown.len() {
+        if found[i] == NOT_FOUND { continue }
+        let at = key_hash(unknown[i]) & mask
+        s.known.entries[at] = Entry { key: unknown[i], value: found[i] }
+        rows[places[i]] = found[i]
     }
-    found
+}
+
+/// Fills in `s.batch` and brings the pages it refers to into memory.
+priv fn prepare_transfers(mut s: State, events: [Transfer]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let b = std.mem.take(mut s.batch)
+    b.keys.clear()
+    b.account_keys.clear()
+    b.pending_keys.clear()
+    let two_phase = false
+    for t in events {
+        b.keys.push(key_of(t.id))
+        b.account_keys.push(key_of(t.debit_account_id))
+        b.account_keys.push(key_of(t.credit_account_id))
+        if !t.pending_id.is_zero() { two_phase = true }
+    }
+    index_find_old(mut s.pager, s.transfer_index, b.keys, mut b.same)?
+    find_accounts(mut s, b.account_keys, mut b.account_rows)?
+    b.pages.clear()
+    for row in b.same { if row < FAILED_ID { want_page(s, mut b.pages, transfer_page(row)) } }
+    if two_phase {
+        for t in events { b.pending_keys.push(key_of(t.pending_id)) }
+        index_find_old(mut s.pager, s.transfer_index, b.pending_keys, mut b.pending)?
+        for row in b.pending { if row < FAILED_ID { want_page(s, mut b.pages, transfer_page(row)) } }
+        page_load_all(mut s.pager, mut b.pages)?
+        b.pages.clear()
+        for row in b.pending {
+            if row >= FAILED_ID { continue }
+            let p = read_transfer(mut s, row)?
+            want_page(s, mut b.pages, account_page(p.debit_row))
+            want_page(s, mut b.pages, account_page(p.credit_row))
+        }
+    }
+    for row in b.account_rows { if row != NOT_FOUND { want_page(s, mut b.pages, account_page(row)) } }
+    page_load_all(mut s.pager, mut b.pages)?
+    s.batch = move b
 }
 
 @inline
-priv fn touches(entry: TransferRow, account: u64) -> bool {
-    entry.debit_row.to_u64() == account || entry.credit_row.to_u64() == account
-}
-
-/// The first transfer row at or after `timestamp`. Rows are in timestamp order.
-priv fn first_row_from(s: State, timestamp: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = s.transfers.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if s.transfers[mid].transfer.timestamp < timestamp { lo = mid + 1 } else { hi = mid }
-    }
-    lo
+priv fn want_page(s: State, mut pages: Vec<u64>, page: u64) {
+    if page_find(s.pager, page) == NO_FRAME { pages.push(page) }
 }
 
 // --- Batches ---
@@ -182,34 +295,40 @@ priv struct Chain {
 }
 
 /// Creates accounts. The last event gets `timestamp` and earlier ones count back from it, so
-/// `timestamp` must be at least `last_timestamp() + events.len()`.
-pub fn State.create_accounts(mut s: State, events: [Account], timestamp: u64) -> Vec<AccountResult>
-    requires timestamp >= s.last_timestamp + events.len() && timestamp <= MAX_TIMESTAMP
+/// `timestamp` must be at least `last_timestamp + events.len()`.
+priv fn create_accounts(mut s: State, events: [Account], timestamp: u64) -> Vec<AccountResult>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let results = Vec.with_capacity<AccountResult>(events.len())
-    if events.len() == 0 { return results }
     let first = timestamp - events.len() + 1
-    expire(mut s, first)
-    index_reserve(mut s.account_index, events.len())
+    recent_reserve(mut s.account_index.recent, events.len())
+    let b = std.mem.take(mut s.batch)
+    b.keys.clear()
+    for a in events { b.keys.push(key_of(a.id)) }
+    index_find_old(mut s.pager, s.account_index, b.keys, mut b.same)?
+    s.batch = move b
     let chain = Chain {}
     for i in 0..events.len() {
         let event = events[i]
         let now = first + i
         if event.flags.linked && !chain.open {
-            chain = Chain { open: true, start: i, rows: s.accounts.len() }
+            chain = Chain { open: true, start: i, rows: s.accounts }
         }
         let result = if event.flags.linked && i + 1 == events.len() {
             AccountResult { status: .LinkedEventChainOpen, timestamp: now }
         } else if chain.broken {
             AccountResult { status: .LinkedEventFailed, timestamp: now }
         } else {
-            create_account(mut s, event, now)
+            create_account(mut s, event, now, i)?
         }
         results.push(result)
         if chain.open {
             if result.status != .Created && !chain.broken {
                 chain.broken = true
-                roll_back_accounts(mut s, chain.rows)
+                while s.accounts > chain.rows {
+                    recent_remove_last(mut s.account_index.recent)
+                    s.accounts -= 1
+                }
                 for j in chain.start..i { results[j].status = .LinkedEventFailed }
             }
             if !event.flags.linked || result.status == .LinkedEventChainOpen { chain = Chain {} }
@@ -220,37 +339,35 @@ pub fn State.create_accounts(mut s: State, events: [Account], timestamp: u64) ->
 }
 
 /// Creates transfers. `timestamp` works as in `create_accounts`.
-pub fn State.create_transfers(mut s: State, events: [Transfer], timestamp: u64) -> Vec<TransferResult>
-    requires timestamp >= s.last_timestamp + events.len() && timestamp <= MAX_TIMESTAMP
+priv fn create_transfers(mut s: State, events: [Transfer], timestamp: u64) -> Vec<TransferResult>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let results = Vec.with_capacity<TransferResult>(events.len())
-    if events.len() == 0 { return results }
     let first = timestamp - events.len() + 1
-    expire(mut s, first)
-    index_reserve(mut s.transfer_index, events.len())
+    prepare_transfers(mut s, events)?
+    recent_reserve(mut s.transfer_index.recent, events.len())
     let chain = Chain {}
     for i in 0..events.len() {
-        if i % WARM_AHEAD == 0 { warm(s, events[i..std.num.min(i + WARM_AHEAD, events.len())]) }
         let event = events[i]
         let now = first + i
         if event.flags.linked && !chain.open {
-            chain = Chain { open: true, start: i, rows: s.transfers.len() }
+            chain = Chain { open: true, start: i, rows: s.transfers }
         }
         let result = if event.flags.linked && i + 1 == events.len() {
             TransferResult { status: .LinkedEventChainOpen, timestamp: now }
         } else if chain.broken {
             TransferResult { status: .LinkedEventFailed, timestamp: now }
         } else {
-            create_transfer(mut s, event, now)
+            create_transfer(mut s, event, now, i)?
         }
         results.push(result)
         if result.status != .Created {
             if chain.open && !chain.broken {
                 chain.broken = true
-                roll_back_transfers(mut s, chain.rows)
+                roll_back_transfers(mut s, chain)?
                 for j in chain.start..i { results[j].status = .LinkedEventFailed }
             }
-            if result.status.is_transient() { remember_failed(mut s, event.id) }
+            if result.status.is_transient() { recent_add(mut s.transfer_index.recent, key_of(event.id), FAILED_ID) }
         }
         if chain.open && (!event.flags.linked || result.status == .LinkedEventChainOpen) { chain = Chain {} }
     }
@@ -258,54 +375,23 @@ pub fn State.create_transfers(mut s: State, events: [Transfer], timestamp: u64) 
     results
 }
 
-/// How many transfers to load data for at a time.
-priv const WARM_AHEAD: u64 = 64
-
-/// Reads the index slots and accounts that the next few transfers will need. Executing transfers
-/// one by one would wait for main memory several times each; these reads do not depend on each
-/// other, so the processor waits for many of them at once. Only speed depends on this.
-priv fn warm(s: State, events: [Transfer]) {
-    let sum: u64 = 0
-    for t in events {
-        sum ^= index_home(s.account_index, t.debit_account_id)
-        sum ^= index_home(s.account_index, t.credit_account_id)
-        sum ^= index_home(s.transfer_index, t.id)
-    }
-    for t in events {
-        sum ^= warm_account(s, t.debit_account_id)
-        sum ^= warm_account(s, t.credit_account_id)
-    }
-    let _ = sum.black_box()
-}
-
-@inline
-priv fn warm_account(s: State, id: uint.U128) -> u64 {
-    let slot = index_home(s.account_index, id)
-    if slot == 0 { return 0 }
-    let row = s.accounts[(slot & 0xffff_ffff) - 1]
-    row.account.id.low_u64() ^ row.account.user_data_64 ^ row.newest.to_u64()
-}
-
-priv fn remember_failed(mut s: State, id: uint.U128) {
-    let row = FAILED | s.failed_ids.len()
-    s.failed_ids.push(id)
-    index_insert(mut s.transfer_index, id, row)
-}
-
 // --- Accounts ---
 
-priv fn create_account(mut s: State, a: Account, now: u64) -> AccountResult {
+/// `i` is the event's place in the batch.
+priv fn create_account(mut s: State, a: Account, now: u64, i: u64) -> AccountResult needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let status = check_account(a)
     if status != .Created { return AccountResult { status, timestamp: now } }
-    if account_row(s, a.id) is .Some(row) {
-        let old = s.accounts[row].account
+    let row = s.batch.same[i]
+    if row == NOT_FOUND { row = recent_find(s.account_index.recent, s.batch.keys[i]) }
+    if row != NOT_FOUND {
+        let old = read_account(mut s, row)?.account
         let same = compare_account(a, old)
         return AccountResult { status: same, timestamp: if same == .Exists { old.timestamp } else { now } }
     }
     let status = check_new_account(a)
     if status != .Created { return AccountResult { status, timestamp: now } }
-    index_insert(mut s.account_index, a.id, s.accounts.len())
-    s.accounts.push(AccountRow { account: Account { timestamp: now, ..a }, newest: NO_ROW })
+    recent_add(mut s.account_index.recent, key_of(a.id), s.accounts)
+    push_account(mut s, Account { timestamp: now, ..a })?
     AccountResult { status: .Created, timestamp: now }
 }
 
@@ -337,27 +423,29 @@ priv fn compare_account(a: Account, old: Account) -> AccountStatus {
     .Exists
 }
 
-priv fn roll_back_accounts(mut s: State, rows: u64) {
-    while s.accounts.len() > rows {
-        let row = s.accounts.len() - 1
-        index_remove_newest(mut s.account_index, s.accounts[row].account.id, row)
-        s.accounts.truncate(row)
-    }
-}
-
 // --- Transfers ---
 
-priv fn create_transfer(mut s: State, t: Transfer, now: u64) -> TransferResult {
+/// `i` is the event's place in the batch.
+priv fn create_transfer(mut s: State, t: Transfer, now: u64, i: u64) -> TransferResult needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let status = check_transfer_id(t)
     if status != .Created { return TransferResult { status, timestamp: now } }
-    if transfer_row(s, t.id) is .Some(row) {
-        if row >= FAILED { return TransferResult { status: .IdAlreadyFailed, timestamp: now } }
-        let same = compare_transfer(s, t, s.transfers[row].transfer)
-        let when = if same == .Exists { s.transfers[row].transfer.timestamp } else { now }
-        return TransferResult { status: same, timestamp: when }
+    let row = s.batch.same[i]
+    if row == NOT_FOUND { row = recent_find(s.transfer_index.recent, s.batch.keys[i]) }
+    if row != NOT_FOUND {
+        if row == FAILED_ID { return TransferResult { status: .IdAlreadyFailed, timestamp: now } }
+        let old = read_transfer(mut s, row)?.transfer
+        let same = compare_transfer(mut s, t, old, i)?
+        return TransferResult { status: same, timestamp: if same == .Exists { old.timestamp } else { now } }
     }
-    let status = if t.flags.post_pending || t.flags.void_pending { finish_pending(mut s, t, now) } else { move_money(mut s, t, now) }
+    let status = if t.flags.post_pending || t.flags.void_pending { finish_pending(mut s, t, now, i)? } else { move_money(mut s, t, now, i)? }
     TransferResult { status, timestamp: now }
+}
+
+/// The row of the transfer that event `i` names in `pending_id`.
+priv fn pending_row(s: State, i: u64) -> u64 {
+    let row = s.batch.pending[i]
+    if row != NOT_FOUND { return row }
+    recent_find(s.transfer_index.recent, s.batch.pending_keys[i])
 }
 
 @inline
@@ -433,39 +521,38 @@ priv fn check_balances(t: Transfer, amount: uint.U128, debit: Account, credit: A
 priv fn timeout_ns(t: Transfer) -> u64 { t.timeout.to_u64() * NS_PER_SECOND }
 
 /// Executes a plain or pending transfer.
-priv fn move_money(mut s: State, t: Transfer, now: u64) -> TransferStatus {
+priv fn move_money(mut s: State, t: Transfer, now: u64, i: u64) -> TransferStatus needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let status = check_transfer(t)
     if status != .Created { return status }
-    let .Some(debit_row) = account_row(s, t.debit_account_id) else { return .DebitAccountNotFound }
-    let .Some(credit_row) = account_row(s, t.credit_account_id) else { return .CreditAccountNotFound }
-    let amount = uint.U128.ZERO
-    {
-        let debit = s.accounts[debit_row].account
-        let credit = s.accounts[credit_row].account
-        if debit.ledger != credit.ledger { return .AccountsMustHaveTheSameLedger }
-        if t.ledger != debit.ledger { return .TransferMustHaveTheSameLedgerAsAccounts }
-        if debit.flags.closed { return .DebitAccountAlreadyClosed }
-        if credit.flags.closed { return .CreditAccountAlreadyClosed }
-        amount = balanced_amount(t, debit, credit)
-        let status = check_balances(t, amount, debit, credit, now)
-        if status != .Created { return status }
-    }
+    let debit_row = s.batch.account_rows[i * 2]
+    let credit_row = s.batch.account_rows[i * 2 + 1]
+    if debit_row == NOT_FOUND { return .DebitAccountNotFound }
+    if credit_row == NOT_FOUND { return .CreditAccountNotFound }
+    let debit = read_account(mut s, debit_row)?
+    let credit = read_account(mut s, credit_row)?
+    if debit.account.ledger != credit.account.ledger { return .AccountsMustHaveTheSameLedger }
+    if t.ledger != debit.account.ledger { return .TransferMustHaveTheSameLedgerAsAccounts }
+    if debit.account.flags.closed { return .DebitAccountAlreadyClosed }
+    if credit.account.flags.closed { return .CreditAccountAlreadyClosed }
+    let amount = balanced_amount(t, debit.account, credit.account)
+    let status = check_balances(t, amount, debit.account, credit.account, now)
+    if status != .Created { return status }
+
     // Nothing can fail from here on.
     if t.flags.pending {
-        add_pending(mut s, debit_row, credit_row, amount)
-        if t.flags.closing_debit { s.accounts[debit_row].account.flags.closed = true }
-        if t.flags.closing_credit { s.accounts[credit_row].account.flags.closed = true }
-        if t.timeout != 0 { s.expiries.push(std.Reverse { value: Expiry { at: now + timeout_ns(t), row: s.transfers.len() } }) }
+        reserve(mut debit.account, mut credit.account, t, amount)
+        if t.timeout != 0 { expiries_add(mut s.expiries, now + timeout_ns(t), s.transfers) }
     } else {
-        add_posted(mut s, debit_row, credit_row, amount)
+        debit.account.debits_posted = debit.account.debits_posted.wrapping_add(amount)
+        credit.account.credits_posted = credit.account.credits_posted.wrapping_add(amount)
     }
     let status: PendingStatus = if t.flags.pending { .Pending } else { .None }
-    add_transfer(mut s, Transfer { amount, timestamp: now, ..t }, debit_row, credit_row, status)
+    add_transfer(mut s, Transfer { amount, timestamp: now, ..t }, debit_row, debit, credit_row, credit, status)?
     .Created
 }
 
 /// Executes a transfer that posts or voids an earlier pending one.
-priv fn finish_pending(mut s: State, t: Transfer, now: u64) -> TransferStatus {
+priv fn finish_pending(mut s: State, t: Transfer, now: u64, i: u64) -> TransferStatus needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let flags = t.flags
     if flags.post_pending && flags.void_pending { return .FlagsAreMutuallyExclusive }
     if flags.pending || flags.balancing_debit || flags.balancing_credit || flags.closing_debit || flags.closing_credit {
@@ -475,9 +562,10 @@ priv fn finish_pending(mut s: State, t: Transfer, now: u64) -> TransferStatus {
     if t.pending_id == uint.U128.MAX { return .PendingIdMustNotBeIntMax }
     if t.pending_id == t.id { return .PendingIdMustBeDifferent }
     if t.timeout != 0 { return .TimeoutReservedForPendingTransfer }
-    let .Some(row) = transfer_row(s, t.pending_id) else { return .PendingTransferNotFound }
-    if row >= FAILED { return .PendingTransferNotFound }
-    let p = s.transfers[row].transfer
+    let row = pending_row(s, i)
+    if row >= FAILED_ID { return .PendingTransferNotFound }
+    let old = read_transfer(mut s, row)?
+    let p = old.transfer
     if !p.flags.pending { return .PendingTransferNotPending }
     if !t.debit_account_id.is_zero() && t.debit_account_id != p.debit_account_id { return .PendingTransferHasDifferentDebitAccountId }
     if !t.credit_account_id.is_zero() && t.credit_account_id != p.credit_account_id { return .PendingTransferHasDifferentCreditAccountId }
@@ -488,27 +576,30 @@ priv fn finish_pending(mut s: State, t: Transfer, now: u64) -> TransferStatus {
     let amount = if whole { p.amount } else { t.amount }
     if amount.gt(p.amount) { return .ExceedsPendingTransferAmount }
     if flags.void_pending && amount.lt(p.amount) { return .PendingTransferHasDifferentAmount }
-    match s.transfers[row].status {
+    match old.status {
         .Posted => return .PendingTransferAlreadyPosted
         .Voided => return .PendingTransferAlreadyVoided
         .Expired => return .PendingTransferExpired
         .None | .Pending => {}
     }
     if p.timeout != 0 && p.timestamp + timeout_ns(p) <= now { return .PendingTransferExpired }
-    let debit_row = s.transfers[row].debit_row.to_u64()
-    let credit_row = s.transfers[row].credit_row.to_u64()
+    let debit = read_account(mut s, old.debit_row)?
+    let credit = read_account(mut s, old.credit_row)?
     if flags.post_pending {
-        if s.accounts[debit_row].account.flags.closed { return .DebitAccountAlreadyClosed }
-        if s.accounts[credit_row].account.flags.closed { return .CreditAccountAlreadyClosed }
+        if debit.account.flags.closed { return .DebitAccountAlreadyClosed }
+        if credit.account.flags.closed { return .CreditAccountAlreadyClosed }
     }
+
     // Nothing can fail from here on.
     if flags.post_pending {
-        remove_pending(mut s, debit_row, credit_row, p.amount)
-        add_posted(mut s, debit_row, credit_row, amount)
-        s.transfers[row].status = .Posted
+        debit.account.debits_pending = debit.account.debits_pending.wrapping_sub(p.amount)
+        credit.account.credits_pending = credit.account.credits_pending.wrapping_sub(p.amount)
+        debit.account.debits_posted = debit.account.debits_posted.wrapping_add(amount)
+        credit.account.credits_posted = credit.account.credits_posted.wrapping_add(amount)
     } else {
-        cancel_pending(mut s, row, .Voided)
+        give_back(mut debit.account, mut credit.account, p)
     }
+    save_status(mut s, row, if flags.post_pending { .Posted } else { .Voided })?
     let made = Transfer {
         debit_account_id: p.debit_account_id
         credit_account_id: p.credit_account_id
@@ -521,21 +612,39 @@ priv fn finish_pending(mut s: State, t: Transfer, now: u64) -> TransferStatus {
         timestamp: now
         ..t
     }
-    add_transfer(mut s, made, debit_row, credit_row, .None)
+    add_transfer(mut s, made, old.debit_row, debit, old.credit_row, credit, .None)?
     .Created
+}
+
+/// Sets aside the amount of pending transfer `p`, and closes the accounts it says to close.
+@inline
+priv fn reserve(mut debit: Account, mut credit: Account, p: Transfer, amount: uint.U128) {
+    debit.debits_pending = debit.debits_pending.wrapping_add(amount)
+    credit.credits_pending = credit.credits_pending.wrapping_add(amount)
+    if p.flags.closing_debit { debit.flags.closed = true }
+    if p.flags.closing_credit { credit.flags.closed = true }
+}
+
+/// Undoes `reserve`.
+priv fn give_back(mut debit: Account, mut credit: Account, p: Transfer) {
+    debit.debits_pending = debit.debits_pending.wrapping_sub(p.amount)
+    credit.credits_pending = credit.credits_pending.wrapping_sub(p.amount)
+    if p.flags.closing_debit { debit.flags.closed = false }
+    if p.flags.closing_credit { credit.flags.closed = false }
 }
 
 /// Compares a resent transfer with the one already stored under its id. Fields the ledger filled
 /// in (a capped amount, or what a post or void copied from its pending transfer) count as equal
 /// when the resent transfer would have been filled in the same way.
-priv fn compare_transfer(s: State, t: Transfer, old: Transfer) -> TransferStatus {
+priv fn compare_transfer(mut s: State, t: Transfer, old: Transfer, i: u64) -> TransferStatus needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if t.flags != old.flags { return .ExistsWithDifferentFlags }
     if t.pending_id != old.pending_id { return .ExistsWithDifferentPendingId }
     if t.timeout != old.timeout { return .ExistsWithDifferentTimeout }
     let want = t
     if t.flags.post_pending || t.flags.void_pending {
-        let .Some(row) = transfer_row(s, t.pending_id) else { return .ExistsWithDifferentPendingId }
-        let p = s.transfers[row].transfer
+        let row = pending_row(s, i)
+        if row >= FAILED_ID { return .ExistsWithDifferentPendingId }
+        let p = read_transfer(mut s, row)?.transfer
         if t.debit_account_id.is_zero() { want.debit_account_id = p.debit_account_id }
         if t.credit_account_id.is_zero() { want.credit_account_id = p.credit_account_id }
         let whole = if t.flags.void_pending { t.amount.is_zero() } else { t.amount == POST_ALL }
@@ -559,145 +668,145 @@ priv fn compare_transfer(s: State, t: Transfer, old: Transfer) -> TransferStatus
     .Exists
 }
 
-/// Stores a transfer and puts it at the head of both accounts' lists.
+/// Stores a transfer, puts it at the head of both accounts' lists, and stores the accounts.
 @inline
-priv fn add_transfer(mut s: State, t: Transfer, debit_row: u64, credit_row: u64, status: PendingStatus) {
-    let row = s.transfers.len()
-    let debit_older = s.accounts[debit_row].newest
-    let credit_older = s.accounts[credit_row].newest
-    s.accounts[debit_row].newest = row.to_u32()
-    s.accounts[credit_row].newest = row.to_u32()
-    index_insert(mut s.transfer_index, t.id, row)
-    s.transfers.push(TransferRow {
-        transfer: t
-        debit_row: debit_row.to_u32()
-        credit_row: credit_row.to_u32()
-        debit_older
-        credit_older
-        status
-    })
+priv fn add_transfer(mut s: State, t: Transfer, debit_row: u64, debit: AccountRow, credit_row: u64, credit: AccountRow, status: PendingStatus)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let row = s.transfers
+    recent_add(mut s.transfer_index.recent, key_of(t.id), row)
+    push_transfer(mut s, TransferRow { transfer: t, debit_row, credit_row, debit_older: debit.newest, credit_older: credit.newest, status })?
+    save_account(mut s, debit_row, AccountRow { newest: row, ..debit })?
+    save_account(mut s, credit_row, AccountRow { newest: row, ..credit })?
 }
 
-/// Undoes the transfers after the first `rows`, newest first.
-priv fn roll_back_transfers(mut s: State, rows: u64) {
-    while s.transfers.len() > rows {
-        let row = s.transfers.len() - 1
-        let t = s.transfers[row].transfer
-        let debit_row = s.transfers[row].debit_row.to_u64()
-        let credit_row = s.transfers[row].credit_row.to_u64()
+/// Undoes the transfers that a chain made, newest first.
+priv fn roll_back_transfers(mut s: State, chain: Chain) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    while s.transfers > chain.rows {
+        let row = s.transfers - 1
+        let old = read_transfer(mut s, row)?
+        let t = old.transfer
+        let debit = read_account(mut s, old.debit_row)?
+        let credit = read_account(mut s, old.credit_row)?
         if t.flags.post_pending || t.flags.void_pending {
-            if transfer_row(s, t.pending_id) is .Some(pending_row) {
-                let p = s.transfers[pending_row].transfer
-                if t.flags.post_pending { remove_posted(mut s, debit_row, credit_row, t.amount) }
-                add_pending(mut s, debit_row, credit_row, p.amount)
-                if t.flags.void_pending && p.flags.closing_debit { s.accounts[debit_row].account.flags.closed = true }
-                if t.flags.void_pending && p.flags.closing_credit { s.accounts[credit_row].account.flags.closed = true }
-                s.transfers[pending_row].status = .Pending
+            // Every event of the chain before the failed one made exactly one row.
+            let from = pending_row(s, chain.start + (row - chain.rows))
+            let p = read_transfer(mut s, from)?.transfer
+            if t.flags.post_pending {
+                debit.account.debits_posted = debit.account.debits_posted.wrapping_sub(t.amount)
+                credit.account.credits_posted = credit.account.credits_posted.wrapping_sub(t.amount)
+                debit.account.debits_pending = debit.account.debits_pending.wrapping_add(p.amount)
+                credit.account.credits_pending = credit.account.credits_pending.wrapping_add(p.amount)
+            } else {
+                reserve(mut debit.account, mut credit.account, p, p.amount)
             }
+            save_status(mut s, from, .Pending)?
         } else if t.flags.pending {
-            // Its expiry stays queued; `expire` skips entries that no longer match a row.
-            cancel_pending(mut s, row, .Voided)
+            // Its expiry stays queued. Whoever takes it sees that it does not match the row.
+            give_back(mut debit.account, mut credit.account, t)
         } else {
-            remove_posted(mut s, debit_row, credit_row, t.amount)
+            debit.account.debits_posted = debit.account.debits_posted.wrapping_sub(t.amount)
+            credit.account.credits_posted = credit.account.credits_posted.wrapping_sub(t.amount)
         }
-        s.accounts[debit_row].newest = s.transfers[row].debit_older
-        s.accounts[credit_row].newest = s.transfers[row].credit_older
-        index_remove_newest(mut s.transfer_index, t.id, row)
-        s.transfers.truncate(row)
+        save_account(mut s, old.debit_row, AccountRow { newest: old.debit_older, ..debit })?
+        save_account(mut s, old.credit_row, AccountRow { newest: old.credit_older, ..credit })?
+        recent_remove_last(mut s.transfer_index.recent)
+        s.transfers = row
     }
 }
 
 // --- Pending transfers that time out ---
 
-/// Whether a pending transfer is due at `now`. Reads show it as pending until the next batch or
-/// `State.expire_at`.
-pub fn State.has_expired(s: State, now: u64) -> bool {
-    match s.expiries.peek_view() {
-        .Some(top) => top.value.at <= now
-        .None => false
-    }
+/// Whether `entry` is still the expiry of a pending transfer. The transfer may have been posted,
+/// voided or rolled back since, and then its row may hold another one.
+priv fn is_due(mut s: State, entry: Key) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if entry.lo >= s.transfers { return false }
+    let row = read_transfer(mut s, entry.lo)?
+    let t = row.transfer
+    row.status == .Pending && t.timeout != 0 && t.timestamp + timeout_ns(t) == entry.hi
 }
 
-/// Expires the pending transfers that are due at `timestamp`, giving their amounts back.
-pub fn State.expire_at(mut s: State, timestamp: u64) requires timestamp > s.last_timestamp && timestamp <= MAX_TIMESTAMP {
-    expire(mut s, timestamp)
+/// Takes up to `limit` expiries that are due at `now`. Answers the rows to expire, and the last
+/// expiry taken.
+priv fn take_due(mut s: State, now: u64, limit: u64) -> (Vec<u64>, Key) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let keys: Vec<Key> = []
+    let done = s.expiries.done
+    while keys.len() < limit {
+        let .Some(first) = expiries_first(mut s.pager, mut s.expiries)? else { break }
+        if first.hi > now { break }
+        keys.push(first)
+        s.expiries.done = first
+    }
+    let last = s.expiries.done
+    // Only `expire` may move on for good.
+    s.expiries.done = done
+    let pages: Vec<u64> = []
+    for key in keys { if key.lo < s.transfers { want_page(s, mut pages, transfer_page(key.lo)) } }
+    page_load_all(mut s.pager, mut pages)?
+    let rows: Vec<u64> = []
+    for key in keys { if is_due(mut s, key)? { rows.push(key.lo) } }
+    (rows, last)
+}
+
+/// Expires pending transfers, giving their amounts back.
+priv fn expire(mut s: State, rows: Vec<u64>, done: Key, timestamp: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for row in rows {
+        let old = read_transfer(mut s, row)?
+        let debit = read_account(mut s, old.debit_row)?
+        let credit = read_account(mut s, old.credit_row)?
+        give_back(mut debit.account, mut credit.account, old.transfer)
+        save_account(mut s, old.debit_row, debit)?
+        save_account(mut s, old.credit_row, credit)?
+        save_status(mut s, row, .Expired)?
+    }
+    s.expiries.done = done
     s.last_timestamp = timestamp
 }
 
-priv fn expire(mut s: State, now: u64) {
-    while s.has_expired(now) {
-        let .Some(top) = s.expiries.pop() else { return }
-        let due = top.value
-        // The transfer may be posted, voided or rolled back by now, and its row reused.
-        if due.row < s.transfers.len() && s.transfers[due.row].status == .Pending {
-            let t = s.transfers[due.row].transfer
-            if t.timeout != 0 && t.timestamp + timeout_ns(t) == due.at { cancel_pending(mut s, due.row, .Expired) }
+// --- Reading ---
+
+/// Finds transfers by id, with `NOT_FOUND` or `FAILED_ID` for those that do not exist.
+priv fn find_transfers(mut s: State, keys: Vec<Key>) -> Vec<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let rows: Vec<u64> = []
+    index_find_old(mut s.pager, s.transfer_index, keys, mut rows)?
+    for i in 0..keys.len() {
+        if rows[i] == NOT_FOUND { rows[i] = recent_find(s.transfer_index.recent, keys[i]) }
+    }
+    rows
+}
+
+/// Up to `limit` transfers that touched the account, newest first, starting before `before`
+/// unless that is zero.
+priv fn account_history(mut s: State, id: uint.U128, limit: u64, before: u64) -> Vec<Transfer> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let found: Vec<Transfer> = []
+    let owner: Vec<u64> = []
+    find_accounts(mut s, [key_of(id)], mut owner)?
+    let owner = owner[0]
+    if owner == NOT_FOUND { return found }
+    let row = read_account(mut s, owner)?.newest
+    if before != 0 {
+        // Jump straight to the cursor when it is one of this account's transfers.
+        let at = first_transfer_from(mut s, before)?
+        if at < s.transfers {
+            let entry = read_transfer(mut s, at)?
+            if entry.transfer.timestamp == before && (entry.debit_row == owner || entry.credit_row == owner) { row = at }
         }
     }
-}
-
-/// Gives a pending transfer's amount back and reopens the accounts it closed.
-priv fn cancel_pending(mut s: State, row: u64, status: PendingStatus) {
-    let p = s.transfers[row].transfer
-    let debit_row = s.transfers[row].debit_row.to_u64()
-    let credit_row = s.transfers[row].credit_row.to_u64()
-    remove_pending(mut s, debit_row, credit_row, p.amount)
-    if p.flags.closing_debit { s.accounts[debit_row].account.flags.closed = false }
-    if p.flags.closing_credit { s.accounts[credit_row].account.flags.closed = false }
-    s.transfers[row].status = status
-}
-
-// --- Balances. `check_balances` has ruled out overflow before any of these run. ---
-
-@inline
-priv fn add_pending(mut s: State, debit_row: u64, credit_row: u64, amount: uint.U128) {
-    s.accounts[debit_row].account.debits_pending = s.accounts[debit_row].account.debits_pending.wrapping_add(amount)
-    s.accounts[credit_row].account.credits_pending = s.accounts[credit_row].account.credits_pending.wrapping_add(amount)
-}
-
-@inline
-priv fn remove_pending(mut s: State, debit_row: u64, credit_row: u64, amount: uint.U128) {
-    s.accounts[debit_row].account.debits_pending = s.accounts[debit_row].account.debits_pending.wrapping_sub(amount)
-    s.accounts[credit_row].account.credits_pending = s.accounts[credit_row].account.credits_pending.wrapping_sub(amount)
-}
-
-@inline
-priv fn add_posted(mut s: State, debit_row: u64, credit_row: u64, amount: uint.U128) {
-    s.accounts[debit_row].account.debits_posted = s.accounts[debit_row].account.debits_posted.wrapping_add(amount)
-    s.accounts[credit_row].account.credits_posted = s.accounts[credit_row].account.credits_posted.wrapping_add(amount)
-}
-
-@inline
-priv fn remove_posted(mut s: State, debit_row: u64, credit_row: u64, amount: uint.U128) {
-    s.accounts[debit_row].account.debits_posted = s.accounts[debit_row].account.debits_posted.wrapping_sub(amount)
-    s.accounts[credit_row].account.credits_posted = s.accounts[credit_row].account.credits_posted.wrapping_sub(amount)
-}
-
-// --- Audit ---
-
-/// Adds up every transfer from scratch and compares the totals with the stored balances. Since
-/// each transfer debits one account and credits another by the same amount, a `true` also means
-/// that total debits equal total credits.
-pub fn State.audit(s: State) -> bool {
-    let zero = Account { id: uint.U128.ZERO, ledger: 0, code: 0 }
-    let sums = Vec.filled(s.accounts.len(), zero)
-    for entry in s.transfers {
-        let t = entry.transfer
-        let d = entry.debit_row.to_u64()
-        let c = entry.credit_row.to_u64()
-        if entry.status == .Pending {
-            sums[d].debits_pending = sums[d].debits_pending.wrapping_add(t.amount)
-            sums[c].credits_pending = sums[c].credits_pending.wrapping_add(t.amount)
-        } else if !t.flags.pending && !t.flags.void_pending {
-            sums[d].debits_posted = sums[d].debits_posted.wrapping_add(t.amount)
-            sums[c].credits_posted = sums[c].credits_posted.wrapping_add(t.amount)
-        }
+    while row != NO_ROW && found.len() < limit {
+        let entry = read_transfer(mut s, row)?
+        if before == 0 || entry.transfer.timestamp < before { found.push(entry.transfer) }
+        row = if entry.debit_row == owner { entry.debit_older } else { entry.credit_older }
     }
-    for i in 0..sums.len() {
-        let a = s.accounts[i].account
-        let sum = sums[i]
-        if a.debits_pending != sum.debits_pending || a.debits_posted != sum.debits_posted { return false }
-        if a.credits_pending != sum.credits_pending || a.credits_posted != sum.credits_posted { return false }
+    found
+}
+
+/// The first transfer row at or after `timestamp`. Rows are in timestamp order.
+priv fn first_transfer_from(mut s: State, timestamp: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let lo: u64 = 0
+    let hi = s.transfers
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if read_transfer(mut s, mid)?.transfer.timestamp < timestamp { lo = mid + 1 } else { hi = mid }
     }
-    true
+    lo
 }

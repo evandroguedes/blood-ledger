@@ -1,0 +1,140 @@
+/// The ledger that a command works on: a directory on this computer, or a server.
+namespace blood_ledger
+
+pub linear enum Bank {
+    Here { db: ledger.Db }
+    There { client: ledger_net.Client }
+}
+
+/// Text like `127.0.0.1:7171` or `ledger.internal:7171` names a server, anything else a directory.
+priv fn is_address(text: str) -> bool {
+    let colon = text.rfind(":") ?? return false
+    for i in colon + 1..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.contains("/") && colon + 1 < text.len()
+}
+
+/// Opens the ledger, or gets ready to talk to it. Only `create` may make a new one, so that a
+/// typing mistake does not.
+priv fn bank_open(place: str, create: bool, options: ledger.Options = .{}) -> Bank
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    if is_address(place) { return .There { client: ledger_net.connect(place, 10_000)? } }
+    if !create && !std.sys.Fs.exists(place)? { fail Failure { message: "no such ledger: $place" } }
+    let db = ledger.open(place, options)?
+    errdefer ledger.abandon(move db)
+    // Balances must not count holds that ran out.
+    db.expire_pending()?
+    .Here { db: move db }
+}
+
+priv fn bank_close(move bank: Bank) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { ledger.Error, std.sys.IoError } {
+    match move bank {
+        .Here { db } => ledger.close(move db)?
+        .There { client } => client.close()
+    }
+}
+
+// The calls that both have. An enum can't be changed in place, so each takes the value out of it and
+// puts it back.
+
+pub fn Bank.create_accounts(mut bank: Bank, accounts: [ledger.Account]) -> Vec<ledger.AccountResult>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.create_accounts(accounts)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.create_accounts(accounts)?
+        }
+    }
+}
+
+pub fn Bank.create_transfers(mut bank: Bank, transfers: [ledger.Transfer]) -> Vec<ledger.TransferResult>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.create_transfers(transfers)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.create_transfers(transfers)?
+        }
+    }
+}
+
+pub fn Bank.account(mut bank: Bank, id: uint.U128) -> Option<ledger.Account>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.account(id)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.account(id)?
+        }
+    }
+}
+
+pub fn Bank.accounts(mut bank: Bank, limit: u64, skip: u64) -> Vec<ledger.Account>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.accounts(limit, skip)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.accounts(limit, skip)?
+        }
+    }
+}
+
+pub fn Bank.account_transfers(mut bank: Bank, id: uint.U128, limit: u64) -> Vec<ledger.Transfer>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.account_transfers(id, limit)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.account_transfers(id, limit)?
+        }
+    }
+}
+
+pub fn Bank.pending_status(mut bank: Bank, id: uint.U128) -> Option<ledger.PendingStatus>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.pending_status(id)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.pending_status(id)?
+        }
+    }
+}

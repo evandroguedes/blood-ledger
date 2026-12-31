@@ -1,0 +1,111 @@
+/// Checks a whole ledger against itself.
+namespace ledger
+
+/// What an audit found. The ledger is sound when `problems` is empty.
+@derive(Eq, Show)
+pub struct Audit {
+    pub accounts: u64
+    pub transfers: u64
+    /// The first few problems, in words.
+    pub problems: Vec<str>
+}
+
+priv const MAX_PROBLEMS: u64 = 10
+/// How many accounts one pass over the transfers checks. Each needs 72 bytes of memory.
+priv const AUDIT_ACCOUNTS: u64 = 500_000
+
+/// What the transfers seen so far say about one account.
+@derive(Copy)
+priv struct Tally {
+    debits_pending: uint.U128 = uint.U128.ZERO
+    debits_posted: uint.U128 = uint.U128.ZERO
+    credits_pending: uint.U128 = uint.U128.ZERO
+    credits_posted: uint.U128 = uint.U128.ZERO
+    newest: u64 = NO_ROW
+}
+
+/// Reads every account and transfer and checks that
+///
+/// - every page is undamaged,
+/// - every account's balances are exactly the sum of its transfers,
+/// - every account's list of transfers is complete,
+/// - every account and transfer can be found by its id.
+///
+/// Takes one pass over all transfers for every 500,000 accounts.
+pub fn Db.audit(mut db: Db) -> Audit needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let found = Audit { accounts: db.state.accounts, transfers: db.state.transfers, problems: [] }
+    let first: u64 = 0
+    while first == 0 || first < db.state.accounts {
+        audit_accounts(mut db.state, first, std.num.min(first + AUDIT_ACCOUNTS, db.state.accounts), mut found)?
+        first += AUDIT_ACCOUNTS
+    }
+    found
+}
+
+priv fn note(mut found: Audit, problem: str) {
+    if found.problems.len() < MAX_PROBLEMS { found.problems.push(problem.clone()) }
+}
+
+/// Checks accounts `first..end` against all transfers. The first pass checks the ids too.
+priv fn audit_accounts(mut s: State, first: u64, end: u64, mut found: Audit) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let tallies = Vec.filled(end - first, Tally {})
+    let buffer = std.bytes.Bytes.new()
+    let keys: Vec<Key> = []
+    let row: u64 = 0
+    while row < s.transfers {
+        let stop = std.num.min(row + 64 * TRANSFERS_PER_PAGE, s.transfers)
+        buffer.clear()
+        read_current(s.pager, TRANSFERS_FILE, row / TRANSFERS_PER_PAGE, (stop - row + TRANSFERS_PER_PAGE - 1) / TRANSFERS_PER_PAGE, mut buffer)?
+        keys.clear()
+        for i in 0..stop - row {
+            let t = transfer_row_at(buffer.view_of(), i / TRANSFERS_PER_PAGE * PAGE + i % TRANSFERS_PER_PAGE * TRANSFER_SIZE)
+            if first == 0 { keys.push(key_of(t.transfer.id)) }
+            if t.debit_row >= s.accounts || t.credit_row >= s.accounts {
+                note(mut found, "transfer ${t.transfer.id} has an account that does not exist")
+                continue
+            }
+            if t.debit_row >= first && t.debit_row < end { tally_debit(mut tallies[t.debit_row - first], t, row + i, mut found) }
+            if t.credit_row >= first && t.credit_row < end { tally_credit(mut tallies[t.credit_row - first], t, row + i, mut found) }
+        }
+        if first == 0 {
+            let rows = find_transfers(mut s, keys)?
+            for i in 0..rows.len() {
+                if rows[i] != row + i { note(mut found, "transfer number ${row + i} is not found by its id") }
+            }
+        }
+        row = stop
+    }
+
+    keys.clear()
+    for i in 0..tallies.len() {
+        let a = read_account(mut s, first + i)?
+        let sum = tallies[i]
+        let same = a.account.debits_pending == sum.debits_pending && a.account.debits_posted == sum.debits_posted && a.account.credits_pending == sum.credits_pending && a.account.credits_posted == sum.credits_posted
+        if !same { note(mut found, "the balances of account ${a.account.id} are not the sum of its transfers") }
+        if a.newest != sum.newest { note(mut found, "the list of transfers of account ${a.account.id} is incomplete") }
+        keys.push(key_of(a.account.id))
+        if keys.len() == 1000 || i + 1 == tallies.len() {
+            let rows: Vec<u64> = []
+            find_accounts(mut s, keys, mut rows)?
+            for n in 0..rows.len() {
+                if rows[n] != first + i + 1 - rows.len() + n { note(mut found, "account number ${first + i + 1 - rows.len() + n} is not found by its id") }
+            }
+            keys.clear()
+        }
+    }
+}
+
+priv fn tally_debit(mut sum: Tally, t: TransferRow, row: u64, mut found: Audit) {
+    if t.debit_older != sum.newest { note(mut found, "transfer ${t.transfer.id} is not in the list of its debit account") }
+    sum.newest = row
+    if t.status == .Pending { sum.debits_pending = sum.debits_pending.wrapping_add(t.transfer.amount) }
+    if !t.transfer.flags.pending && !t.transfer.flags.void_pending { sum.debits_posted = sum.debits_posted.wrapping_add(t.transfer.amount) }
+}
+
+priv fn tally_credit(mut sum: Tally, t: TransferRow, row: u64, mut found: Audit) {
+    if t.credit_older != sum.newest { note(mut found, "transfer ${t.transfer.id} is not in the list of its credit account") }
+    sum.newest = row
+    if t.status == .Pending { sum.credits_pending = sum.credits_pending.wrapping_add(t.transfer.amount) }
+    if !t.transfer.flags.pending && !t.transfer.flags.void_pending { sum.credits_posted = sum.credits_posted.wrapping_add(t.transfer.amount) }
+}

@@ -1,0 +1,83 @@
+// Runs the examples in the documentation, so that they stay true.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import net from 'node:net'
+import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { POST_ALL, id } from './index.js'
+import { withServer } from './server.js'
+
+const PAGES = ['README.md', 'clients/node/README.md', 'docs/architecture.md', 'docs/operations.md', 'docs/protocol.md', 'docs/recipes.md', 'docs/reference.md']
+const read = (path) => readFile(new URL(`../../${path}`, import.meta.url), 'utf8')
+const examples = (text) => [...text.matchAll(/^```js\n(.*?)^```/gms)].map((match) => match[1])
+
+/** Runs one example. Every event must be created, unless the example names another result. Answers what it logged. */
+async function run(example, client) {
+  const logged = []
+  const strict = (statuses) => {
+    for (const { status } of statuses) assert.ok(status === 'Created' || example.includes(status), `${status} in:\n${example}`)
+    return statuses
+  }
+  const checked = {
+    createAccounts: async (accounts) => strict(await client.createAccounts(accounts)),
+    createTransfers: async (transfers) => strict(await client.createTransfers(transfers)),
+    lookupAccounts: (ids) => client.lookupAccounts(ids),
+    accountTransfers: (account, options) => client.accountTransfers(account, options),
+    close: () => {},
+  }
+  const Async = (async () => {}).constructor
+  const log = (...values) => logged.push(values)
+  await new Async('client', 'id', 'POST_ALL', 'console', example)(checked, id, POST_ALL, { log })
+  return logged
+}
+
+test('the recipes work', async () => {
+  const recipes = examples(await read('docs/recipes.md'))
+  assert.ok(recipes.length >= 14)
+  await withServer(async (client) => {
+    for (const recipe of recipes) {
+      const logged = await run(recipe, client)
+      const [alice] = await client.lookupAccounts([10])
+      assert.equal(alice.debitsPending, 0n, 'nothing stays on hold')
+      if (!recipe.includes('accountTransfers')) continue
+      const total = logged.reduce((sum, [, amount]) => sum + amount, 0n)
+      assert.equal(total, alice.creditsPosted - alice.debitsPosted, 'the statement adds up to the balance')
+    }
+    assert.equal((await client.stats()).transfers, 17)
+  })
+})
+
+test('the example of the README and of the client work', async () => {
+  for (const path of ['README.md', 'clients/node/README.md']) {
+    const [example] = examples(await read(path))
+    await withServer((client) => run(example.replace(/^import .*$|^const client = .*$/gm, ''), client))
+  }
+})
+
+test('the example frame of the protocol works', async () => {
+  const text = await read('docs/protocol.md')
+  const frame = Buffer.from(text.match(/^424c4731.*?^0100\w+/ms)[0].replace(/ header|\s/g, ''), 'hex')
+  await withServer(async (client, server) => {
+    await client.createAccounts([{ id: 1, ledger: 840, code: 1 }])
+    const socket = net.connect(server.port, '127.0.0.1')
+    socket.write(frame)
+    const answer = await new Promise((resolve) => socket.on('data', resolve))
+    socket.destroy()
+    assert.equal(answer.length, 24 + 128)
+    assert.equal(answer.readBigUInt64LE(8), 7n)
+    assert.equal(answer.readUInt16LE(6), 0)
+  })
+})
+
+test('links between the pages lead somewhere', async () => {
+  const anchors = (text) => [...text.matchAll(/^#+ (.*)$/gm)].map(([, title]) => title.toLowerCase().replace(/[^\w\s-]/g, '').replace(/ /g, '-'))
+  for (const page of PAGES) {
+    for (const [, link] of (await read(page)).matchAll(/\]\(([^)]+)\)/g)) {
+      if (link.startsWith('https:')) continue
+      const [path, anchor] = link.split('#')
+      const target = path === '' ? page : join(dirname(page), path)
+      const text = await read(target).catch(() => assert.fail(`${page} links to ${link}`))
+      if (anchor !== undefined) assert.ok(anchors(text).includes(anchor), `${page} links to ${link}`)
+    }
+  }
+})

@@ -1,0 +1,317 @@
+/// The client: the same calls as on a ledger you open yourself, answered by a server.
+///
+///     let bank = ledger_net.connect("127.0.0.1:7171")?
+///     defer bank.close()
+///     let results = bank.create_transfers([...])?
+///
+/// When the connection fails, the client connects again and repeats the request until it gets an
+/// answer or the timeout passes. Creating the same event twice does nothing, but the second answer
+/// says `Exists` instead of `Created`: take both to mean that it is there.
+namespace ledger_net
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not an address like `127.0.0.1:7171`, or a name that is not known.
+    BadAddress
+    /// No answer in time. Whether the server did what it was asked is unknown, so ask again:
+    /// events that were saved answer `Exists`.
+    NoAnswer
+    /// The server said no. For `Full` and `DiskFailed` nothing was created.
+    Refused { status: Status }
+    /// More than `ledger.MAX_BATCH` events or ids in one call.
+    BatchTooLarge
+    /// The answer makes no sense. The server is probably newer than this client.
+    BadAnswer
+}
+
+pub linear struct Client {
+    priv address: std.sys.SocketAddr
+    priv timeout_ns: u64
+    /// `.None` before the first request, and after the connection failed.
+    priv socket: Option<std.os.Fd>
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv last_id: u64
+    /// The request being sent, and its answer.
+    priv request: std.bytes.Bytes
+    priv answer: std.bytes.Bytes
+}
+
+/// Totals of a server.
+@derive(Copy, Show)
+pub struct Stats {
+    pub accounts: u64
+    pub transfers: u64
+    pub clients: u64
+    /// Since the server started, like everything below.
+    pub uptime_ns: u64
+    /// How much of that time it worked rather than waited.
+    pub busy_ns: u64
+    pub requests: u64
+    pub refused: u64
+    /// Batches run and the events in them.
+    pub batches: u64
+    pub events: u64
+}
+
+/// A client of the server at `address`, such as `127.0.0.1:7171` or `ledger.internal:7171`. It
+/// connects with the first request. Each request waits at most `timeout_ms`.
+pub fn connect(address: str, timeout_ms: u64 = 30_000) -> Client
+    needs { std.sys.Poll, std.sys.Dns } fails { Error, std.sys.IoError }
+{
+    let address = parse_address(address)?
+    Client {
+        address
+        timeout_ns: timeout_ms * 1_000_000
+        socket: .None
+        poll: std.sys.Poll.open()?
+        events: []
+        last_id: 0
+        request: std.bytes.Bytes.new()
+        answer: std.bytes.Bytes.new()
+    }
+}
+
+/// The address in `text`, asking DNS when it has a name instead of numbers.
+pub fn parse_address(text: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    if (try std.sys.SocketAddr.parse(text)) is .Ok(address) { return address }
+    let colon = text.rfind(":") ?? fail Error.BadAddress
+    let port = std.num.parse_u64(text[colon + 1..text.len()]) catch { _ => fail Error.BadAddress }
+    let hosts = std.sys.Dns.resolve(text[0..colon].clone()) catch { _ => fail Error.BadAddress }
+    if port > 65535 || hosts.len() == 0 { fail Error.BadAddress }
+    std.sys.SocketAddr.parse_ip(hosts[0], port.to_u16()) catch { _ => fail Error.BadAddress }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { socket, poll, .. } = move c
+    if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+// --- Requests ---
+
+/// Creates up to `ledger.MAX_BATCH` accounts. Answers one result per account, in order.
+pub fn Client.create_accounts(mut c: Client, accounts: [ledger.Account]) -> Vec<ledger.AccountResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let start = begin(mut c, .CreateAccounts, accounts.len())?
+    for a in accounts { push_account(mut c.request, a) }
+    call(mut c, start)?
+    let results: Vec<ledger.AccountResult> = []
+    for i in 0..count_of(c, RESULT)? {
+        let (timestamp, code) = result_at(c, i)
+        let status = status_of<ledger.AccountStatus>(ACCOUNT_CODES, code) ?? fail Error.BadAnswer
+        results.push(ledger.AccountResult { status, timestamp })
+    }
+    if results.len() != accounts.len() { fail Error.BadAnswer }
+    results
+}
+
+/// Creates up to `ledger.MAX_BATCH` transfers. Answers one result per transfer, in order. The
+/// server puts small batches of many clients together, but one large batch is still faster.
+pub fn Client.create_transfers(mut c: Client, transfers: [ledger.Transfer]) -> Vec<ledger.TransferResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let start = begin(mut c, .CreateTransfers, transfers.len())?
+    for t in transfers { push_transfer(mut c.request, t) }
+    call(mut c, start)?
+    let results: Vec<ledger.TransferResult> = []
+    for i in 0..count_of(c, RESULT)? {
+        let (timestamp, code) = result_at(c, i)
+        let status = status_of<ledger.TransferStatus>(TRANSFER_CODES, code) ?? fail Error.BadAnswer
+        results.push(ledger.TransferResult { status, timestamp })
+    }
+    if results.len() != transfers.len() { fail Error.BadAnswer }
+    results
+}
+
+/// The accounts with these ids, in the same order, leaving out ids that do not exist.
+pub fn Client.lookup_accounts(mut c: Client, ids: [uint.U128]) -> Vec<ledger.Account>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    ask_ids(mut c, .LookupAccounts, ids)?
+    read_accounts(c)?
+}
+
+/// The transfers with these ids, in the same order, leaving out ids that do not exist.
+pub fn Client.lookup_transfers(mut c: Client, ids: [uint.U128]) -> Vec<ledger.Transfer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    ask_ids(mut c, .LookupTransfers, ids)?
+    read_transfers(c)?
+}
+
+/// The account, or `.None` when there is none with this id.
+pub fn Client.account(mut c: Client, id: uint.U128) -> Option<ledger.Account>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    c.lookup_accounts([id])?.get_cloned(0)
+}
+
+/// The transfer, or `.None` when there is none with this id.
+pub fn Client.transfer(mut c: Client, id: uint.U128) -> Option<ledger.Transfer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    c.lookup_transfers([id])?.get_cloned(0)
+}
+
+/// Where the transfer `id` stands, or `.None` when there is no such transfer.
+pub fn Client.pending_status(mut c: Client, id: uint.U128) -> Option<ledger.PendingStatus>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    ask_ids(mut c, .PendingStatuses, [id])?
+    if count_of(c, 4)? != 1 { fail Error.BadAnswer }
+    let code = std.bytes.load_u32_le(c.answer.view_of(), HEADER).to_u64()
+    if code > PENDING.len() { fail Error.BadAnswer }
+    if code == 0 { .None } else { .Some(PENDING[code - 1]) }
+}
+
+/// Up to `limit` transfers that touched the account, newest first. For the next page, pass the
+/// `timestamp` of the last one you got as `before`; zero starts from the newest.
+pub fn Client.account_transfers(mut c: Client, id: uint.U128, limit: u64, before: u64 = 0) -> Vec<ledger.Transfer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let start = begin(mut c, .AccountTransfers, 0)?
+    push_id(mut c.request, id)
+    c.request.push_u64_le(before)
+    c.request.push_u64_le(limit)
+    call(mut c, start)?
+    read_transfers(c)?
+}
+
+/// Up to `limit` accounts in the order they were created, skipping the first `skip`.
+pub fn Client.accounts(mut c: Client, limit: u64, skip: u64 = 0) -> Vec<ledger.Account>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let start = begin(mut c, .ListAccounts, 0)?
+    c.request.push_u64_le(skip)
+    c.request.push_u64_le(limit)
+    call(mut c, start)?
+    read_accounts(c)?
+}
+
+/// How the server is doing. Also a good way to see whether it is there.
+pub fn Client.stats(mut c: Client) -> Stats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let start = begin(mut c, .Stats, 0)?
+    call(mut c, start)?
+    if count_of(c, 8)? < 9 { fail Error.BadAnswer }
+    let v = Vec.from_fn(9) { i => std.bytes.load_u64_le(c.answer.view_of(), HEADER + i * 8) }
+    Stats { accounts: v[0], transfers: v[1], clients: v[2], uptime_ns: v[3], busy_ns: v[4], requests: v[5], refused: v[6], batches: v[7], events: v[8] }
+}
+
+// --- Asking and answering ---
+
+priv fn begin(mut c: Client, operation: Operation, count: u64) -> u64 fails { Error } {
+    if count > ledger.MAX_BATCH { fail Error.BatchTooLarge }
+    c.request.clear()
+    c.last_id += 1
+    begin_frame(mut c.request, number_of(operation), .Ok, c.last_id)
+}
+
+priv fn ask_ids(mut c: Client, operation: Operation, ids: [uint.U128]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let start = begin(mut c, operation, ids.len())?
+    for id in ids { push_id(mut c.request, id) }
+    call(mut c, start)?
+}
+
+/// Sends the request until there is an answer, which is then in `c.answer`.
+priv fn call(mut c: Client, start: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    end_frame(mut c.request, start)
+    let end = std.sys.Clock.now() + c.timeout_ns
+    let pause: u64 = 10_000_000
+    loop () {
+        if (try attempt(mut c, end)) is .Ok(status) {
+            if status == .Ok { return }
+            // These two come with a hang-up.
+            if status == .TooManyClients || status == .BadFrame { disconnect(mut c) }
+            fail Error.Refused { status }
+        }
+        disconnect(mut c)
+        if std.sys.Clock.now() + pause >= end { fail Error.NoAnswer }
+        std.sys.Clock.sleep(std.time.nanos(pause))
+        pause = std.num.min(pause * 2, 1_000_000_000)
+        continue()
+    }
+}
+
+priv fn disconnect(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut c.socket, .None) is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut c.poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Sends the request once and waits for the answer. Any failure means that the connection is of
+/// no more use.
+priv fn attempt(mut c: Client, end: u64) -> Status needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if c.socket is .None {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        let fd = std.sys.Net.connect(c.address, .Some(std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }))?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut c.poll, fd.borrow(), token(0), std.sys.Interest.of(.Readable).with(.Writable))?
+        if std.mem.replace(mut c.socket, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+    let .Some(fd) = c.socket else { return .Unknown }
+    std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), token(0), std.sys.Interest.of(.Readable).with(.Writable))?
+    let sent: u64 = 0
+    while sent < c.request.len() {
+        sent += std.sys.Net.send_from(fd, c.request, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            e => fail e
+        }
+        if sent < c.request.len() { wait_until(mut c.poll, mut c.events, end)? }
+    }
+    std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), token(0), std.sys.Interest.of(.Readable))?
+    c.answer.clear()
+    loop () {
+        match next_frame(c.answer.view_of()) {
+            .Whole { header } => {
+                // The server uses id 0 when it could not read ours.
+                if header.id != c.last_id && header.id != 0 { fail std.sys.io(.Invalid, "answer") }
+                return header.status
+            }
+            .Bad => fail std.sys.io(.Invalid, "answer")
+            .Partial => {}
+        }
+        let room = std.num.max<u64>(c.answer.len(), 64 * 1024)
+        let got = std.sys.Net.recv_upto(fd, mut c.answer, room) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_until(mut c.poll, mut c.events, end)?
+                continue()
+            }
+            e => fail e
+        }
+        if got == 0 { fail std.sys.io(.BrokenPipe, "server") }
+        continue()
+    }
+}
+
+/// Waits until the socket is ready. Fails once `end` has passed.
+priv fn wait_until(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, end: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= end { fail std.sys.io(.TimedOut, "server") }
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(end - now))?
+}
+
+// --- Reading answers ---
+
+/// How many items of this size the answer has.
+priv fn count_of(c: Client, size: u64) -> u64 fails { Error } {
+    let len = c.answer.len() - HEADER
+    if len % size != 0 { fail Error.BadAnswer }
+    len / size
+}
+
+priv fn result_at(c: Client, i: u64) -> (u64, u32) {
+    let at = HEADER + i * RESULT
+    (std.bytes.load_u64_le(c.answer.view_of(), at), std.bytes.load_u32_le(c.answer.view_of(), at + 8))
+}
+
+priv fn read_accounts(c: Client) -> Vec<ledger.Account> fails { Error } {
+    Vec.from_fn(count_of(c, ledger.RECORD)?) { i => ledger.load_account(c.answer.view_of(), HEADER + i * ledger.RECORD) }
+}
+
+priv fn read_transfers(c: Client) -> Vec<ledger.Transfer> fails { Error } {
+    Vec.from_fn(count_of(c, ledger.RECORD)?) { i => ledger.load_transfer(c.answer.view_of(), HEADER + i * ledger.RECORD) }
+}

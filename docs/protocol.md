@@ -1,0 +1,121 @@
+# Protocol
+
+How programs talk to the server. You only need this to write a client in another language: there are clients for
+[Blood](../net/client.blood) and [Node.js](../clients/node/index.js) already, and the second one is a good example of
+300 lines.
+
+A client opens a TCP connection and sends requests. The server answers each one, in the order they were sent. There is
+no greeting, and a client doesn't need to wait for an answer before it sends the next request. All numbers are
+little-endian.
+
+## Frames
+
+Requests and answers look the same: a header of 24 bytes, then a body.
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 4 | `BLG1` in ASCII |
+| 4 | 2 | Operation. An answer repeats it |
+| 6 | 2 | Status. 0 in a request |
+| 8 | 8 | Request id: any number you like except 0. The answer repeats it |
+| 16 | 4 | Length of the body in bytes, at most 1,048,320 |
+| 20 | 4 | CRC-32 of the first 20 bytes followed by the body: the common one, as in zlib, gzip and PNG |
+
+## Operations
+
+| Number | Operation | Request body | Answer body |
+|---:|---|---|---|
+| 1 | Create accounts | 0 to 8190 [accounts](#account) | A [result](#result) for each, in order |
+| 2 | Create transfers | 0 to 8190 [transfers](#transfer) | A [result](#result) for each, in order |
+| 3 | Look up accounts | 0 to 8190 ids of 16 bytes | The accounts that exist, in the same order |
+| 4 | Look up transfers | 0 to 8190 ids of 16 bytes | The transfers that exist, in the same order |
+| 5 | Transfers of an account | Account id (16), `before` (8), limit (8) | Transfers, newest first. `before` is a timestamp, or 0 to start with the newest |
+| 6 | Pending statuses | 0 to 8190 ids of 16 bytes | 4 bytes for each: 0 no such transfer, 1 never pending, 2 pending, 3 posted, 4 voided, 5 expired |
+| 7 | List accounts | How many to skip (8), limit (8) | Accounts, in the order they were created |
+| 8 | Statistics | Nothing | [Totals](#totals) |
+
+A limit above 8190 counts as 8190.
+
+## Status
+
+| Number | Status | What to do |
+|---:|---|---|
+| 0 | Ok | |
+| 1 | Bad frame. The request id in the answer is 0, and the server hangs up | Fix the client, or connect again if the network damaged it |
+| 2 | Bad request: no such operation, or a body of the wrong length | Fix the client |
+| 3 | Too many clients. The request id is 0, and the server hangs up | Connect later, or raise `--max-clients` |
+| 4 | The ledger is full | |
+| 5 | The disk failed, most likely because it is full. Nothing was created | Make room, then send it again |
+| 6 | Data needed for the answer is damaged on disk | See [operations](operations.md#when-something-is-wrong) |
+
+When the status is not 0, the body is empty. Refused events are not an error: the status is 0, and the
+[results](#result) say what happened to each.
+
+## When the connection breaks
+
+If the connection breaks before the answer arrives, the client can't know whether the server ran the request. Connect
+again and send the same request again. Creating the same event twice has no effect: what was saved the first time
+answers `Exists`. Wait a little longer after every failed attempt.
+
+## Records
+
+Accounts and transfers take 128 bytes and have the same layout as TigerBeetle's.
+
+### Account
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 16 | `id` |
+| 16 | 16 | `debits_pending` |
+| 32 | 16 | `debits_posted` |
+| 48 | 16 | `credits_pending` |
+| 64 | 16 | `credits_posted` |
+| 80 | 16 | `user_data_128` |
+| 96 | 8 | `user_data_64` |
+| 104 | 4 | `user_data_32` |
+| 108 | 4 | Zero |
+| 112 | 4 | `ledger` |
+| 116 | 2 | `code` |
+| 118 | 2 | Flags: 1 `linked`, 2 `debits_must_not_exceed_credits`, 4 `credits_must_not_exceed_debits`, 32 `closed` |
+| 120 | 8 | `timestamp` |
+
+### Transfer
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 16 | `id` |
+| 16 | 16 | `debit_account_id` |
+| 32 | 16 | `credit_account_id` |
+| 48 | 16 | `amount` |
+| 64 | 16 | `pending_id` |
+| 80 | 16 | `user_data_128` |
+| 96 | 8 | `user_data_64` |
+| 104 | 4 | `user_data_32` |
+| 108 | 4 | `timeout` |
+| 112 | 4 | `ledger` |
+| 116 | 2 | `code` |
+| 118 | 2 | Flags: 1 `linked`, 2 `pending`, 4 `post_pending`, 8 `void_pending`, 16 `balancing_debit`, 32 `balancing_credit`, 64 `closing_debit`, 128 `closing_credit` |
+| 120 | 8 | `timestamp` |
+
+### Result
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 8 | `timestamp` |
+| 8 | 4 | Status, see [transfers](reference.md#results-for-transfers) and [accounts](reference.md#results-for-accounts) |
+| 12 | 4 | Zero |
+
+### Totals
+
+Nine numbers of 8 bytes: accounts, transfers, clients connected now, nanoseconds since the server started, nanoseconds
+of those it was busy, requests answered, requests refused, batches run, events in those batches. A later version may add
+more at the end.
+
+## An example
+
+A request with id 7 to look up account 1, and nothing else:
+
+```text
+424c4731 0300 0000 0700000000000000 10000000 b4ffb763   header
+01000000000000000000000000000000                        account id
+```
