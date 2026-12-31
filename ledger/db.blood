@@ -1,21 +1,25 @@
-/// A ledger that survives restarts: `State` plus a log file. Every batch is written and synced to
-/// the log before it runs, and opening a ledger replays the log.
+/// The ledger as a program uses it: open a directory, create accounts and transfers, read them.
+/// This file decides when things reach the disk. Every batch is logged and synced before it runs,
+/// and after it runs a little of the background work (checkpoints and merges) is done.
 namespace ledger
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Error {
-    /// The file exists but is not a ledger, or is from another version.
+    /// The directory holds something else, or a ledger of another version.
     NotALedger
     /// Another process has this ledger open.
     Locked
-    /// The log is damaged at this file offset. Nothing was changed; restore the file from a copy.
-    Corrupt { offset: u64 }
+    /// This file is damaged at this offset. Nothing was changed: restore the ledger from a copy.
+    Corrupt { file: str, offset: u64 }
     /// More than `MAX_BATCH` events in one call.
     BatchTooLarge
     /// The ledger holds as many accounts or transfers as it can.
     Full
-    /// An earlier write failed, so the end of the log is unknown. Close and open again.
+    /// An earlier call failed half way. Close the ledger and open it again: nothing that was
+    /// confirmed is lost.
     Broken
+    /// The cache cannot hold the pages that one batch changes. Never happens with `Options`.
+    CacheTooSmall
 }
 
 /// When a batch counts as saved.
@@ -24,70 +28,95 @@ pub enum Sync {
     /// Once it is on the disk: results you have seen survive power loss.
     EveryBatch
     /// Once the operating system has it: survives a crash of your program, but power loss can
-    /// lose recent batches or leave a file that no longer opens. For bulk loads and tests.
+    /// lose recent batches or leave a ledger that no longer opens. For bulk loads and tests.
     Never
 }
 
 @derive(Copy)
 pub struct Options {
     pub sync: Sync = .EveryBatch
-    /// How many transfers you expect in all. Optional: it costs 16 to 32 bytes of memory for
-    /// each, and spares you the pauses (a quarter of a second at 8 million transfers, twice that at 16
-    /// million) when the index outgrows its table.
-    pub expected_transfers: u64 = 0
+    /// Memory for data pages, in MiB. At least 128. More makes a ledger with many active accounts
+    /// faster. The rest of the ledger's memory (about 100 MiB at most) does not depend on this,
+    /// and neither depends on how many transfers there are.
+    pub cache_mib: u64 = 256
+}
+
+/// How often things happen. Tests use small numbers to make everything happen often.
+@derive(Copy)
+priv struct Tuning {
+    cache_pages: u64
+    /// Events between checkpoints. After a crash, at most about twice as many run again.
+    interval: u64
 }
 
 /// An open ledger. One process at a time, and one caller at a time within it.
 pub linear struct Db {
+    priv dir: str
+    priv lock: std.os.Fd
     priv state: State
-    priv file: std.os.Fd
-    priv options: Options
+    priv sync: Sync
+    priv tuning: Tuning
+    /// The log that new batches go to. Older logs from `first_log` on wait for a checkpoint.
+    priv log: std.os.Fd
+    priv log_number: u64
+    priv first_log: u64
     /// Where the next frame goes, its number, and the checksum it is seeded with.
     priv end: u64
     priv sequence: u64
     priv checksum: u64
-    priv broken: bool
     /// The frame being written, kept to reuse its memory.
     priv frame: std.bytes.Bytes
+    priv checkpoint: Option<Checkpoint>
+    /// Events since the last checkpoint began.
+    priv since: u64
+    /// How many pages of transfers and accounts were written as soon as they were full.
+    priv written: [u64; 2]
+    priv broken: bool
 }
 
-/// Opens the ledger at `path`, creating it when there is no such file.
+/// Opens the ledger in the directory `path`, creating it when there is none.
 pub fn open(path: str, options: Options = .{}) -> Db needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
-    errdefer std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked
-        e => fail e
-    }
-    finish_file_header(file, path)?
-    let log = replay(file, options.expected_transfers)?
-    let size = std.sys.Fs.size(file)?
-    if log.end < size {
-        // A batch that power loss cut short. It was never confirmed, so drop it.
-        std.sys.Fs.truncate(file, log.end)?
-        std.sys.Fs.sync(file, .Stable)?
-    }
-    let Replay { state, end, sequence, checksum } = move log
-    Db { state: move state, file: move file, options, end, sequence, checksum, broken: false, frame: std.bytes.Bytes.new() }
+    let cache_mib = std.num.max<u64>(options.cache_mib, 128)
+    open_tuned(path, options.sync, Tuning { cache_pages: cache_mib * 256, interval: 262_144 })?
 }
 
-/// Closes the ledger, first syncing whatever `Sync.Never` left unsynced.
-pub fn close(move db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let Db { file, options, .. } = move db
-    defer std.sys.Fs.close_quiet(move file)
-    if options.sync == .Never { std.sys.Fs.sync(file, .Stable)? }
+/// Closes the ledger. When there is much to replay, takes a checkpoint first, so that opening it
+/// again is fast. Closing is never needed for safety: a ledger that is just abandoned loses
+/// nothing that was confirmed.
+pub fn close(move db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let db = move db
+    defer abandon(move db)
+    if db.broken { return }
+    if db.checkpoint is .Some(_) || db.since >= db.tuning.interval / 8 { return db.checkpoint_now()? }
+    if db.sync == .Never { std.sys.Fs.sync(db.log, .Stable)? }
 }
+
+/// Lets go of the ledger as it is, as if the program had crashed: nothing that was confirmed is
+/// lost, but opening it again takes longer than after `close`.
+pub fn abandon(move db: Db) needs { std.sys.Fs } {
+    let Db { state, log, lock, .. } = move db
+    std.sys.Fs.close_quiet(move log)
+    state_close(move state)
+    // The lock goes last.
+    std.sys.Fs.close_quiet(move lock)
+}
+
+// --- Writing ---
 
 /// Creates up to `MAX_BATCH` accounts. Answers one result per account, in order.
 pub fn Db.create_accounts(mut db: Db, accounts: [Account]) -> Vec<AccountResult>
     needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError }
 {
-    if accounts.len() == 0 { return [] }
-    begin_frame(mut db, accounts.len())?
-    for a in accounts { encode_account(mut db.frame, a) }
-    let timestamp = next_timestamp(db, accounts.len())
-    write_frame(mut db, .Accounts, accounts.len(), timestamp)?
-    db.state.create_accounts(accounts, timestamp)
+    let count = accounts.len()
+    if count == 0 { return [] }
+    begin_batch(mut db, .Accounts, count)?
+    db.frame.resize(RECORD + count * RECORD, 0)
+    for i in 0..count { put_account(mut db.frame, RECORD + i * RECORD, accounts[i]) }
+    let timestamp = next_timestamp(db, count)
+    write_frame(mut db, .Accounts, count, timestamp, ZERO_KEY)?
+    let results = create_accounts(mut db.state, accounts, timestamp)?
+    end_batch(mut db, count, true)?
+    results
 }
 
 /// Creates up to `MAX_BATCH` transfers. Answers one result per transfer, in order. Each batch
@@ -96,128 +125,509 @@ pub fn Db.create_accounts(mut db: Db, accounts: [Account]) -> Vec<AccountResult>
 pub fn Db.create_transfers(mut db: Db, transfers: [Transfer]) -> Vec<TransferResult>
     needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError }
 {
-    if transfers.len() == 0 { return [] }
-    begin_frame(mut db, transfers.len())?
-    for t in transfers { encode_transfer(mut db.frame, t) }
-    let timestamp = next_timestamp(db, transfers.len())
-    write_frame(mut db, .Transfers, transfers.len(), timestamp)?
-    db.state.create_transfers(transfers, timestamp)
+    let count = transfers.len()
+    if count == 0 { return [] }
+    if count > MAX_BATCH { fail Error.BatchTooLarge }
+    let _ = db.expire_some()?
+    begin_batch(mut db, .Transfers, count)?
+    db.frame.resize(RECORD + count * RECORD, 0)
+    for i in 0..count { put_transfer(mut db.frame, RECORD + i * RECORD, transfers[i]) }
+    let timestamp = next_timestamp(db, count)
+    write_frame(mut db, .Transfers, count, timestamp, ZERO_KEY)?
+    let results = create_transfers(mut db.state, transfers, timestamp)?
+    end_batch(mut db, count, true)?
+    results
 }
 
-/// Expires the pending transfers whose time is up. Creating accounts or transfers does this too;
-/// call it before reading balances that must not count expired transfers as pending.
+/// Expires the pending transfers whose time is up. Creating transfers does this too, for up to
+/// `MAX_BATCH` of them each time. Call it before reading balances that must not count expired
+/// transfers as pending.
 pub fn Db.expire_pending(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
-    let timestamp = next_timestamp(db, 1)
-    if !db.state.has_expired(timestamp) { return }
-    begin_frame(mut db, 0)?
-    write_frame(mut db, .Expire, 0, timestamp)?
-    db.state.expire_at(timestamp)
+    while db.expire_some()? {}
 }
 
-/// The accounts and transfers, for reading: `db.state().account(id)`.
-pub fn Db.state(db: Db) -> view State { db.state }
-
-/// The size of the log file in bytes.
-pub fn Db.file_size(db: Db) -> u64 { db.end }
+/// Expires some of the transfers that are due. Answers whether there may be more.
+priv fn Db.expire_some(mut db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let timestamp = next_timestamp(db, 1)
+    let .Some(first) = expiries_first(mut db.state.pager, mut db.state.expiries)? else { return false }
+    if first.hi > timestamp { return false }
+    let limit = std.num.min(MAX_BATCH, db.tuning.cache_pages / 8)
+    begin_batch(mut db, .Expire, limit)?
+    let (rows, done) = take_due(mut db.state, timestamp, limit)?
+    if rows.len() == 0 {
+        // All of them were posted or voided in time. Forgetting that in a crash does no harm.
+        db.state.expiries.done = done
+        return true
+    }
+    db.frame.resize(RECORD + rows.len() * 8, 0)
+    for i in 0..rows.len() { db.frame.put_u64_le(RECORD + i * 8, rows[i]) }
+    write_frame(mut db, .Expire, rows.len(), timestamp, done)?
+    expire(mut db.state, rows, done, timestamp)?
+    end_batch(mut db, rows.len(), true)?
+    true
+}
 
 /// The clock, but always moving forward: at least `count` past the last event.
 priv fn next_timestamp(db: Db, count: u64) -> u64 needs { std.sys.Clock } {
     let wall = std.num.max<i64>(std.time.wall_ns(), 0).to_u64()
-    std.num.max(wall, db.state.last_timestamp() + count)
+    std.num.max(wall, db.state.last_timestamp + count)
 }
 
-priv fn begin_frame(mut db: Db, count: u64) fails { Error } {
+/// The most pages a batch can change.
+priv fn pages_changed(kind: FrameKind, count: u64) -> u64 {
+    // A transfer changes two accounts, and at worst a pending transfer far back.
+    if kind == .Accounts { count / ACCOUNTS_PER_PAGE + 2 } else { count * 3 }
+}
+
+/// Checks that a batch may run, and makes sure that memory can hold what it changes.
+priv fn begin_batch(mut db: Db, kind: FrameKind, count: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if db.broken { fail Error.Broken }
     if count > MAX_BATCH { fail Error.BatchTooLarge }
-    if !db.state.has_room(count) { fail Error.Full }
+    if db.state.accounts + count > MAX_ACCOUNTS || db.state.transfers + count > MAX_TRANSFERS { fail Error.Full }
+    // A failure from here on leaves the state half changed, so assume the worst until the end.
+    db.broken = true
+    make_room(mut db, pages_changed(kind, count), true)?
+    db.broken = false
     db.frame.clear()
-    db.frame.resize(RECORD, 0)
 }
 
-priv fn write_frame(mut db: Db, kind: FrameKind, count: u64, timestamp: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let checksum = seal_frame(mut db.frame, db.checksum, db.sequence, timestamp, kind, count)
-    // Until the write is known to be complete, assume the worst.
+priv fn write_frame(mut db: Db, kind: FrameKind, count: u64, timestamp: u64, done: Key) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let checksum = seal_frame(mut db.frame, db.checksum, db.sequence, timestamp, kind, count, done)
+    let written = try std.sys.Fs.write_at(db.log, db.end, db.frame.view_of())
+    if written is .Err(e) {
+        // Most likely the disk is full. Without a sync nothing was promised: take it back.
+        db.broken = (try std.sys.Fs.truncate(db.log, db.end)).is_err()
+        fail std.sys.IoError { path: e.path.clone(), kind: e.kind }
+    }
     db.broken = true
-    let _ = std.sys.Fs.write_at(db.file, db.end, db.frame)?
-    if db.options.sync == .EveryBatch { std.sys.Fs.sync(db.file, .Stable)? }
-    db.broken = false
+    if db.sync == .EveryBatch { std.sys.Fs.sync(db.log, .Stable)? }
     db.end += db.frame.len()
     db.sequence += 1
     db.checksum = checksum
 }
 
-/// Writes the file header unless it is there. A new file is empty; one whose creation was cut
-/// short by power loss holds the start of a header, then nothing or zeros. Called with the lock
-/// held, so two programs creating one ledger cannot overwrite each other.
-priv fn finish_file_header(file: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let size = std.sys.Fs.size(file)?
-    if size > RECORD { return }
-    let found = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(file, 0, size, mut found)?
-    let header = std.bytes.Bytes.with_capacity(RECORD)
-    encode_file_header(mut header)
-    let same = std.bytes.common_prefix_len(found, header)
-    if same == RECORD || !is_zero(found.view_range(same, found.len())) { return }
-    let _ = std.sys.Fs.write_at(file, 0, header)?
+/// Does the background work that the batch pays for.
+priv fn end_batch(mut db: Db, count: u64, live: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // Full pages of new rows go out now, so that a checkpoint finds little left to write.
+    let full = [db.state.accounts / ACCOUNTS_PER_PAGE, db.state.transfers / TRANSFERS_PER_PAGE]
+    for file in 0..2u64 {
+        if full[file] > db.written[file] {
+            page_write_new(mut db.state.pager, file, db.written[file], full[file])?
+            db.written[file] = full[file]
+        }
+    }
+    db.since += count
+    background(mut db, count)?
+    let p = db.state.pager.stuck - db.state.pager.held.len()
+    if db.since >= db.tuning.interval || p >= db.tuning.cache_pages / 2 {
+        finish_checkpoint(mut db)?
+        begin_checkpoint(mut db, live)?
+    }
+    db.broken = false
+}
+
+/// Spreads the steps of a checkpoint over the first half of the time until the next one, and
+/// moves the merges along.
+priv fn background(mut db: Db, count: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let half = db.tuning.interval / 2
+    if std.mem.replace(mut db.checkpoint, .None) is .Some(c) {
+        let c = c
+        c.owed += c.steps * count
+        let complete = false
+        while !complete && c.owed >= half {
+            c.owed -= half
+            complete = step(mut db, mut c)?
+        }
+        if !complete { db.checkpoint = .Some(c) }
+    }
+    merge_runs(mut db.state, count)?
+}
+
+priv fn merge_runs(mut s: State, count: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    runs_work(mut s.pager, mut s.account_index.runs, count, ZERO_KEY)?
+    runs_work(mut s.pager, mut s.transfer_index.runs, count, ZERO_KEY)?
+    if s.expiries.runs.merges.len() > 0 {
+        runs_work(mut s.pager, mut s.expiries.runs, count, s.expiries.done)?
+        expiries_set_cursors(mut s.pager, mut s.expiries)?
+    }
+}
+
+// --- Checkpoints ---
+
+/// Does some background work, for programs that have nothing else to do right now. Answers
+/// whether there is more. Optional: creating accounts and transfers keeps up with it anyway.
+pub fn Db.tick(mut db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if db.expire_some()? { return true }
+    db.broken = true
+    let more = true
+    if std.mem.replace(mut db.checkpoint, .None) is .Some(c) {
+        let c = c
+        if !step(mut db, mut c)? { db.checkpoint = .Some(c) }
+    } else {
+        merge_runs(mut db.state, SEGMENT_ENTRIES / 2)?
+        more = db.state.account_index.runs.merges.len() + db.state.transfer_index.runs.merges.len() + db.state.expiries.runs.merges.len() > 0
+    }
+    db.broken = false
+    more
+}
+
+/// Takes a checkpoint and waits for it. Afterwards the log is empty and opening the ledger takes
+/// almost no time.
+pub fn Db.checkpoint_now(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    db.broken = true
+    finish_checkpoint(mut db)?
+    begin_checkpoint(mut db, true)?
+    finish_checkpoint(mut db)?
+    db.broken = false
+}
+
+/// Makes sure that `pages` more pages can be changed, taking a checkpoint when needed.
+priv fn make_room(mut db: Db, pages: u64, live: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // Some more are needed for reading.
+    let want = pages + 64
+    if pager_has_room(db.state.pager, want) { return }
+    finish_checkpoint(mut db)?
+    if pager_has_room(db.state.pager, want) { return }
+    begin_checkpoint(mut db, live)?
+    finish_checkpoint(mut db)?
+    if !pager_has_room(db.state.pager, want) { fail Error.CacheTooSmall }
+}
+
+/// `live` is false while the ledger is opening and runs batches from the log again. Then the
+/// checkpoint continues in the middle of the present log instead of starting a new one.
+priv fn begin_checkpoint(mut db: Db, live: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if live {
+        // The new log must not outlive batches of the old one.
+        if db.sync == .Never { std.sys.Fs.sync(db.log, .Stable)? }
+        let header = encode_log_header(db.log_number + 1, db.sequence, db.checksum)
+        let old = std.mem.replace(mut db.log, create_log(db.dir, db.log_number + 1, header)?)
+        std.sys.Fs.close_quiet(move old)
+        db.log_number += 1
+        db.end = RECORD
+        db.checksum = std.bytes.load_u64_le(header.view_of(), RECORD - 8)
+    }
+    db.checkpoint = .Some(checkpoint_begin(mut db.state, db.sequence, db.log_number)?)
+    db.since = 0
+}
+
+priv fn finish_checkpoint(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.mem.replace(mut db.checkpoint, .None) is .Some(c) {
+        let c = c
+        while !step(mut db, mut c)? {}
+    }
+}
+
+/// One step of the checkpoint. Once it is complete, the logs before it can go.
+priv fn step(mut db: Db, mut c: Checkpoint) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // A checkpoint relies on the log for what happened since it began.
+    if c.stage is .Commit && db.sync == .Never { std.sys.Fs.sync(db.log, .Stable)? }
+    if !checkpoint_step(mut db.state, mut c)? { return false }
+    while db.first_log < c.meta.log {
+        std.sys.Fs.remove(log_path(db.dir, db.first_log))?
+        db.first_log += 1
+    }
+    true
+}
+
+priv fn log_path(dir: str, number: u64) -> str { "$dir/log-$number" }
+
+priv fn create_log(dir: str, number: u64, header: std.bytes.Bytes) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(log_path(dir, number), .ReadWriteCreateTrunc)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, 0, header.view_of())?
     std.sys.Fs.sync(file, .Stable)?
-    // The file's name must survive power loss too.
-    let dir = std.path.parent(path) ?? ""
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    sync_dir(dir)?
+    file
 }
 
-priv struct Replay {
-    state: State
-    end: u64
-    sequence: u64
-    checksum: u64
+// --- Opening ---
+
+priv fn open_tuned(path: str, sync: Sync, tuning: Tuning) -> Db needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let db = open_checkpoint(path, sync, tuning)?
+    errdefer abandon(move db)
+    replay(mut db)?
+    db
 }
 
-/// Rebuilds the state from the log. `end` is where the last good frame ends.
-priv fn replay(file: std.os.Fd, expected: u64) -> Replay needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let map = std.sys.Fs.mmap_ro_fd(file)?
-    let result = try replay_bytes(map.view_of(), expected)
-    map.close() catch { std.os.Errno { code } => fail std.sys.IoError { path: "", kind: .Other { code } } }
-    result?
+/// The ledger as of its last checkpoint.
+priv fn open_checkpoint(path: str, sync: Sync, tuning: Tuning) -> Db needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = if path == "" { "." } else { path.clone() }
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+    let names = ledger_files(dir)?
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked
+        e => fail e
+    }
+    if !names.contains("checkpoint") && !std.sys.Fs.exists("$dir/checkpoint")? { create_ledger(dir)? }
+
+    let state = state_new(pager_new(dir, tuning.cache_pages))
+    errdefer state_close(move state)
+    file_open(mut state.pager, ACCOUNTS_FILE, .ReadWrite)?
+    file_open(mut state.pager, TRANSFERS_FILE, .ReadWrite)?
+    let root = std.sys.Fs.open("$dir/checkpoint", .Read)?
+    state.pager.files.push_linear(OpenFile { number: CHECKPOINT_FILE, fd: move root })
+    let loaded = checkpoint_load(state.pager)?
+    remove_leftovers(dir, loaded)?
+    checkpoint_restore(mut state, loaded)?
+
+    let first = loaded.meta.log
+    let log = std.sys.Fs.open(log_path(dir, first), .ReadWrite) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Error.Corrupt { file: "log-$first", offset: 0 }
+        e => fail e
+    }
+    Db {
+        dir
+        lock: move lock
+        written: [state.accounts / ACCOUNTS_PER_PAGE, state.transfers / TRANSFERS_PER_PAGE]
+        state: move state
+        sync
+        tuning
+        log: move log
+        log_number: first
+        first_log: first
+        end: RECORD
+        sequence: loaded.meta.sequence
+        checksum: 0
+        frame: std.bytes.Bytes.new()
+        checkpoint: .None
+        since: 0
+        broken: false
+    }
 }
 
-priv fn replay_bytes(file: [u8], expected: u64) -> Replay fails { Error } {
-    let .Some(checksum) = decode_file_header(file) else { fail Error.NotALedger }
-    let log = Replay { state: State.new(), end: RECORD, sequence: 0, checksum }
-    log.state.reserve(std.num.max(expected, file.len() / RECORD))
+/// The names of the files in `dir`. Refuses a directory with anything that is not from a ledger,
+/// so that a wrong path never mixes a ledger into other files.
+priv fn ledger_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotDir, .. } => fail Error.NotALedger
+        e => fail e
+    }
+    let names = entries.map { entry => entry.name.clone() }
+    for name in names {
+        let fixed: Vec<str> = ["lock", "accounts", "transfers", "checkpoint", "checkpoint.new", "lost+found"]
+        let ours = fixed.contains(name) || number_after(name, "log-") is .Some(_) || number_after(name, "run-") is .Some(_)
+        if !ours { fail Error.NotALedger }
+    }
+    names
+}
+
+/// Makes an empty ledger. It exists once `checkpoint` does; until then this starts over.
+priv fn create_ledger(dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let p = pager_new(dir, 16)
+    defer pager_close(move p)
+    for number in [ACCOUNTS_FILE, TRANSFERS_FILE] {
+        file_open(mut p, number, .ReadWriteCreate)?
+        // Rows without a checkpoint mean that the checkpoint was lost, not that this is new.
+        if std.sys.Fs.size(p.files.view_linear()[number].fd)? > 0 { fail Error.Corrupt { file: "checkpoint", offset: 0 } }
+    }
+    std.sys.Fs.close_quiet(create_log(dir, 1, encode_log_header(1, 0, 0))?)
+    file_open(mut p, CHECKPOINT_FILE, .ReadWriteCreateTrunc)?
+    // The directory's own name must survive power loss too.
+    sync_dir(std.path.parent(dir) ?? "")?
+    commit(mut p, Meta { sequence: 0, log: 1, accounts: 0, transfers: 0, last_timestamp: 0, done: ZERO_KEY }, [], [])?
+}
+
+/// Deletes what a crash left behind: files that the checkpoint does not mention.
+priv fn remove_leftovers(dir: str, loaded: Loaded) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for name in ledger_files(dir)? {
+        let useless = if name == "checkpoint.new" {
+            true
+        } else if name.starts_with("run-") {
+            !loaded.runs.any({ run => name == "run-${run.file}" })
+        } else if number_after(name, "log-") is .Some(number) {
+            number < loaded.meta.log
+        } else {
+            false
+        }
+        if useless { std.sys.Fs.remove("$dir/$name")? }
+    }
+}
+
+/// 12 for `log-12` with prefix `log-`, or `.None` when the name is not of that form.
+priv fn number_after(name: str, prefix: str) -> Option<u64> {
+    if !name.starts_with(prefix) { return .None }
+    (try std.num.parse_u64(name[prefix.len()..name.len()])).ok()
+}
+
+/// Runs the batches in the logs that are not in the checkpoint: those from `db.sequence` on.
+priv fn replay(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let r#from = db.sequence
+    let first = true
+    loop () {
+        let next = log_path(db.dir, db.log_number + 1)
+        let is_last = !std.sys.Fs.exists(next)?
+        replay_file(mut db, r#from, first, is_last)?
+        if db.end < std.sys.Fs.size(db.log)? {
+            // A batch that power loss cut short. It was never confirmed, so drop it.
+            std.sys.Fs.truncate(db.log, db.end)?
+            std.sys.Fs.sync(db.log, .Stable)?
+        }
+        if is_last { break }
+        let old = std.mem.replace(mut db.log, std.sys.Fs.open(next, .ReadWrite)?)
+        std.sys.Fs.close_quiet(move old)
+        db.log_number += 1
+        first = false
+        continue()
+    }
+    if db.sequence < r#from { fail Error.Corrupt { file: "log-${db.log_number}", offset: db.end } }
+}
+
+priv fn replay_file(mut db: Db, r#from: u64, first: bool, is_last: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_fd(db.log)?
+    defer unmap(move map)
+    replay_log(mut db, map.view_of(), r#from, first, is_last)?
+}
+
+priv fn unmap(move map: std.ReadMap) { map.close() catch { std.os.Errno { .. } => {} } }
+
+priv fn replay_log(mut db: Db, file: [u8], r#from: u64, first: bool, is_last: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let name = "log-${db.log_number}"
+    match decode_log_header(file) {
+        .Some(header) => {
+            if header.number != db.log_number { fail Error.Corrupt { file: name, offset: 0 } }
+            if !first && (header.sequence != db.sequence || header.seed != db.checksum) { fail Error.Corrupt { file: name, offset: 0 } }
+            db.sequence = header.sequence
+            db.checksum = header.checksum
+        }
+        .None => {
+            // Power loss can cut short the start of a new log. Then no batch is in it yet.
+            if first || !is_last || file.len() > RECORD { fail Error.Corrupt { file: name, offset: 0 } }
+            let header = encode_log_header(db.log_number, db.sequence, db.checksum)
+            let _ = std.sys.Fs.write_at(db.log, 0, header.view_of())?
+            std.sys.Fs.sync(db.log, .Stable)?
+            db.checksum = std.bytes.load_u64_le(header.view_of(), RECORD - 8)
+            db.end = RECORD
+            return
+        }
+    }
+    db.end = RECORD
     let accounts: Vec<Account> = []
     let transfers: Vec<Transfer> = []
-    while log.end < file.len() {
-        let at = log.end
+    let rows: Vec<u64> = []
+    while db.end < file.len() {
+        let at = db.end
         let tail = file[at..]
-        if tail.len() < RECORD { break }
-        let .Some(header) = decode_frame_header(tail[0..RECORD], log.checksum, log.sequence) else {
-            if is_torn(tail, at, .None) { break }
-            fail Error.Corrupt { offset: at }
+        let .Some(header) = decode_frame_header(tail, db.checksum, db.sequence) else {
+            if is_last && is_torn(tail, at, .None) { break }
+            fail Error.Corrupt { file: name, offset: at }
         }
-        let len = RECORD + header.count * RECORD
-        if tail.len() < len || std.hash.xxh64(tail[RECORD..len], log.checksum) != header.body_checksum {
-            if is_torn(tail, at, .Some(len)) { break }
-            fail Error.Corrupt { offset: at }
+        let len = RECORD + body_len(header.kind, header.count)
+        if tail.len() < len || std.hash.xxh64(tail[RECORD..len], db.checksum) != header.body_checksum {
+            if is_last && is_torn(tail, at, .Some(len)) { break }
+            fail Error.Corrupt { file: name, offset: at }
         }
-        let steps = std.num.max<u64>(header.count, 1)
-        if header.timestamp > MAX_TIMESTAMP || header.timestamp < log.state.last_timestamp() + steps { fail Error.Corrupt { offset: at } }
-        let body = tail[RECORD..len]
+        db.checksum = std.bytes.load_u64_le(tail, RECORD - 8)
+        db.sequence += 1
+        db.end += len
+        if header.sequence < r#from { continue }
+
+        let count = header.count
+        // Every event of a batch has a timestamp of its own, but expiring is one event.
+        let steps = if header.kind == .Expire { 1 } else { count }
+        if header.timestamp > MAX_TIMESTAMP || header.timestamp < db.state.last_timestamp + steps { fail Error.Corrupt { file: name, offset: at } }
+        make_room_for_replay(mut db, header.sequence, pages_changed(header.kind, count))?
         match header.kind {
             .Accounts => {
                 accounts.clear()
-                for i in 0..header.count { accounts.push(decode_account(body[i * RECORD..(i + 1) * RECORD])) }
-                let _ = log.state.create_accounts(accounts, header.timestamp)
+                for i in 0..count { accounts.push(load_account(tail, RECORD + i * RECORD)) }
+                let _ = create_accounts(mut db.state, accounts, header.timestamp)?
             }
             .Transfers => {
                 transfers.clear()
-                for i in 0..header.count { transfers.push(decode_transfer(body[i * RECORD..(i + 1) * RECORD])) }
-                let _ = log.state.create_transfers(transfers, header.timestamp)
+                for i in 0..count { transfers.push(load_transfer(tail, RECORD + i * RECORD)) }
+                let _ = create_transfers(mut db.state, transfers, header.timestamp)?
             }
-            .Expire => log.state.expire_at(header.timestamp)
+            .Expire => {
+                rows.clear()
+                for i in 0..count { rows.push(std.bytes.load_u64_le(tail, RECORD + i * 8)) }
+                expire(mut db.state, rows, header.done, header.timestamp)?
+            }
         }
-        log.checksum = std.bytes.load_u64_le(tail, RECORD - 8)
-        log.sequence += 1
-        log.end += len
+        end_batch(mut db, count, false)?
     }
-    move log
+}
+
+/// Like `make_room`, for a batch that is already in the log and so must not be in the checkpoint.
+priv fn make_room_for_replay(mut db: Db, sequence: u64, pages: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let after = db.sequence
+    db.sequence = sequence
+    make_room(mut db, pages, false)?
+    db.sequence = after
+}
+
+// --- Reading ---
+
+/// The account, or `.None` when there is none with this id.
+pub fn Db.account(mut db: Db, id: uint.U128) -> Option<Account> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    db.lookup_accounts([id])?.get_cloned(0)
+}
+
+/// The accounts with these ids, in the same order, leaving out ids that do not exist.
+pub fn Db.lookup_accounts(mut db: Db, ids: [uint.U128]) -> Vec<Account> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let found: Vec<Account> = []
+    let rows: Vec<u64> = []
+    find_accounts(mut db.state, keys_of(ids), mut rows)?
+    let pages: Vec<u64> = []
+    for row in rows { if row != NOT_FOUND { want_page(db.state, mut pages, account_page(row)) } }
+    page_load_all(mut db.state.pager, mut pages)?
+    for row in rows { if row != NOT_FOUND { found.push(read_account(mut db.state, row)?.account) } }
+    found
+}
+
+/// The transfer, or `.None` when there is none with this id.
+pub fn Db.transfer(mut db: Db, id: uint.U128) -> Option<Transfer> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    db.lookup_transfers([id])?.get_cloned(0)
+}
+
+/// The transfers with these ids, in the same order, leaving out ids that do not exist.
+pub fn Db.lookup_transfers(mut db: Db, ids: [uint.U128]) -> Vec<Transfer> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let rows = find_transfers(mut db.state, keys_of(ids))?
+    let found: Vec<Transfer> = []
+    let pages: Vec<u64> = []
+    for row in rows { if row < FAILED_ID { want_page(db.state, mut pages, transfer_page(row)) } }
+    page_load_all(mut db.state.pager, mut pages)?
+    for row in rows { if row < FAILED_ID { found.push(read_transfer(mut db.state, row)?.transfer) } }
+    found
+}
+
+/// Where the transfer `id` stands, or `.None` when there is no such transfer.
+pub fn Db.pending_status(mut db: Db, id: uint.U128) -> Option<PendingStatus> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let row = find_transfers(mut db.state, [key_of(id)])?[0]
+    if row < FAILED_ID { .Some(read_transfer(mut db.state, row)?.status) } else { .None }
+}
+
+/// Up to `limit` transfers that touched the account, newest first. For the next page, pass the
+/// `timestamp` of the last one you got as `before`; zero starts from the newest.
+pub fn Db.account_transfers(mut db: Db, id: uint.U128, limit: u64, before: u64 = 0) -> Vec<Transfer> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    account_history(mut db.state, id, limit, before)?
+}
+
+/// Up to `limit` accounts in the order they were created, skipping the first `skip`.
+pub fn Db.accounts(mut db: Db, limit: u64, skip: u64 = 0) -> Vec<Account> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let found: Vec<Account> = []
+    let row = skip
+    while row < db.state.accounts && found.len() < limit {
+        found.push(read_account(mut db.state, row)?.account)
+        row += 1
+    }
+    found
+}
+
+pub fn Db.account_count(db: Db) -> u64 { db.state.accounts }
+
+pub fn Db.transfer_count(db: Db) -> u64 { db.state.transfers }
+
+priv fn keys_of(ids: [uint.U128]) -> Vec<Key> {
+    let keys = Vec.with_capacity<Key>(ids.len())
+    for id in ids { keys.push(key_of(id)) }
+    keys
 }

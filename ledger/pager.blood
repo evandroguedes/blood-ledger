@@ -1,0 +1,359 @@
+/// The data files, read and written in pages of 4 KiB through a fixed amount of memory.
+///
+/// Every page ends in a checksum that also covers which file and page it is, so damaged and
+/// misplaced pages are found when they are read.
+///
+/// One rule makes the ledger safe against crashes: a page that belongs to the last checkpoint is
+/// never overwritten in its file, except by the next checkpoint. Until then its new version stays
+/// in memory. Pages added since the last checkpoint may be written at any time, because after a
+/// crash nobody looks at them.
+namespace ledger
+
+priv const PAGE: u64 = 4096
+/// What a page holds besides its checksum.
+priv const PAGE_BODY: u64 = 4088
+
+priv const ACCOUNTS_FILE: u64 = 0
+priv const TRANSFERS_FILE: u64 = 1
+/// A checkpoint being written, or being copied to its places.
+priv const CHECKPOINT_FILE: u64 = 2
+/// The first number for runs. A number is never used twice.
+priv const FIRST_RUN: u64 = 3
+
+priv const NO_PAGE: u64 = 0xffff_ffff_ffff_ffff
+priv const NO_FRAME: u64 = 0xffff_ffff
+
+/// Used since the clock hand last came by.
+priv const USED: u8 = 1
+/// Newer than what the file holds.
+priv const DIRTY: u8 = 2
+/// Part of the checkpoint being taken, and not in its file yet.
+priv const HELD: u8 = 4
+
+priv linear struct OpenFile {
+    number: u64
+    fd: std.os.Fd
+}
+
+priv linear struct Pager {
+    dir: str
+    files: Vec<OpenFile>
+    /// Memory for the pages, one after the other. A frame is the room for one page.
+    frames: std.bytes.Bytes
+    /// Which page each frame holds: see `page_key`.
+    keys: Vec<u64>
+    flags: Vec<u8>
+    /// A hash table from page key to frame number plus one. Zero is an empty slot.
+    slots: Vec<u32>
+    shift: u64
+    /// Frames are reused in clock order: the hand passes over those used since its last visit.
+    hand: u64
+    /// The number for the next run.
+    next_file: u64
+    /// Runs that no longer count, to be deleted once a checkpoint without them is in place.
+    garbage: Vec<u64>
+    /// How many pages of `accounts` and `transfers` belong to the last checkpoint.
+    fixed: [u64; 2]
+    /// How many frames cannot be reused before a checkpoint finishes.
+    stuck: u64
+    /// The frames marked `HELD`.
+    held: Vec<u32>
+    scratch: std.bytes.Bytes
+}
+
+priv fn pager_new(dir: str, frames: u64) -> Pager {
+    let slots: u64 = 16
+    while slots < frames * 2 { slots *= 2 }
+    Pager {
+        dir: dir.clone()
+        files: Vec.new_linear<OpenFile>()
+        frames: std.bytes.Bytes.zeroed(frames * PAGE)
+        keys: Vec.filled(frames, NO_PAGE)
+        flags: Vec.filled(frames, 0u8)
+        slots: Vec.filled(slots, 0u32)
+        shift: 64 - slots.trailing_zeros()
+        hand: 0
+        next_file: FIRST_RUN
+        garbage: []
+        fixed: [0, 0]
+        stuck: 0
+        held: []
+        scratch: std.bytes.Bytes.new()
+    }
+}
+
+priv fn pager_close(move p: Pager) needs { std.sys.Fs } {
+    let Pager { files, .. } = move p
+    Vec.drain_with<OpenFile>(move files, |move file: OpenFile| {
+        let OpenFile { fd, .. } = move file
+        std.sys.Fs.close_quiet(move fd)
+    })
+}
+
+// --- Files ---
+
+priv fn file_name(number: u64) -> str {
+    if number == ACCOUNTS_FILE { return "accounts" }
+    if number == TRANSFERS_FILE { return "transfers" }
+    if number == CHECKPOINT_FILE { return "checkpoint.new" }
+    "run-$number"
+}
+
+priv fn file_path(p: Pager, number: u64) -> str { "${p.dir}/${file_name(number)}" }
+
+priv fn file_open(mut p: Pager, number: u64, how: std.sys.OpenHow) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file_path(p, number), how)?
+    p.files.push_linear(OpenFile { number, fd: move fd })
+}
+
+priv fn file_index(p: Pager, number: u64) -> u64 {
+    let files = p.files.view_linear()
+    let i: u64 = 0
+    while i < files.len() && files[i].number != number { i += 1 }
+    i
+}
+
+priv fn file_close(mut p: Pager, number: u64) needs { std.sys.Fs } {
+    let i = file_index(p, number)
+    let OpenFile { fd, .. } = p.files.swap_remove(i) catch { std.NotFound {} => return }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Closes and deletes a run that nothing refers to any more.
+priv fn file_remove(mut p: Pager, number: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file_close(mut p, number)
+    std.sys.Fs.remove(file_path(p, number))?
+}
+
+priv fn file_sync(p: Pager, number: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(p.files.view_linear()[file_index(p, number)].fd, .Stable)?
+}
+
+/// Writes `bytes` and asks the operating system to start on them, so that a later sync finds
+/// little left to do.
+priv fn file_write(p: Pager, number: u64, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = file_index(p, number)
+    let files = p.files.view_linear()
+    let _ = std.sys.Fs.write_at(files[i].fd, at, bytes)?
+    start_writing(files[i].fd, at, bytes.len())
+}
+
+/// On Linux this hint starts writing the range out without waiting for it. It is only a hint, so
+/// a system that refuses it loses nothing but time.
+priv fn start_writing(fd: std.os.Fd, at: u64, len: u64) needs { std.sys.Fs } {
+    std.sys.advise_file(fd.borrow(), at, len, .DontNeed) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Appends whole pages of a file to `into` and checks them.
+priv fn read_pages(p: Pager, number: u64, first: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let start = into.len()
+    let i = file_index(p, number)
+    let got = std.sys.Fs.read_at(p.files.view_linear()[i].fd, first * PAGE, count * PAGE, mut into)?
+    for n in 0..count {
+        let at = start + n * PAGE
+        if (n + 1) * PAGE > got || !page_is_good(into.view_range(at, at + PAGE), page_key(number, first + n)) {
+            fail Error.Corrupt { file: file_name(number), offset: (first + n) * PAGE }
+        }
+    }
+}
+
+/// Appends pages of `accounts` or `transfers` to `into` as they are now, whether that is in
+/// memory or in the file, without changing what is in memory.
+priv fn read_current(p: Pager, number: u64, first: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let start = into.len()
+    let i = file_index(p, number)
+    let got = std.sys.Fs.read_at(p.files.view_linear()[i].fd, first * PAGE, count * PAGE, mut into)?
+    into.resize(start + count * PAGE, 0)
+    for n in 0..count {
+        let at = start + n * PAGE
+        let key = page_key(number, first + n)
+        let frame = page_find(p, key)
+        if frame != NO_FRAME {
+            into.copy_from_slice(at, p.frames.view_of(), frame * PAGE, PAGE)
+        } else if (n + 1) * PAGE > got || !page_is_good(into.view_range(at, at + PAGE), key) {
+            fail Error.Corrupt { file: file_name(number), offset: (first + n) * PAGE }
+        }
+    }
+}
+
+// --- Pages ---
+
+@inline
+priv fn page_key(file: u64, page: u64) -> u64 { (file << 32) | page }
+
+@inline
+priv fn page_sum(page: [u8], key: u64) -> u64 { std.hash.xxh64(page[0..PAGE_BODY], key) }
+
+priv fn page_is_good(page: [u8], key: u64) -> bool {
+    std.bytes.load_u64_le(page, PAGE_BODY) == page_sum(page, key)
+}
+
+/// The frame that holds the page, or `NO_FRAME` when it is not in memory.
+@inline
+priv fn page_find(p: Pager, key: u64) -> u64 {
+    let mask = p.slots.len() - 1
+    let at = std.hash.mix64(key) >> p.shift
+    loop () {
+        let slot = p.slots[at]
+        if slot == 0 { return NO_FRAME }
+        let frame = slot.to_u64() - 1
+        if p.keys[frame] == key { return frame }
+        at = (at + 1) & mask
+        continue()
+    }
+}
+
+/// The frame that holds the page, reading it from its file when needed.
+@inline
+priv fn page_load(mut p: Pager, key: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = page_find(p, key)
+    if frame == NO_FRAME { return page_read(mut p, key)? }
+    p.flags[frame] |= USED
+    frame
+}
+
+@cold
+priv fn page_read(mut p: Pager, key: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = frame_take(mut p)?
+    let page = std.mem.take(mut p.scratch)
+    page.clear()
+    read_pages(p, key >> 32, key & 0xffff_ffff, 1, mut page)?
+    p.frames.copy_from_slice(frame * PAGE, page.view_of(), 0, PAGE)
+    p.scratch = move page
+    frame_fill(mut p, frame, key)
+    frame
+}
+
+/// Reads the pages that are not in memory yet. The operating system is told about all of them
+/// first, so it can fetch them from the disk side by side instead of one after the other.
+priv fn page_load_all(mut p: Pager, mut keys: Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    keys.sort_u64()
+    let last = NO_PAGE
+    if keys.len() > 1 {
+        for key in keys {
+            if key == last { continue }
+            last = key
+            let i = file_index(p, key >> 32)
+            std.sys.advise_file(p.files.view_linear()[i].fd.borrow(), (key & 0xffff_ffff) * PAGE, PAGE, .WillNeed) catch { std.sys.IoError { .. } => {} }
+        }
+    }
+    for key in keys { let _ = page_load(mut p, key)? }
+}
+
+/// An empty frame for a page past the end of its file.
+priv fn page_new(mut p: Pager, key: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = page_find(p, key)
+    if frame == NO_FRAME {
+        frame = frame_take(mut p)?
+        frame_fill(mut p, frame, key)
+    }
+    std.slice.fill<u8>(mut p.frames.slice_mut(frame * PAGE, frame * PAGE + PAGE), 0)
+    page_changed(mut p, frame)
+    frame
+}
+
+/// Must be called after changing a page.
+@inline
+priv fn page_changed(mut p: Pager, frame: u64) {
+    let flags = p.flags[frame]
+    if flags & DIRTY == 0 {
+        if flags & HELD == 0 && is_fixed(p, p.keys[frame]) { p.stuck += 1 }
+        p.flags[frame] = flags | DIRTY | USED
+    }
+}
+
+/// Whether the page belongs to the last checkpoint.
+@inline
+priv fn is_fixed(p: Pager, key: u64) -> bool {
+    let file = key >> 32
+    file <= TRANSFERS_FILE && (key & 0xffff_ffff) < p.fixed[file]
+}
+
+/// Puts the checksum at the end of a page.
+priv fn page_seal(mut p: Pager, frame: u64) {
+    let at = frame * PAGE
+    let sum = page_sum(p.frames.view_range(at, at + PAGE), p.keys[frame])
+    p.frames.put_u64_le(at + PAGE_BODY, sum)
+}
+
+/// Writes the changed pages among `first..end` that do not belong to the last checkpoint.
+/// Neighbours go out in one write.
+priv fn page_write_new(mut p: Pager, file: u64, first: u64, end: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let batch = std.mem.take(mut p.scratch)
+    batch.clear()
+    for page in first..end {
+        let key = page_key(file, page)
+        let frame = page_find(p, key)
+        let skip = frame == NO_FRAME || p.flags[frame] & DIRTY == 0 || is_fixed(p, key)
+        if !skip {
+            page_seal(mut p, frame)
+            batch.push_bytes(p.frames.view_range(frame * PAGE, frame * PAGE + PAGE))
+            p.flags[frame] = p.flags[frame] & USED
+        }
+        if batch.len() > 0 && (skip || page + 1 == end || batch.len() >= 256 * PAGE) {
+            let after = if skip { page } else { page + 1 }
+            file_write(p, file, after * PAGE - batch.len(), batch.view_of())?
+            batch.clear()
+        }
+    }
+    p.scratch = move batch
+}
+
+// --- Frames ---
+
+/// Whether `pages` more pages can surely be changed before the next checkpoint finishes.
+priv fn pager_has_room(p: Pager, pages: u64) -> bool { p.stuck + pages <= p.keys.len() }
+
+/// Finds a frame to reuse. The callers make sure one exists by checking `pager_has_room`.
+priv fn frame_take(mut p: Pager) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let count = p.keys.len()
+    for _ in 0..count * 2 + 1 {
+        let frame = p.hand
+        p.hand = if frame + 1 == count { 0 } else { frame + 1 }
+        let key = p.keys[frame]
+        if key == NO_PAGE { return frame }
+        let flags = p.flags[frame]
+        if flags & HELD != 0 { continue }
+        if flags & USED != 0 {
+            p.flags[frame] = flags & ~USED
+            continue
+        }
+        if flags & DIRTY != 0 {
+            if is_fixed(p, key) { continue }
+            page_seal(mut p, frame)
+            file_write(p, key >> 32, (key & 0xffff_ffff) * PAGE, p.frames.view_range(frame * PAGE, frame * PAGE + PAGE))?
+        }
+        frame_forget(mut p, frame)
+        return frame
+    }
+    fail Error.CacheTooSmall
+}
+
+priv fn frame_fill(mut p: Pager, frame: u64, key: u64) {
+    let mask = p.slots.len() - 1
+    let at = std.hash.mix64(key) >> p.shift
+    while p.slots[at] != 0 { at = (at + 1) & mask }
+    p.slots[at] = frame.to_u32() + 1
+    p.keys[frame] = key
+    p.flags[frame] = USED
+}
+
+/// Takes the frame's page out of the hash table, moving later entries of its probe path up.
+priv fn frame_forget(mut p: Pager, frame: u64) {
+    let mask = p.slots.len() - 1
+    let hole = std.hash.mix64(p.keys[frame]) >> p.shift
+    while p.slots[hole].to_u64() != frame + 1 { hole = (hole + 1) & mask }
+    let at = (hole + 1) & mask
+    while p.slots[at] != 0 {
+        let home = std.hash.mix64(p.keys[p.slots[at].to_u64() - 1]) >> p.shift
+        // The entry may move into the hole when the hole lies on its path from home.
+        if at.wrapping_sub(home) & mask >= at.wrapping_sub(hole) & mask {
+            p.slots[hole] = p.slots[at]
+            hole = at
+        }
+        at = (at + 1) & mask
+    }
+    p.slots[hole] = 0
+    p.keys[frame] = NO_PAGE
+    p.flags[frame] = 0
+}

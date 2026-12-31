@@ -1,0 +1,247 @@
+/// Finds rows by id. The newest ids are in a hash table in memory; all older ones are in runs on
+/// disk. An id, once added, never changes or goes away, which keeps this simple: there is nothing
+/// to overwrite and nothing to clean up.
+namespace ledger
+
+priv const NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+/// Found, but not as a row: this transfer id failed before and may not be used again.
+priv const FAILED_ID: u64 = 0xffff_ffff_ffff_fffe
+
+// --- The newest ids ---
+
+/// A hash table of the entries added since the last checkpoint began.
+priv struct Recent {
+    /// In the order they were added.
+    entries: Vec<Entry>
+    /// Open addressing with linear probing. A slot is zero when empty, else 32 bits of the id's
+    /// hash in the high half and its place in `entries` plus one in the low half.
+    slots: Vec<u64>
+    /// How far to shift the 32 bits of hash to get the slot where a search starts.
+    shift: u64
+}
+
+priv fn recent_new() -> Recent { Recent { entries: [], slots: Vec.filled(1024, 0u64), shift: 22 } }
+
+@inline
+priv fn recent_find(r: Recent, key: Key) -> u64 {
+    let tag = key_hash(key) >> 32
+    let mask = r.slots.len() - 1
+    let at = tag >> r.shift
+    loop () {
+        let slot = r.slots[at]
+        if slot == 0 { return NOT_FOUND }
+        if slot >> 32 == tag {
+            let entry = r.entries[(slot & 0xffff_ffff) - 1]
+            if entry.key == key { return entry.value }
+        }
+        at = (at + 1) & mask
+        continue()
+    }
+}
+
+/// Makes room for `more` entries, so that adding them never moves the table.
+priv fn recent_reserve(mut r: Recent, more: u64) {
+    let want = (r.entries.len() + more) * 2
+    let size = r.slots.len()
+    if want <= size { return }
+    while size < want {
+        size *= 2
+        r.shift -= 1
+    }
+    let old = std.mem.replace(mut r.slots, Vec.filled(size, 0u64))
+    for slot in old {
+        if slot != 0 { place(mut r.slots, slot, r.shift) }
+    }
+}
+
+@inline
+priv fn place(mut slots: Vec<u64>, slot: u64, shift: u64) {
+    let mask = slots.len() - 1
+    let at = (slot >> 32) >> shift
+    while slots[at] != 0 { at = (at + 1) & mask }
+    slots[at] = slot
+}
+
+/// Adds a key that is nowhere in the index yet. Call `recent_reserve` first.
+@inline
+priv fn recent_add(mut r: Recent, key: Key, value: u64) {
+    r.entries.push(Entry { key, value })
+    place(mut r.slots, (key_hash(key) & 0xffff_ffff_0000_0000) | r.entries.len(), r.shift)
+}
+
+/// Takes back the entry added last. Only the last may go, because clearing an older slot would
+/// cut the probe path of an entry that was placed after it.
+priv fn recent_remove_last(mut r: Recent) {
+    let count = r.entries.len()
+    let want = (key_hash(r.entries[count - 1].key) & 0xffff_ffff_0000_0000) | count
+    let mask = r.slots.len() - 1
+    let at = (want >> 32) >> r.shift
+    while r.slots[at] != want { at = (at + 1) & mask }
+    r.slots[at] = 0
+    r.entries.truncate(count - 1)
+}
+
+/// Empties the table but keeps its memory.
+priv fn recent_clear(mut r: Recent) {
+    if r.entries.len() == 0 { return }
+    r.entries.clear()
+    let size = r.slots.len()
+    std.slice.fill<u64>(mut r.slots.slice_mut(0, size), 0)
+}
+
+// --- Runs, and the merges that keep them few ---
+
+/// How many runs of one level are merged into one of the next.
+priv const MERGE_WIDTH: u64 = 4
+
+priv struct Runs {
+    /// Oldest first within each level.
+    list: Vec<Run>
+    merges: Vec<Merge>
+}
+
+priv fn runs_new() -> Runs { Runs { list: [], merges: [] } }
+
+/// Starts merging every level that has enough runs. Entries with keys up to `done` are dropped.
+priv fn runs_start_merges(mut p: Pager, mut runs: Runs, done: Key) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let top: u64 = 0
+    for run in runs.list { top = std.num.max(top, run.level) }
+    for level in 0..=top {
+        if runs.merges.any({ m => m.level == level + 1 }) { continue }
+        let inputs: Vec<u64> = []
+        for i in 0..runs.list.len() {
+            if runs.list[i].level == level && inputs.len() < MERGE_WIDTH { inputs.push(i) }
+        }
+        if inputs.len() < MERGE_WIDTH { continue }
+        let sources: Vec<Source> = []
+        for i in inputs { sources.push(source_of_run(mut p, runs.list[i], done)?) }
+        let files = inputs.map { i => runs.list[i].file }
+        let left: u64 = 0
+        for i in inputs { left += runs.list[i].entries }
+        runs.merges.push(Merge { sources: move sources, writer: run_create(mut p)?, inputs: move files, level: level + 1, left, owed: 0 })
+    }
+}
+
+/// Moves the merges along after `added` new entries. Each merge advances by two entries for every
+/// new one. The next merge of the same level starts after as many new entries as this merge has
+/// to write, so each is done in half the time there is, and the work is spread evenly.
+priv fn runs_work(mut p: Pager, mut runs: Runs, added: u64, done: Key) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let i: u64 = 0
+    while i < runs.merges.len() {
+        runs.merges[i].owed += added * 2
+        let complete = false
+        loop () {
+            let step = std.num.min(runs.merges[i].left, SEGMENT_ENTRIES)
+            if complete || runs.merges[i].owed < step { break }
+            runs.merges[i].owed -= step
+            runs.merges[i].left -= step
+            complete = merge_step(mut p, mut runs.merges[i])?
+            continue()
+        }
+        if complete { finish_merge(mut p, mut runs, i, done)? } else { i += 1 }
+    }
+}
+
+/// Puts the merged run in the place of the runs it was made from.
+priv fn finish_merge(mut p: Pager, mut runs: Runs, at: u64, done: Key) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(merge) = runs.merges.try_remove(at) else { return }
+    let Merge { writer, inputs, level, .. } = move merge
+    let made = run_finish(mut p, move writer, level)?
+    let old = std.mem.take(mut runs.list)
+    for run in move old {
+        if inputs.contains(run.file) { p.garbage.push(run.file) } else { runs.list.push(move run) }
+    }
+    if made is .Some(run) { runs.list.push(run) }
+    runs_start_merges(mut p, mut runs, done)?
+}
+
+// --- The index ---
+
+priv struct Index {
+    recent: Recent
+    /// The entries that the checkpoint in progress is writing to a run.
+    frozen: Recent
+    runs: Runs
+}
+
+priv fn index_new() -> Index { Index { recent: recent_new(), frozen: recent_new(), runs: runs_new() } }
+
+/// Finds many keys at once, except those in `recent`. `found[i]` becomes the value for `keys[i]`,
+/// or `NOT_FOUND`. Pages that are not in memory are fetched side by side.
+priv fn index_find_old(mut p: Pager, index: Index, keys: Vec<Key>, mut found: Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    found.clear()
+    let frozen = index.frozen.entries.len() > 0
+    for key in keys { found.push(if frozen { recent_find(index.frozen, key) } else { NOT_FOUND }) }
+    // Ids that grow over time are above everything in the runs, so often no run needs a look.
+    let runs = overlapping(index.runs.list, keys)
+    if runs.len() == 0 { return }
+    let group = std.num.max<u64>(p.keys.len() / 64, 1)
+    let first: u64 = 0
+    while first < keys.len() {
+        let end = std.num.min(first + group, keys.len())
+        find_group(mut p, index.runs.list, runs, keys, first, end, mut found)?
+        first = end
+    }
+}
+
+/// The runs, newest first, whose range of keys touches the range of `keys`.
+priv fn overlapping(list: Vec<Run>, keys: Vec<Key>) -> Vec<u64> {
+    let picked: Vec<u64> = []
+    if list.len() == 0 || keys.len() == 0 { return picked }
+    let low = keys[0]
+    let high = keys[0]
+    for key in keys {
+        if key_less(key, low) { low = key }
+        if key_less(high, key) { high = key }
+    }
+    for n in 0..list.len() {
+        let i = list.len() - 1 - n
+        if !key_less(high, list[i].fences[0]) && !key_less(list[i].last, low) { picked.push(i) }
+    }
+    picked
+}
+
+/// Looks for `keys[first..end]` in the runs. Each round tries every key that is still open, notes
+/// the pages it lacks, and loads them all together.
+priv fn find_group(mut p: Pager, list: Vec<Run>, runs: Vec<u64>, keys: Vec<Key>, first: u64, end: u64, mut found: Vec<u64>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let open: Vec<u64> = []
+    let missing: Vec<u64> = []
+    for i in first..end {
+        if found[i] == NOT_FOUND && !probe_runs(p, list, runs, keys[i], mut found[i], mut missing) { open.push(i) }
+    }
+    let rounds: u64 = 0
+    while open.len() > 0 {
+        // Three rounds find everything, unless the cache is so small that they evict each other.
+        rounds += 1
+        if rounds > 16 { fail Error.CacheTooSmall }
+        page_load_all(mut p, mut missing)?
+        missing.clear()
+        let still: Vec<u64> = []
+        for i in open {
+            if !probe_runs(p, list, runs, keys[i], mut found[i], mut missing) { still.push(i) }
+        }
+        open = move still
+    }
+}
+
+/// Answers whether the search for `key` is over. Otherwise the pages it needs are in `missing`.
+@inline
+priv fn probe_runs(p: Pager, list: Vec<Run>, runs: Vec<u64>, key: Key, mut found: u64, mut missing: Vec<u64>) -> bool {
+    let over = true
+    for i in runs {
+        match run_probe(p, list[i], key) {
+            .Absent => {}
+            .Found { value } => {
+                found = value
+                return true
+            }
+            .Missing { page } => {
+                missing.push(page)
+                over = false
+            }
+        }
+    }
+    over
+}

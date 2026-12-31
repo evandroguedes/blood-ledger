@@ -1,48 +1,59 @@
 /// The `bench` command: random transfers between random accounts, in full batches.
 namespace blood_ledger
 
-priv fn bench(file: str, accounts: u64, transfers: u64, batch: u64, no_sync: bool)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError }
-{
-    if std.sys.Fs.exists(file)? { fail Failure { message: "$file exists; bench needs a new file" } }
-    if accounts < 2 || transfers == 0 { fail Failure { message: "bench needs 2 accounts and 1 transfer or more" } }
-    if batch == 0 || batch > ledger.MAX_BATCH { fail Failure { message: "--batch must be 1 to 8190" } }
-    let options = ledger.Options { sync: if no_sync { .Never } else { .EveryBatch }, expected_transfers: transfers }
-    write_bench(file, accounts, transfers, batch, options)?
-    let start = std.perf.now_ns()
-    let db = ledger.open(file, options)?
-    defer ledger.close(move db)?
-    let took = std.num.max<u64>(std.perf.now_ns() - start, 1)
-    if db.state().transfer_count() != transfers || !db.state().audit() { fail Failure { message: "the reopened ledger is wrong" } }
-    std.sys.Stdio.write_out("reopen    ${rate(transfers, took)} transfers/s, audit ok\n")?
+@derive(Copy)
+priv struct Load {
+    accounts: u64
+    transfers: u64
+    batch: u64
+    random_ids: bool
 }
 
-priv fn write_bench(file: str, accounts: u64, transfers: u64, batch: u64, options: ledger.Options)
+priv fn bench(path: str, load: Load, options: ledger.Options)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError }
 {
-    let db = ledger.open(file, options)?
+    if std.sys.Fs.exists(path)? { fail Failure { message: "$path exists; bench needs a new directory" } }
+    if load.accounts < 2 || load.transfers == 0 { fail Failure { message: "bench needs 2 accounts and 1 transfer or more" } }
+    if load.batch == 0 || load.batch > ledger.MAX_BATCH { fail Failure { message: "--batch must be 1 to 8190" } }
+    write_bench(path, load, options)?
+    let start = std.perf.now_ns()
+    let db = ledger.open(path, options)?
     defer ledger.close(move db)?
+    let took = std.perf.now_ns() - start
+    if db.transfer_count() != load.transfers { fail Failure { message: "the reopened ledger is wrong" } }
+    std.sys.Stdio.write_out("reopen    ${took / 1_000_000} ms\n")?
+}
+
+priv fn write_bench(path: str, load: Load, options: ledger.Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure, ledger.Error, std.sys.IoError }
+{
+    let db = ledger.open(path, options)?
+    // Abandoned rather than closed, so that opening it again has as much to do as after a crash.
+    defer ledger.abandon(move db)
     let made: u64 = 0
-    while made < accounts {
-        let count = std.num.min(accounts - made, ledger.MAX_BATCH)
-        let some = Vec.from_fn(count) { i => ledger.Account { id: ledger.u128(made + i + 1), ledger: 1, code: 1 } }
+    let start = std.perf.now_ns()
+    while made < load.accounts {
+        let count = std.num.min(load.accounts - made, ledger.MAX_BATCH)
+        let some = Vec.from_fn(count) { i => ledger.Account { id: bench_id(load, made + i + 1), ledger: 1, code: 1 } }
         let results = db.create_accounts(some)?
         if results.any({ r => r.status != .Created }) { fail Failure { message: "an account was refused" } }
         made += count
     }
+    std.sys.Stdio.write_out("accounts  ${rate(load.accounts, std.perf.now_ns() - start)} accounts/s\n")?
+
     let random = std.rand.seeded(42)
     let times: Vec<u64> = []
     let events: Vec<ledger.Transfer> = []
     let sent: u64 = 0
-    while sent < transfers {
+    while sent < load.transfers {
         events.clear()
-        for i in 0..std.num.min(transfers - sent, batch) {
-            let debit = random.below(accounts)
-            let credit = (debit + 1 + random.below(accounts - 1)) % accounts
+        for i in 0..std.num.min(load.transfers - sent, load.batch) {
+            let debit = random.below(load.accounts)
+            let credit = (debit + 1 + random.below(load.accounts - 1)) % load.accounts
             events.push(ledger.Transfer {
-                id: ledger.u128(sent + i + 1)
-                debit_account_id: ledger.u128(debit + 1)
-                credit_account_id: ledger.u128(credit + 1)
+                id: bench_id(load, sent + i + 1)
+                debit_account_id: bench_id(load, debit + 1)
+                credit_account_id: bench_id(load, credit + 1)
                 amount: ledger.u128(random.below(10_000))
                 ledger: 1
                 code: 1
@@ -59,12 +70,16 @@ priv fn write_bench(file: str, accounts: u64, transfers: u64, batch: u64, option
     for t in times { total += t }
     times.sort()
     let last = times.len() - 1
-    let out = "transfer  ${rate(transfers, total)} transfers/s in batches of $batch\n"
+    let out = "transfers ${rate(load.transfers, total)} transfers/s in batches of ${load.batch}\n"
     out.push("batch     median ${micros(times[last / 2])}, 99% ${micros(times[last * 99 / 100])}, slowest ${micros(times[last])}\n")
-    out.push("file      ${db.file_size() / 1_000_000} MB\n")
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn rate(count: u64, ns: u64) -> u64 { (count.to_f64() * 1e9 / ns.to_f64()).to_u64() }
+/// Growing ids, or ids all over the place that are still different from each other.
+priv fn bench_id(load: Load, n: u64) -> uint.U128 {
+    if load.random_ids { uint.U128.from_halves(std.hash.mix64(n), n) } else { ledger.u128(n) }
+}
+
+priv fn rate(count: u64, ns: u64) -> u64 { (count.to_f64() * 1e9 / std.num.max<u64>(ns, 1).to_f64()).to_u64() }
 
 priv fn micros(ns: u64) -> str { "${ns / 1000} us" }

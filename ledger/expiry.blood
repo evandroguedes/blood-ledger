@@ -1,0 +1,73 @@
+/// The pending transfers that time out, in the order they are due. Like the ids, the newest ones
+/// are in memory and the rest in runs.
+///
+/// An entry's key is the time it is due and the transfer's row. Posting or voiding a transfer
+/// leaves its entry here: whoever takes an entry checks that the transfer is still pending.
+namespace ledger
+
+priv struct Expiries {
+    recent: std.BinaryHeap<std.Reverse<Key>>
+    /// The entries that the checkpoint in progress is writing to a run.
+    frozen: std.BinaryHeap<std.Reverse<Key>>
+    /// Everything added to `recent`, from which the next checkpoint makes a run.
+    added: Vec<Key>
+    runs: Runs
+    /// Where we are in each run.
+    cursors: Vec<Source>
+    /// Every entry up to and including this one has been taken.
+    done: Key
+}
+
+priv fn expiries_new() -> Expiries {
+    Expiries { recent: std.BinaryHeap.new(), frozen: std.BinaryHeap.new(), added: [], runs: runs_new(), cursors: [], done: ZERO_KEY }
+}
+
+@inline
+priv fn expiries_add(mut e: Expiries, at: u64, row: u64) {
+    let key = Key { hi: at, lo: row }
+    e.recent.push(std.Reverse { value: key })
+    e.added.push(key)
+}
+
+/// The first entry not taken yet.
+priv fn expiries_first(mut p: Pager, mut e: Expiries) -> Option<Key> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let first = earlier(heap_first(mut e.recent, e.done), heap_first(mut e.frozen, e.done))
+    for i in 0..e.cursors.len() {
+        while source_peek(mut p, mut e.cursors[i])? is .Some(entry) {
+            if key_less(e.done, entry.key) {
+                first = earlier(first, .Some(entry.key))
+                break
+            }
+            e.cursors[i].at += 1
+        }
+    }
+    first
+}
+
+priv fn heap_first(mut heap: std.BinaryHeap<std.Reverse<Key>>, done: Key) -> Option<Key> {
+    while heap.peek_cloned() is .Some(top) {
+        if key_less(done, top.value) { return .Some(top.value) }
+        let _ = heap.pop()
+    }
+    .None
+}
+
+@inline
+priv fn earlier(a: Option<Key>, b: Option<Key>) -> Option<Key> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if key_less(y, x) { b } else { a }
+}
+
+/// Gives every run a cursor, and forgets those of runs that were merged. Call after the list of
+/// runs changed.
+priv fn expiries_set_cursors(mut p: Pager, mut e: Expiries) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let old = std.mem.take(mut e.cursors)
+    for cursor in move old {
+        if e.runs.list.any({ run => run.file == cursor.file }) { e.cursors.push(move cursor) }
+    }
+    for i in 0..e.runs.list.len() {
+        let file = e.runs.list[i].file
+        if !e.cursors.any({ cursor => cursor.file == file }) { e.cursors.push(source_of_run(mut p, e.runs.list[i], e.done)?) }
+    }
+}

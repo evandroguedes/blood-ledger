@@ -1,0 +1,406 @@
+/// Checkpoints: the whole ledger as of one moment, so that the log before it can be deleted and
+/// opening the ledger takes little time.
+///
+/// The file `checkpoint` is the root of everything. It says how many rows there are, which runs
+/// exist and which log comes next. It also holds a copy of every page that changed since the
+/// checkpoint before it.
+///
+///     begin    copy the changed pages into `checkpoint.new`, and start a new log
+///     runs     write the ids and expiries added since the last checkpoint into new runs
+///     commit   sync everything, then rename `checkpoint.new` to `checkpoint`
+///     apply    copy the pages to their places in `accounts` and `transfers`, then clean up
+///
+/// The rename is the moment the new checkpoint counts. A crash before it leaves the old
+/// checkpoint in force, with its pages untouched. A crash after it can leave pages half copied,
+/// so opening a ledger copies them again.
+///
+/// Only the first step holds up new batches. The rest is cut into small steps that run between
+/// batches.
+namespace ledger
+
+priv const CHECKPOINT_MAGIC: u64 = 0x544e_504b_4348_4442 // "BDHCKPNT"
+/// One run's entry in the file.
+priv const RUN_SIZE: u64 = 40
+/// How many pages one step copies.
+priv const COPY_PAGES: u64 = 256
+/// How many entries one step sorts.
+priv const SORT_ENTRIES: u64 = 65_536
+
+/// What a checkpoint says, besides the pages and the runs.
+@derive(Copy, Eq)
+priv struct Meta {
+    /// Batches from this sequence number on are not in the checkpoint, and `log` is the first log
+    /// file that holds any of them.
+    sequence: u64
+    log: u64
+    accounts: u64
+    transfers: u64
+    last_timestamp: u64
+    /// `Expiries.done`.
+    done: Key
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// Sorting one of the three sets of new entries.
+    Sort
+    /// Writing it to a run.
+    Write
+    Commit
+    Apply
+}
+
+/// The three users of runs, in the order a checkpoint handles them.
+priv const ACCOUNT_IDS: u64 = 0
+priv const TRANSFER_IDS: u64 = 1
+priv const EXPIRIES: u64 = 2
+
+/// A checkpoint in progress.
+priv struct Checkpoint {
+    meta: Meta
+    /// The pages copied into the file, in order.
+    pages: Vec<u64>
+    stage: Stage
+    /// Which user of runs `Sort` and `Write` are at.
+    tree: u64
+    /// The expiries to write.
+    expiries: Vec<Key>
+    /// How many entries of the current set were sorted.
+    sorted: u64
+    sources: Vec<Source>
+    writing: Option<Merge>
+    copied: u64
+    /// Files that this checkpoint makes useless.
+    garbage: Vec<u64>
+    /// How many steps there are in all, roughly, and how much of them new events have paid for.
+    steps: u64
+    owed: u64
+}
+
+/// Freezes the present state and copies its changed pages.
+priv fn checkpoint_begin(mut s: State, sequence: u64, log: u64) -> Checkpoint needs { std.sys.Fs } fails { std.sys.IoError } {
+    let accounts_end = (s.accounts + ACCOUNTS_PER_PAGE - 1) / ACCOUNTS_PER_PAGE
+    let transfers_end = (s.transfers + TRANSFERS_PER_PAGE - 1) / TRANSFERS_PER_PAGE
+    // Pages that the last checkpoint does not know may go straight to their place.
+    page_write_new(mut s.pager, ACCOUNTS_FILE, s.pager.fixed[ACCOUNTS_FILE], accounts_end)?
+    page_write_new(mut s.pager, TRANSFERS_FILE, s.pager.fixed[TRANSFERS_FILE], transfers_end)?
+    file_open(mut s.pager, CHECKPOINT_FILE, .ReadWriteCreateTrunc)?
+    let pages = copy_changed(mut s.pager)?
+    s.pager.fixed = [accounts_end, transfers_end]
+
+    std.mem.swap(mut s.account_index.recent, mut s.account_index.frozen)
+    std.mem.swap(mut s.transfer_index.recent, mut s.transfer_index.frozen)
+    s.expiries.frozen = std.mem.replace(mut s.expiries.recent, std.BinaryHeap.new())
+    let expiries = std.mem.take(mut s.expiries.added)
+
+    let entries = s.account_index.frozen.entries.len() + s.transfer_index.frozen.entries.len() + expiries.len()
+    let steps = 8 + entries / SORT_ENTRIES + entries / SEGMENT_ENTRIES + pages.len() / COPY_PAGES
+    Checkpoint {
+        meta: Meta { sequence, log, accounts: s.accounts, transfers: s.transfers, last_timestamp: s.last_timestamp, done: s.expiries.done }
+        pages: move pages
+        stage: .Sort
+        tree: ACCOUNT_IDS
+        expiries: move expiries
+        sorted: 0
+        sources: []
+        writing: .None
+        copied: 0
+        garbage: []
+        steps
+        owed: 0
+    }
+}
+
+/// Writes every changed page that belongs to the last checkpoint into `checkpoint.new`, and marks
+/// it as held until it is in its place.
+priv fn copy_changed(mut p: Pager) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pages: Vec<u64> = []
+    for frame in 0..p.keys.len() {
+        if p.flags[frame] & DIRTY != 0 && is_fixed(p, p.keys[frame]) { pages.push(p.keys[frame]) }
+    }
+    pages.sort_u64()
+    let out = std.mem.take(mut p.scratch)
+    out.clear()
+    let at: u64 = 0
+    for key in pages {
+        let frame = page_find(p, key)
+        page_seal(mut p, frame)
+        out.push_bytes(p.frames.view_range(frame * PAGE, frame * PAGE + PAGE))
+        p.flags[frame] = USED | HELD
+        p.held.push(frame.to_u32())
+        if out.len() == COPY_PAGES * PAGE {
+            file_write(p, CHECKPOINT_FILE, at, out.view_of())?
+            at += out.len()
+            out.clear()
+        }
+    }
+    if out.len() > 0 { file_write(p, CHECKPOINT_FILE, at, out.view_of())? }
+    p.scratch = move out
+    pages
+}
+
+/// Does the next piece of work. Answers whether the checkpoint is complete.
+priv fn checkpoint_step(mut s: State, mut c: Checkpoint) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match c.stage {
+        .Sort => sort_step(mut s, mut c)?
+        .Write => write_step(mut s, mut c)?
+        .Commit => {
+            c.garbage = std.mem.take(mut s.pager.garbage)
+            commit(mut s.pager, c.meta, c.pages, run_list(s))?
+            c.stage = .Apply
+        }
+        .Apply => return apply_step(mut s.pager, mut c)?
+    }
+    false
+}
+
+/// Sorts the next entries of the set the checkpoint is at.
+priv fn sort_step(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let total = match c.tree {
+        ACCOUNT_IDS => s.account_index.frozen.entries.len()
+        TRANSFER_IDS => s.transfer_index.frozen.entries.len()
+        _ => c.expiries.len()
+    }
+    let end = std.num.min(c.sorted + SORT_ENTRIES, total)
+    let part = Vec.with_capacity<Entry>(end - c.sorted)
+    for i in c.sorted..end {
+        match c.tree {
+            ACCOUNT_IDS => part.push(s.account_index.frozen.entries[i])
+            TRANSFER_IDS => part.push(s.transfer_index.frozen.entries[i])
+            // Most pending transfers are posted or voided soon, and need no entry any more. If the
+            // ledger crashes, the log posts, voids or expires them again.
+            _ => if is_due(mut s, c.expiries[i])? { part.push(Entry { key: c.expiries[i], value: 0 }) }
+        }
+    }
+    c.sorted = end
+    if part.len() > 0 {
+        part.sort_unstable()
+        c.sources.push(source_of_entries(move part))
+    }
+    if end < total { return }
+    c.sorted = 0
+    if c.sources.len() > 0 {
+        let sources = std.mem.take(mut c.sources)
+        c.writing = .Some(Merge { sources: move sources, writer: run_create(mut s.pager)?, inputs: [], level: 0, left: 0, owed: 0 })
+        c.stage = .Write
+    } else {
+        next_tree(mut s, mut c)
+    }
+}
+
+/// Writes one segment of the run the checkpoint is at.
+priv fn write_step(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(merge) = std.mem.replace(mut c.writing, .None) else { return }
+    if !merge_step(mut s.pager, mut merge)? {
+        c.writing = .Some(merge)
+        return
+    }
+    let Merge { writer, .. } = move merge
+    if run_finish(mut s.pager, move writer, 0)? is .Some(run) {
+        match c.tree {
+            ACCOUNT_IDS => {
+                s.account_index.runs.list.push(run)
+                runs_start_merges(mut s.pager, mut s.account_index.runs, ZERO_KEY)?
+            }
+            TRANSFER_IDS => {
+                s.transfer_index.runs.list.push(run)
+                runs_start_merges(mut s.pager, mut s.transfer_index.runs, ZERO_KEY)?
+            }
+            _ => {
+                s.expiries.runs.list.push(run)
+                runs_start_merges(mut s.pager, mut s.expiries.runs, s.expiries.done)?
+                expiries_set_cursors(mut s.pager, mut s.expiries)?
+            }
+        }
+    }
+    next_tree(mut s, mut c)
+}
+
+/// The run has replaced the frozen entries, so go on with the next set.
+priv fn next_tree(mut s: State, mut c: Checkpoint) {
+    match c.tree {
+        ACCOUNT_IDS => recent_clear(mut s.account_index.frozen)
+        TRANSFER_IDS => recent_clear(mut s.transfer_index.frozen)
+        _ => {
+            s.expiries.frozen = std.BinaryHeap.new()
+            c.expiries = []
+        }
+    }
+    c.tree += 1
+    c.stage = if c.tree > EXPIRIES { .Commit } else { .Sort }
+}
+
+/// A run as the checkpoint file lists it.
+@derive(Copy)
+priv struct RunEntry {
+    tree: u64
+    level: u64
+    file: u64
+    entries: u64
+    last: Key
+}
+
+priv fn run_list(s: State) -> Vec<RunEntry> {
+    let list: Vec<RunEntry> = []
+    add_runs(mut list, ACCOUNT_IDS, s.account_index.runs)
+    add_runs(mut list, TRANSFER_IDS, s.transfer_index.runs)
+    add_runs(mut list, EXPIRIES, s.expiries.runs)
+    list
+}
+
+priv fn add_runs(mut list: Vec<RunEntry>, tree: u64, runs: Runs) {
+    for run in runs.list { list.push(RunEntry { tree, level: run.level, file: run.file, entries: run.entries, last: run.last }) }
+}
+
+/// Completes `checkpoint.new`, whose pages are already there, and puts it in force.
+priv fn commit(mut p: Pager, meta: Meta, pages: Vec<u64>, runs: Vec<RunEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.zeroed(pages.len() * 8 + runs.len() * RUN_SIZE + RECORD)
+    let at: u64 = 0
+    for key in pages {
+        out.put_u64_le(at, key)
+        at += 8
+    }
+    for run in runs {
+        out.put_u64_le(at, (run.tree << 32) | run.level)
+        out.put_u64_le(at + 8, run.file)
+        out.put_u64_le(at + 16, run.entries)
+        put_key(mut out, at + 24, run.last)
+        at += RUN_SIZE
+    }
+    let body = std.hash.xxh64(out.view_range(0, at), 0)
+    let fields = [CHECKPOINT_MAGIC, VERSION, pages.len(), runs.len(), meta.sequence, meta.log, meta.accounts, meta.transfers, meta.last_timestamp, meta.done.hi, meta.done.lo, p.next_file, body]
+    for i in 0..fields.len() { out.put_u64_le(at + i * 8, fields[i]) }
+    out.put_u64_le(at + RECORD - 8, std.hash.xxh64(out.view_range(at, at + RECORD - 8), 0))
+    file_write(p, CHECKPOINT_FILE, pages.len() * PAGE, out.view_of())?
+
+    file_sync(p, ACCOUNTS_FILE)?
+    file_sync(p, TRANSFERS_FILE)?
+    file_sync(p, CHECKPOINT_FILE)?
+    // The names of new files must be safe before a checkpoint that mentions them.
+    sync_dir(p.dir)?
+    std.sys.Fs.rename(file_path(p, CHECKPOINT_FILE), "${p.dir}/checkpoint")?
+    sync_dir(p.dir)?
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+
+/// Copies the next pages to their places. After the last one, frees what the checkpoint held.
+priv fn apply_step(mut p: Pager, mut c: Checkpoint) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let end = std.num.min(c.copied + COPY_PAGES, c.pages.len())
+    copy_pages(mut p, c.pages, c.copied, end)?
+    c.copied = end
+    if end < c.pages.len() { return false }
+    apply_finish(mut p)
+    for file in c.garbage { file_remove(mut p, file)? }
+    true
+}
+
+/// Copies pages `from..end` of the checkpoint file to `accounts` and `transfers`, neighbours in
+/// one write.
+priv fn copy_pages(mut p: Pager, pages: Vec<u64>, from: u64, end: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.mem.take(mut p.scratch)
+    bytes.clear()
+    let i = file_index(p, CHECKPOINT_FILE)
+    let got = std.sys.Fs.read_at(p.files.view_linear()[i].fd, from * PAGE, (end - from) * PAGE, mut bytes)?
+    let first = from
+    for n in from..end {
+        let at = (n - from) * PAGE
+        if at + PAGE > got || !page_is_good(bytes.view_range(at, at + PAGE), pages[n]) { fail Error.Corrupt { file: "checkpoint", offset: n * PAGE } }
+        if n + 1 == end || pages[n + 1] != pages[n] + 1 {
+            file_write(p, pages[n] >> 32, (pages[first] & 0xffff_ffff) * PAGE, bytes.view_range((first - from) * PAGE, at + PAGE))?
+            first = n + 1
+        }
+    }
+    p.scratch = move bytes
+}
+
+/// Every page is in its place, so let go of them. No sync is needed yet: the copies in
+/// `checkpoint` are safe, and the next `commit` syncs the pages before it replaces that file.
+priv fn apply_finish(mut p: Pager) needs { std.sys.Fs } {
+    file_close(mut p, CHECKPOINT_FILE)
+    for frame in p.held {
+        let frame = frame.to_u64()
+        p.flags[frame] = p.flags[frame] & ~HELD
+        // A page that changed again belongs to the next checkpoint, and still cannot go.
+        if p.flags[frame] & DIRTY == 0 { p.stuck -= 1 }
+    }
+    p.held.clear()
+}
+
+// --- Opening ---
+
+priv struct Loaded {
+    meta: Meta
+    pages: Vec<u64>
+    runs: Vec<RunEntry>
+    next_file: u64
+}
+
+/// Reads and checks `checkpoint`, which `p` has open as `CHECKPOINT_FILE`.
+priv fn checkpoint_load(p: Pager) -> Loaded needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let i = file_index(p, CHECKPOINT_FILE)
+    let size = std.sys.Fs.size(p.files.view_linear()[i].fd)?
+    if size < RECORD { fail Error.Corrupt { file: "checkpoint", offset: 0 } }
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(p.files.view_linear()[i].fd, size - RECORD, RECORD, mut bytes)?
+    let footer = bytes.view_of()
+    if footer.len() < RECORD || std.bytes.load_u64_le(footer, RECORD - 8) != std.hash.xxh64(footer[0..RECORD - 8], 0) {
+        fail Error.Corrupt { file: "checkpoint", offset: size - RECORD }
+    }
+    let fields: Vec<u64> = []
+    for i in 0..13u64 { fields.push(std.bytes.load_u64_le(footer, i * 8)) }
+    if fields[0] != CHECKPOINT_MAGIC || fields[1] != VERSION { fail Error.NotALedger }
+    let pages = fields[2]
+    let runs = fields[3]
+    let list_at = pages * PAGE
+    let len = pages * 8 + runs * RUN_SIZE
+    if list_at + len + RECORD != size { fail Error.Corrupt { file: "checkpoint", offset: list_at } }
+    let list = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(p.files.view_linear()[i].fd, list_at, len, mut list)?
+    let view = list.view_of()
+    if view.len() < len || std.hash.xxh64(view, 0) != fields[12] { fail Error.Corrupt { file: "checkpoint", offset: list_at } }
+    let keys: Vec<u64> = []
+    for n in 0..pages { keys.push(std.bytes.load_u64_le(view, n * 8)) }
+    let entries: Vec<RunEntry> = []
+    for n in 0..runs {
+        let at = pages * 8 + n * RUN_SIZE
+        let word = std.bytes.load_u64_le(view, at)
+        entries.push(RunEntry { tree: word >> 32, level: word & 0xffff_ffff, file: std.bytes.load_u64_le(view, at + 8), entries: std.bytes.load_u64_le(view, at + 16), last: load_key(view, at + 24) })
+    }
+    Loaded {
+        meta: Meta { sequence: fields[4], log: fields[5], accounts: fields[6], transfers: fields[7], last_timestamp: fields[8], done: Key { hi: fields[9], lo: fields[10] } }
+        pages: move keys
+        runs: move entries
+        next_file: fields[11]
+    }
+}
+
+/// Brings `s` to the state in the checkpoint.
+priv fn checkpoint_restore(mut s: State, loaded: Loaded) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let from: u64 = 0
+    while from < loaded.pages.len() {
+        let end = std.num.min(from + COPY_PAGES, loaded.pages.len())
+        copy_pages(mut s.pager, loaded.pages, from, end)?
+        from = end
+    }
+    apply_finish(mut s.pager)
+    let meta = loaded.meta
+    s.accounts = meta.accounts
+    s.transfers = meta.transfers
+    s.last_timestamp = meta.last_timestamp
+    s.expiries.done = meta.done
+    s.pager.next_file = loaded.next_file
+    s.pager.fixed = [(s.accounts + ACCOUNTS_PER_PAGE - 1) / ACCOUNTS_PER_PAGE, (s.transfers + TRANSFERS_PER_PAGE - 1) / TRANSFERS_PER_PAGE]
+    for entry in loaded.runs {
+        let run = run_open(mut s.pager, entry.file, entry.level, entry.entries, entry.last)?
+        match entry.tree {
+            ACCOUNT_IDS => s.account_index.runs.list.push(run)
+            TRANSFER_IDS => s.transfer_index.runs.list.push(run)
+            _ => s.expiries.runs.list.push(run)
+        }
+    }
+    expiries_set_cursors(mut s.pager, mut s.expiries)?
+    runs_start_merges(mut s.pager, mut s.account_index.runs, ZERO_KEY)?
+    runs_start_merges(mut s.pager, mut s.transfer_index.runs, ZERO_KEY)?
+    runs_start_merges(mut s.pager, mut s.expiries.runs, s.expiries.done)?
+}

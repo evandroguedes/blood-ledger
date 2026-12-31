@@ -1,0 +1,133 @@
+/// Runs on their own: many segments, lookups, merges and damage.
+namespace ledger
+
+priv fn test_pager() -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/d")?
+    pager_new("/d", 512)
+}
+
+/// Keys `first`, `first + step` and so on, each with its own `lo` as value.
+priv fn write_run(mut p: Pager, first: u64, step: u64, count: u64) -> Run needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let w = run_create(mut p)?
+    for i in 0..count {
+        let n = first + i * step
+        w.entries.push(Entry { key: test_key(n), value: n })
+        if w.entries.len() == SEGMENT_ENTRIES { write_segment(mut p, mut w)? }
+    }
+    let .Some(run) = run_finish(mut p, move w, 0)? else { fail Error.Full }
+    run
+}
+
+/// Spreads the numbers over both halves of the key, in order.
+priv fn test_key(n: u64) -> Key { Key { hi: n / 1000, lo: n % 1000 } }
+
+/// Looks up one key, loading what it needs.
+priv fn look_up(mut p: Pager, runs: Vec<Run>, n: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let index = index_new()
+    for run in runs { index.runs.list.push(Run { file: run.file, level: run.level, entries: run.entries, last: run.last, fences: run.fences.clone() }) }
+    let found: Vec<u64> = []
+    index_find_old(mut p, index, [test_key(n)], mut found)?
+    found[0]
+}
+
+test "a run of several segments finds every key, and only those" {
+    provide { std.sys.MemFs } {
+        let p = test_pager()?
+        defer pager_close(move p)
+        let count = SEGMENT_ENTRIES * 2 + 171
+        let made = write_run(mut p, 10, 2, count)?
+        assert made.fences.len() == 3 && made.entries == count && made.last == test_key(10 + (count - 1) * 2)
+        file_close(mut p, made.file)
+        let again = run_open(mut p, made.file, 0, made.entries, made.last)?
+        assert again.fences == made.fences
+        let runs: Vec<Run> = [again]
+        for i in [0u64, 1, 169, 170, SEGMENT_ENTRIES - 1, SEGMENT_ENTRIES, count - 1] {
+            assert look_up(mut p, runs, 10 + i * 2)? == 10 + i * 2
+            assert look_up(mut p, runs, 11 + i * 2)? == NOT_FOUND
+        }
+        for n in 0..10u64 { assert look_up(mut p, runs, n)? == NOT_FOUND }
+    }
+}
+
+test "the filter rules out nearly every key that is not there" {
+    provide { std.sys.MemFs } {
+        let p = test_pager()?
+        defer pager_close(move p)
+        let run = write_run(mut p, 0, 2, SEGMENT_ENTRIES)?
+        for page in 0..filter_pages(SEGMENT_ENTRIES) { let _ = page_load(mut p, page_key(run.file, 1 + page))? }
+        // Only the filter is in memory, so a key that it lets through asks for the fence page.
+        let through: u64 = 0
+        for i in 0..20_000u64 { if run_probe(p, run, test_key(i * 4 + 1)) is .Missing { through += 1 } }
+        assert through < 400
+    }
+}
+
+test "merging keeps every entry in order" {
+    provide { std.sys.MemFs } {
+        let p = test_pager()?
+        defer pager_close(move p)
+        let runs = runs_new()
+        for i in 0..4u64 { runs.list.push(write_run(mut p, i, 4, 15_000)?) }
+        runs_start_merges(mut p, mut runs, ZERO_KEY)?
+        assert runs.merges.len() == 1
+        // Lookups work all the time while the merge advances.
+        let rounds: u64 = 0
+        while runs.merges.len() > 0 {
+            assert look_up(mut p, runs.list, 777)? == 777
+            runs_work(mut p, mut runs, 1000, ZERO_KEY)?
+            rounds += 1
+        }
+        assert rounds <= 30 && runs.list.len() == 1 && runs.list[0].level == 1 && p.garbage.len() == 4
+        let all = source_of_run(mut p, runs.list[0], ZERO_KEY)?
+        let n: u64 = 1
+        while source_peek(mut p, mut all)? is .Some(entry) {
+            assert entry == Entry { key: test_key(n), value: n }
+            all.at += 1
+            n += 1
+        }
+        assert n == 60_000
+    }
+}
+
+test "a merge drops what is already done" {
+    provide { std.sys.MemFs } {
+        let p = test_pager()?
+        defer pager_close(move p)
+        let runs = runs_new()
+        for i in 0..4u64 { runs.list.push(write_run(mut p, i, 4, 100)?) }
+        runs_start_merges(mut p, mut runs, test_key(299))?
+        runs_work(mut p, mut runs, 400, test_key(299))?
+        assert runs.list.len() == 1 && runs.list[0].entries == 100 && runs.list[0].fences[0] == test_key(300)
+    }
+}
+
+test "a damaged page of a run is reported with its place" {
+    provide { std.sys.MemFs } {
+        let p = test_pager()?
+        defer pager_close(move p)
+        let run = write_run(mut p, 0, 1, 5000)?
+        let path = file_path(p, run.file)
+        let bytes = std.sys.Fs.read(path)?
+        let at = (1 + filter_pages(5000) + 3) * PAGE + 100
+        bytes[at] = bytes[at] ^ 1
+        file_close(mut p, run.file)
+        std.sys.Fs.write(path, bytes)?
+        file_open(mut p, run.file, .Read)?
+        let runs: Vec<Run> = [run]
+        assert look_up(mut p, runs, 100)? == 100
+        assert try { look_up(mut p, runs, 600)? == 1 } catch { Error.Corrupt { file, offset } => file == "run-3" && offset == at / PAGE * PAGE, _ => false }
+    }
+}
+
+test "the table of new ids survives growth and removal of the last one" {
+    let r = recent_new()
+    for i in 0..5000u64 {
+        recent_reserve(mut r, 1)
+        recent_add(mut r, test_key(i), i)
+    }
+    for i in 0..5000u64 { assert recent_find(r, test_key(i)) == i }
+    for _ in 0..2000u64 { recent_remove_last(mut r) }
+    for i in 0..5000u64 { assert recent_find(r, test_key(i)) == (if i < 3000 { i } else { NOT_FOUND }) }
+    recent_clear(mut r)
+    assert recent_find(r, test_key(1)) == NOT_FOUND
+}

@@ -1,7 +1,13 @@
 /// Random batches, checked against a second ledger that takes a simpler path to the same state.
 namespace ledger
 
+/// Accounts 1 to 6 are used most. In a big ledger there are many more, far more than fit in the
+/// memory it gets, and they are used as well.
 priv const ACCOUNTS: u64 = 6
+priv const MANY: u64 = 3000
+
+/// No checkpoint ever, and room for everything in memory: the storage does as little as possible.
+priv const LAZY: Tuning = Tuning { cache_pages: 4096, interval: 1_000_000 }
 
 /// Even accounts may not overdraw, so some transfers fail for lack of money.
 priv fn random_accounts() -> Vec<Account> {
@@ -47,54 +53,64 @@ priv fn random_transfer(mut random: std.Tape, next_id: u64) -> Transfer {
     }
 }
 
-priv fn random_batch(mut random: std.Tape, mut next_id: u64) -> Vec<Transfer> {
+priv fn random_batch(mut random: std.Tape, mut next_id: u64, big: bool) -> Vec<Transfer> {
     let batch: Vec<Transfer> = []
     for _ in 0..random.pick(12) + 1 {
-        batch.push(random_transfer(mut random, next_id))
+        let t = random_transfer(mut random, next_id)
+        if big && t.pending_id.is_zero() && random.pick(4) != 0 { t.credit_account_id = u128(random.pick(MANY) + 1) }
+        batch.push(t)
         next_id += 1
     }
     batch
 }
 
-/// Batches with broken chains must leave exactly what running only the created transfers, one at
-/// a time, leaves in a ledger that never rolls anything back.
-test "a batch leaves what its created transfers alone would leave" (seed: u64, mut random: std.Tape) {
-    let s = State.new()
-    let plain = State.new()
-    let _ = s.create_accounts(random_accounts(), 100)
-    let _ = plain.create_accounts(random_accounts(), 100)
-    let next_id: u64 = 1
-    let time: u64 = 1000
-    for _ in 0..60u64 {
-        let batch = random_batch(mut random, mut next_id)
-        time += (random.pick(5) + 1) * NS_PER_SECOND + 100
-        let results = s.create_transfers(batch, time)
-        assert results.len() == batch.len()
-        plain.expire_at(time - batch.len())
-        for i in 0..batch.len() {
-            if results[i].status == .Created {
-                let alone = Transfer { flags: TransferFlags { linked: false, ..batch[i].flags }, ..batch[i] }
-                assert plain.create_transfers([alone], results[i].timestamp)[0].status == .Created
-            }
+/// Adds the accounts that make a ledger big.
+priv fn add_many(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let id = ACCOUNTS + 1
+    while id <= MANY {
+        let batch: Vec<Account> = []
+        while id <= MANY && batch.len() < 300 {
+            batch.push(Account { id: u128(id), ledger: 1, code: 1 })
+            id += 1
         }
-        assert s.accounts() == plain.accounts()
-        assert s.transfer_count() == plain.transfer_count()
-        assert s.audit() && plain.audit()
-        for id in 1..=ACCOUNTS { assert ids(s.account_transfers(u128(id), 1000)) == ids(plain.account_transfers(u128(id), 1000)) }
-        for a in s.accounts() {
-            if a.flags.debits_must_not_exceed_credits { assert !a.debits_posted.wrapping_add(a.debits_pending).gt(a.credits_posted) }
-        }
+        let _ = db.create_accounts(batch)?
     }
 }
 
-test "reopening a ledger gives back the same state" (seed: u64, mut random: std.Tape) {
+/// Batches with broken chains must leave exactly what running only the created transfers, one at
+/// a time, leaves in a ledger that never rolls anything back.
+test "a batch leaves what its created transfers alone would leave" (seed: u64, mut random: std.Tape) {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        std.sys.Clock.Test.set_step(std.time.seconds(1))
-        let before = write_random(mut random)?
-        let db = open("/bank.ledger")?
+        let db = open_tuned("/bank", .EveryBatch, SMALL)?
         defer close(move db)?
-        assert summary(db.state()) == before
-        assert before.accounts.len() == ACCOUNTS && db.state().audit()
+        let plain = open_tuned("/plain", .Never, LAZY)?
+        defer close(move plain)?
+        let _ = db.create_accounts(random_accounts())?
+        let _ = plain.create_accounts(random_accounts())?
+        let next_id: u64 = 1
+        for _ in 0..40u64 {
+            std.sys.Clock.Test.advance(std.time.nanos((random.pick(5) + 1) * NS_PER_SECOND + 1000))
+            let batch = random_batch(mut random, mut next_id, false)
+            db.expire_pending()?
+            plain.expire_pending()?
+            let results = db.create_transfers(batch)?
+            assert results.len() == batch.len()
+            for i in 0..batch.len() {
+                if results[i].status == .Created {
+                    let alone = Transfer { flags: TransferFlags { linked: false, ..batch[i].flags }, ..batch[i] }
+                    assert plain.create_transfers([alone])?[0].status == .Created
+                }
+            }
+            assert db.transfer_count() == plain.transfer_count()
+            for i in 1..=ACCOUNTS {
+                let .Some(a) = db.account(u128(i))? else { assert false; return }
+                let .Some(b) = plain.account(u128(i))? else { assert false; return }
+                assert Account { timestamp: 0, ..a } == Account { timestamp: 0, ..b }
+                assert ids(db.account_transfers(u128(i), 1000)?) == ids(plain.account_transfers(u128(i), 1000)?)
+                if a.flags.debits_must_not_exceed_credits { assert !a.debits_posted.wrapping_add(a.debits_pending).gt(a.credits_posted) }
+            }
+        }
+        assert is_sound(mut db)? && is_sound(mut plain)?
     }
 }
 
@@ -104,26 +120,61 @@ priv struct Summary {
     accounts: Vec<Account>
     transfers: Vec<Option<Transfer>>
     statuses: Vec<Option<PendingStatus>>
+    history: Vec<Vec<u64>>
     last_timestamp: u64
 }
 
-priv fn summary(s: State) -> Summary {
-    Summary {
-        accounts: s.accounts()
-        transfers: Vec.from_fn(400) { i => s.transfer(u128(i)) }
-        statuses: Vec.from_fn(400) { i => s.pending_status(u128(i)) }
-        last_timestamp: s.last_timestamp()
+priv fn summary(mut db: Db, transfers: u64) -> Summary needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = Summary { accounts: db.accounts(MANY)?, transfers: [], statuses: [], history: [], last_timestamp: db.state.last_timestamp }
+    for id in 1..=transfers {
+        s.transfers.push(db.transfer(u128(id))?)
+        s.statuses.push(db.pending_status(u128(id))?)
+    }
+    for id in 1..=ACCOUNTS { s.history.push(ids(db.account_transfers(u128(id), 1000)?)) }
+    s
+}
+
+/// Runs the same batches on a ledger whose storage works as hard as possible (tiny memory, many
+/// checkpoints, reopened all the time, closed or just abandoned) and on one that keeps everything
+/// in memory. Every answer must be the same.
+test "checkpoints, merges, small memory and reopening change nothing" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let tuning = Tuning { cache_pages: 110 + random.pick(200), interval: random.pick(40) + 1 }
+        let db = open_tuned("/bank", .EveryBatch, tuning)?
+        defer close(move db)?
+        let lazy = open_tuned("/lazy", .Never, LAZY)?
+        defer close(move lazy)?
+        assert db.create_accounts(random_accounts())? == lazy.create_accounts(random_accounts())?
+        let big = random.pick(2) == 0
+        if big {
+            add_many(mut db)?
+            add_many(mut lazy)?
+        }
+        let next_id: u64 = 1
+        for _ in 0..60u64 {
+            std.sys.Clock.Test.advance(std.time.nanos((random.pick(3) + 1) * NS_PER_SECOND))
+            let batch = random_batch(mut random, mut next_id, big)
+            assert db.create_transfers(batch)? == lazy.create_transfers(batch)?
+            if random.pick(5) == 0 {
+                db.expire_pending()?
+                lazy.expire_pending()?
+            }
+            if random.pick(6) == 0 {
+                let _ = db.tick()?
+                let _ = lazy.tick()?
+            }
+            if random.pick(8) == 0 { reopen(mut db, random.pick(2) == 0, tuning)? }
+        }
+        assert summary(mut db, next_id)? == summary(mut lazy, next_id)?
+        assert is_sound(mut db)?
     }
 }
 
-priv fn write_random(mut random: std.Tape) -> Summary needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
-    let db = open("/bank.ledger")?
-    defer close(move db)?
-    let _ = db.create_accounts(random_accounts())?
-    let next_id: u64 = 1
-    for _ in 0..30u64 {
-        let _ = db.create_transfers(random_batch(mut random, mut next_id))?
-        if random.pick(4) == 0 { db.expire_pending()? }
-    }
-    summary(db.state())
+/// Closes the ledger properly, or drops it as a crash of the program would, and opens it again.
+priv fn reopen(mut db: Db, crash: bool, tuning: Tuning) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let other = open_tuned("/other", .Never, SMALL)?
+    let old = std.mem.replace(mut db, move other)
+    if crash { abandon(move old) } else { close(move old)? }
+    let again = open_tuned("/bank", .EveryBatch, tuning)?
+    abandon(std.mem.replace(mut db, move again))
 }

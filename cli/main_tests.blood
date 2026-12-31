@@ -22,7 +22,7 @@ test "a hold is made, posted in part and listed" {
         let text = std.sys.Stdio.Capture.stdout_text()?
         assert text.contains("transfer 101: Created\n")
         assert text.contains("      2       1     1    1200     5000               0                0\n")
-        assert text.ends_with("ok: 2 accounts, 3 transfers, debits equal credits\n")
+        assert text.ends_with("ok: 2 accounts, 3 transfers, every balance is right\n")
     }
 }
 
@@ -41,7 +41,7 @@ test "a refused transfer and a mistyped file say why" {
         let refused = try { cmd("transfer /b 103 --debit 2 --credit 1 --amount 9999")?; "" } catch { Failure { message } => message, e => fail e }
         assert refused == "transfer 103: ExceedsCredits"
         let missing = try { cmd("audit /nope")?; "" } catch { Failure { message } => message, e => fail e }
-        assert missing == "no such file: /nope"
+        assert missing == "no such ledger: /nope"
         assert !std.sys.Fs.exists("/nope")?
     }
 }

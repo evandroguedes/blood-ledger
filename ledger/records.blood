@@ -1,0 +1,115 @@
+/// How accounts and transfers look on disk and on the network: 128 bytes each, little-endian, in
+/// the same layout as TigerBeetle's.
+namespace ledger
+
+pub const RECORD: u64 = 128
+
+@inline
+pub fn put_u128(mut out: std.bytes.Bytes, at: u64, x: uint.U128) {
+    let (hi, lo) = x.split()
+    out.put_u64_le(at, lo)
+    out.put_u64_le(at + 8, hi)
+}
+
+@inline
+pub fn load_u128(d: [u8], at: u64) -> uint.U128 {
+    uint.U128.from_halves(std.bytes.load_u64_le(d, at + 8), std.bytes.load_u64_le(d, at))
+}
+
+@inline
+priv fn bit(on: bool, mask: u16) -> u16 { if on { mask } else { 0 } }
+
+/// Writes an account at `at`, where `out` already has room for it.
+pub fn put_account(mut out: std.bytes.Bytes, at: u64, a: Account) {
+    put_u128(mut out, at, a.id)
+    put_balances(mut out, at, a)
+    put_u128(mut out, at + 80, a.user_data_128)
+    out.put_u64_le(at + 96, a.user_data_64)
+    out.put_u32_le(at + 104, a.user_data_32)
+    out.put_u32_le(at + 108, 0)
+    out.put_u32_le(at + 112, a.ledger)
+    out.put_u16_le(at + 116, a.code)
+    out.put_u64_le(at + 120, a.timestamp)
+}
+
+/// Writes only what transfers can change: the balances and the flags.
+@inline
+priv fn put_balances(mut out: std.bytes.Bytes, at: u64, a: Account) {
+    put_u128(mut out, at + 16, a.debits_pending)
+    put_u128(mut out, at + 32, a.debits_posted)
+    put_u128(mut out, at + 48, a.credits_pending)
+    put_u128(mut out, at + 64, a.credits_posted)
+    let f = a.flags
+    out.put_u16_le(at + 118, bit(f.linked, 1) | bit(f.debits_must_not_exceed_credits, 2) | bit(f.credits_must_not_exceed_debits, 4) | bit(f.closed, 32))
+}
+
+pub fn load_account(d: [u8], at: u64) -> Account {
+    let f = std.bytes.load_u16_le(d, at + 118)
+    Account {
+        id: load_u128(d, at)
+        debits_pending: load_u128(d, at + 16)
+        debits_posted: load_u128(d, at + 32)
+        credits_pending: load_u128(d, at + 48)
+        credits_posted: load_u128(d, at + 64)
+        user_data_128: load_u128(d, at + 80)
+        user_data_64: std.bytes.load_u64_le(d, at + 96)
+        user_data_32: std.bytes.load_u32_le(d, at + 104)
+        ledger: std.bytes.load_u32_le(d, at + 112)
+        code: std.bytes.load_u16_le(d, at + 116)
+        flags: AccountFlags {
+            linked: f & 1 != 0
+            debits_must_not_exceed_credits: f & 2 != 0
+            credits_must_not_exceed_debits: f & 4 != 0
+            closed: f & 32 != 0
+        }
+        timestamp: std.bytes.load_u64_le(d, at + 120)
+    }
+}
+
+/// Writes a transfer at `at`, where `out` already has room for it.
+pub fn put_transfer(mut out: std.bytes.Bytes, at: u64, t: Transfer) {
+    put_u128(mut out, at, t.id)
+    put_u128(mut out, at + 16, t.debit_account_id)
+    put_u128(mut out, at + 32, t.credit_account_id)
+    put_u128(mut out, at + 48, t.amount)
+    put_u128(mut out, at + 64, t.pending_id)
+    put_u128(mut out, at + 80, t.user_data_128)
+    out.put_u64_le(at + 96, t.user_data_64)
+    out.put_u32_le(at + 104, t.user_data_32)
+    out.put_u32_le(at + 108, t.timeout)
+    out.put_u32_le(at + 112, t.ledger)
+    out.put_u16_le(at + 116, t.code)
+    let f = t.flags
+    let low = bit(f.linked, 1) | bit(f.pending, 2) | bit(f.post_pending, 4) | bit(f.void_pending, 8)
+    let high = bit(f.balancing_debit, 16) | bit(f.balancing_credit, 32) | bit(f.closing_debit, 64) | bit(f.closing_credit, 128)
+    out.put_u16_le(at + 118, low | high)
+    out.put_u64_le(at + 120, t.timestamp)
+}
+
+pub fn load_transfer(d: [u8], at: u64) -> Transfer {
+    let f = std.bytes.load_u16_le(d, at + 118)
+    Transfer {
+        id: load_u128(d, at)
+        debit_account_id: load_u128(d, at + 16)
+        credit_account_id: load_u128(d, at + 32)
+        amount: load_u128(d, at + 48)
+        pending_id: load_u128(d, at + 64)
+        user_data_128: load_u128(d, at + 80)
+        user_data_64: std.bytes.load_u64_le(d, at + 96)
+        user_data_32: std.bytes.load_u32_le(d, at + 104)
+        timeout: std.bytes.load_u32_le(d, at + 108)
+        ledger: std.bytes.load_u32_le(d, at + 112)
+        code: std.bytes.load_u16_le(d, at + 116)
+        flags: TransferFlags {
+            linked: f & 1 != 0
+            pending: f & 2 != 0
+            post_pending: f & 4 != 0
+            void_pending: f & 8 != 0
+            balancing_debit: f & 16 != 0
+            balancing_credit: f & 32 != 0
+            closing_debit: f & 64 != 0
+            closing_credit: f & 128 != 0
+        }
+        timestamp: std.bytes.load_u64_le(d, at + 120)
+    }
+}
