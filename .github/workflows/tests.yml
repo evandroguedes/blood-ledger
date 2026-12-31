@@ -33,5 +33,5 @@ jobs:
           blood test net/replica_tests.blood --seeds ${{ github.run_number }}0000:30
       - name: Test real servers, a real cluster and the documentation
         run: |
-          blood build blood_ledger.main -o blood-ledger
+          blood build tiger_blood.main -o tiger-blood
           cd clients/node && node --test

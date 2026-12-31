@@ -24,9 +24,9 @@
 Build it for the machine it will run on, with Blood 0.0.28 and Clang 16 or newer:
 
 ```sh
-blood build blood_ledger.main --release -o blood-ledger
-sudo install blood-ledger /usr/local/bin/
-blood-ledger serve /var/lib/blood-ledger/main
+blood build tiger_blood.main --release -o tiger-blood
+sudo install tiger-blood /usr/local/bin/
+tiger-blood serve /var/lib/tiger-blood/main
 ```
 
 | Option | Default | |
@@ -37,20 +37,20 @@ blood-ledger serve /var/lib/blood-ledger/main
 
 The directory is created if it doesn't exist. Only one program can have a ledger open; a second one is refused.
 
-To run it as a service, make a user for it with `sudo useradd --system blood-ledger`, and save this as
-`/etc/systemd/system/blood-ledger.service`:
+To run it as a service, make a user for it with `sudo useradd --system tiger-blood`, and save this as
+`/etc/systemd/system/tiger-blood.service`:
 
 ```ini
 [Unit]
-Description=blood-ledger
+Description=tiger-blood
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/blood-ledger serve /var/lib/blood-ledger/main
+ExecStart=/usr/local/bin/tiger-blood serve /var/lib/tiger-blood/main
 Restart=always
 RestartSec=1
-User=blood-ledger
-StateDirectory=blood-ledger
+User=tiger-blood
+StateDirectory=tiger-blood
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -60,7 +60,7 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-Then `sudo systemctl enable --now blood-ledger` starts it, now and after every boot.
+Then `sudo systemctl enable --now tiger-blood` starts it, now and after every boot.
 
 `systemctl stop` and Ctrl-C make it finish what it has received, take a checkpoint and exit. Killing it is safe too: it
 only takes a little longer to start. Clients connect again by themselves and repeat what was not answered.
@@ -82,14 +82,14 @@ more.
 On each machine, once, with its own number from 0:
 
 ```sh
-blood-ledger format /var/lib/blood-ledger/main --replica 0 --replicas 3
+tiger-blood format /var/lib/tiger-blood/main --replica 0 --replicas 3
 ```
 
 Then start each with the addresses of all of them, in the order of their numbers. The line is the same on every
 machine:
 
 ```sh
-blood-ledger serve /var/lib/blood-ledger/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171
+tiger-blood serve /var/lib/tiger-blood/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171
 ```
 
 | Option | Default | |
@@ -102,7 +102,7 @@ blood-ledger serve /var/lib/blood-ledger/main --cluster 10.0.0.1:7171,10.0.0.2:7
 Programs and commands take all the addresses, with commas in between, and find the leader themselves:
 
 ```sh
-blood-ledger status 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171
+tiger-blood status 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171
 ```
 
 ```text
@@ -155,11 +155,11 @@ newcomer, with `replace`:
 
 ```sh
 # On the new machine, for the place of server 2. Either with nothing:
-blood-ledger replace /var/lib/blood-ledger/main --replica 2 --replicas 3
+tiger-blood replace /var/lib/tiger-blood/main --replica 2 --replicas 3
 # or, for a large ledger, with a copy of another server's directory, made while that server was stopped:
-blood-ledger replace /var/lib/blood-ledger/main --replica 2
+tiger-blood replace /var/lib/tiger-blood/main --replica 2
 
-blood-ledger serve /var/lib/blood-ledger/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.9:7171
+tiger-blood serve /var/lib/tiger-blood/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.9:7171
 ```
 
 If the new machine has another address, start the other servers again with the new `--cluster` line, one after the
@@ -181,8 +181,8 @@ what was confirmed. What the lost servers confirmed between them last may be gon
 new cluster from the survivor. Stop everything, copy the surviving directory to every machine, and on each:
 
 ```sh
-rm /var/lib/blood-ledger/main/replica
-blood-ledger format /var/lib/blood-ledger/main --replica 0 --replicas 3     # its own number
+rm /var/lib/tiger-blood/main/replica
+tiger-blood format /var/lib/tiger-blood/main --replica 0 --replicas 3     # its own number
 ```
 
 Then compare with your own records, and send again what is missing: with the same ids, transfers that are there answer
@@ -226,7 +226,7 @@ accounts active in the same few minutes should fit: 1 GiB holds about 7 million.
 
 **Speed** depends most on the ids. With ids that grow over time, as `new_id()` makes them, a ledger stays fast as it
 grows. With random ids, such as UUIDs of version 4, every batch has to search all earlier ids, so it slows down as it
-grows. `blood-ledger bench new-directory --random-ids` measures how much. The [README](../README.md#speed) has numbers
+grows. `tiger-blood bench new-directory --random-ids` measures how much. The [README](../README.md#speed) has numbers
 for ids that grow.
 
 **Disk:** about 190 bytes per transfer and 165 per account, and up to 1 GB more for the log, checkpoints and merges.
@@ -248,13 +248,13 @@ Any of these gives a good copy:
 
 Copying the files while the server runs does **not** work: they change during the copy and won't fit together.
 
-Check each backup, on the copy: `blood-ledger audit /backup/main`. To restore, stop the server, put the copy in place of
+Check each backup, on the copy: `tiger-blood audit /backup/main`. To restore, stop the server, put the copy in place of
 the directory, and start it again. Transfers made after the backup are gone, so repeat them from your own records: with
 the same ids, those that are there answer `Exists`.
 
 ## Watching it
 
-`blood-ledger status 127.0.0.1:7171` asks the server for its totals and exits with an error when there is no answer, so
+`tiger-blood status 127.0.0.1:7171` asks the server for its totals and exits with an error when there is no answer, so
 it works as a health check:
 
 ```text
@@ -277,12 +277,12 @@ Programs get the same numbers with `stats()`. Worth an alarm:
 - **Refused** grows: requests that make no sense, or a disk that fails. The server's output says which.
 - **The disk** is 80% full.
 
-Messages go to standard error, which systemd keeps for `journalctl -u blood-ledger`.
+Messages go to standard error, which systemd keeps for `journalctl -u tiger-blood`.
 
 ## Checking a ledger
 
 ```sh
-blood-ledger audit /var/lib/blood-ledger/main
+tiger-blood audit /var/lib/tiger-blood/main
 ```
 
 reads everything, and checks that every page is undamaged, every balance is the sum of its transfers, every account's
@@ -295,6 +295,20 @@ Stop the server, replace the program, start it. Take a backup first.
 
 The files carry a version number. A program that finds another version refuses to open the ledger and leaves it as it
 is. This is version 2. Ledgers of version 1 were single files, which this program can't read.
+
+### Coming from blood-ledger
+
+tiger-blood was called blood-ledger until 2026-12-31. The files on disk and the protocol are the same, so ledgers open
+as they are, and old and new clients and servers understand each other. These names changed:
+
+| | Before | Now |
+|---|---|---|
+| Program | `blood-ledger` | `tiger-blood` |
+| What to build | `blood_ledger.main` | `tiger_blood.main` |
+| Node.js package | `blood-ledger-client` | `tiger-blood-client` |
+
+A service that already runs can keep its user, its directory and its own name: only the program in `ExecStart` has to
+change. The library packages, `ledger` and `ledger_net`, and the repository's address keep their names.
 
 ## When something is wrong
 

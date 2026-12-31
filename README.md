@@ -1,4 +1,4 @@
-# blood-ledger
+# tiger-blood
 
 A double-entry ledger written in [Blood](https://github.com/anomalyco/blood), based on
 [TigerBeetle](https://github.com/tigerbeetle/tigerbeetle). It records money moving between accounts, and never loses or
@@ -14,17 +14,20 @@ repeats a movement it has confirmed.
 > **Not for real money yet.** Blood is pre-alpha, and this ledger is new. It is built and tested to be ready when Blood
 > is. Until then, see [what to keep in mind](docs/operations.md#before-you-use-it-for-real-money).
 
+This project was called blood-ledger until 2026-12-31, and its repository keeps that address. If you used it before,
+[what the new name changes](docs/operations.md#coming-from-blood-ledger) is short, and your ledgers open as they are.
+
 ## Try it
 
 Install Blood 0.0.28 and Clang 16 or newer ([instructions](https://github.com/anomalyco/blood#get-started)), then:
 
 ```sh
-blood build blood_ledger.main --release -o blood-ledger
+blood build tiger_blood.main --release -o tiger-blood
 
-./blood-ledger account bank 1                      # the bank's cash
-./blood-ledger account bank 2 --no-overdraft       # a customer
-./blood-ledger transfer bank 100 --debit 1 --credit 2 --amount 5000
-./blood-ledger accounts bank
+./tiger-blood account bank 1                      # the bank's cash
+./tiger-blood account bank 2 --no-overdraft       # a customer
+./tiger-blood transfer bank 100 --debit 1 --credit 2 --amount 5000
+./tiger-blood accounts bank
 ```
 
 ```text
@@ -41,13 +44,13 @@ ACCOUNT  LEDGER  CODE  DEBITS  CREDITS  PENDING DEBITS  PENDING CREDITS
 Start a server:
 
 ```sh
-./blood-ledger serve bank          # listens on 127.0.0.1:7171
+./tiger-blood serve bank          # listens on 127.0.0.1:7171
 ```
 
 Any number of programs can use it at the same time. This one is for [Node.js](clients/node/README.md):
 
 ```js
-import { Client, id } from 'blood-ledger-client'
+import { Client, id } from 'tiger-blood-client'
 const client = new Client('127.0.0.1:7171')
 
 // Ledger 840 is US dollars, in cents. Alice cannot spend more than she has.
@@ -65,7 +68,7 @@ console.log(results.map((result) => result.status)) // [ 'Created', 'ExceedsCred
 ```
 
 The commands above also work on a running server: write its address where the directory goes, as in
-`./blood-ledger accounts 127.0.0.1:7171`.
+`./tiger-blood accounts 127.0.0.1:7171`.
 
 A Blood program can do without the server and open the directory itself. The calls are the same either way: replace
 `ledger.open` by `ledger_net.connect("127.0.0.1:7171")` to use a server.
@@ -91,11 +94,11 @@ One server is one machine and one disk. Three servers that keep the same ledger 
 To try it on one machine:
 
 ```sh
-for i in 0 1 2; do ./blood-ledger format bank-$i --replica $i --replicas 3; done
-for i in 0 1 2; do ./blood-ledger serve bank-$i --cluster 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173 & done
+for i in 0 1 2; do ./tiger-blood format bank-$i --replica $i --replicas 3; done
+for i in 0 1 2; do ./tiger-blood serve bank-$i --cluster 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173 & done
 
-./blood-ledger account 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173 1
-./blood-ledger status 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173
+./tiger-blood account 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173 1
+./tiger-blood status 127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173
 ```
 
 ```text
@@ -159,7 +162,7 @@ On three machines each server has its own, and every batch adds one trip over th
 leader is killed, a cluster confirms transfers again 1.1 to 1.9 seconds later, with the default settings.
 
 This machine's disk syncs in about 0.1 ms. On a slower disk, small batches take longer. Try yours with
-`./blood-ledger bench new-directory`.
+`./tiger-blood bench new-directory`.
 
 [Compared with TigerBeetle](docs/benchmark-tigerbeetle.md) has both on one machine, and what is not equal between them.
 
@@ -180,7 +183,7 @@ server batches them for you.
 
 ```sh
 blood test                              # everything on simulated disks and networks
-blood build blood_ledger.main -o blood-ledger && (cd clients/node && node --test)    # real servers, killed again and again
+blood build tiger_blood.main -o tiger-blood && (cd clients/node && node --test)    # real servers, killed again and again
 ```
 
 They cut the power at every single write, fill the disk, flip bits, drop connections, and compare the results with a

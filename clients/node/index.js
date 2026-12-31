@@ -1,4 +1,4 @@
-// Client for a blood-ledger server. The protocol is described in docs/protocol.md.
+// Client for a tiger-blood server. The protocol is described in docs/protocol.md.
 import net from 'node:net'
 import { randomBytes } from 'node:crypto'
 import { crc32 } from 'node:zlib'
