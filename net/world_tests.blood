@@ -52,6 +52,14 @@ priv struct Waiting {
     wish: bool = false
 }
 
+/// What a client was told about a batch, until it is compared with the book.
+priv struct Promise {
+    /// The number of its frame.
+    sequence: u64
+    batch: Batch
+    verdicts: Vec<Verdict>
+}
+
 /// A read that a leader was asked for and has not answered.
 @derive(Copy)
 priv struct Read {
@@ -117,6 +125,7 @@ priv linear struct World {
     has_accounts: bool
     flights: Vec<Waiting>
     again: Vec<Batch>
+    promises: Vec<Promise>
     confirmed: Vec<u64>
     reads: Vec<Read>
     answered: u64
@@ -181,6 +190,7 @@ priv fn world_new(count: u64, seed: u64, keep_mib: u64, events: u64 = 262_144) -
         has_accounts: false
         flights: []
         again: [Batch { first: 0, count: 0 }]
+        promises: []
         confirmed: []
         reads: []
         answered: 0
@@ -459,6 +469,7 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
         w.leaders[r.term()] = id
     }
     w.read_log(mut r)?
+    w.keep_promises()
     for note in r.take_notes() {
         w.say(id, note)
         assert !note.contains("belong")
@@ -487,12 +498,8 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
                     w.has_accounts = true
                 }
                 .Transfers { results } => {
-                    assert w.verdicts[sequence] == results.map({ result => verdict_of(result.status) })
-                    for n in 0..batch.count {
-                        // One that was there may have been part of a chain that was then undone.
-                        let id = small(w.transfer(batch.first + n).id)
-                        if results[n].status == .Created || (results[n].status == .Exists && book_row(w.book, id) != NOBODY) { w.confirmed.push(id) }
-                    }
+                    w.promises.push(Promise { sequence, batch, verdicts: results.map({ result => verdict_of(result.status) }) })
+                    w.keep_promises()
                 }
                 .Other => assert false
             }
@@ -534,6 +541,26 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
             w.answered += 1
         }
         let _ = w.reads.swap_remove(k) catch { std.NotFound {} => return }
+    }
+}
+
+/// Compares what clients were told with the book. That may have to wait: a server that finds so
+/// much damage that it throws its ledger away can still tell what the cluster has agreed on just before.
+priv fn World.keep_promises(mut w: World) needs { std.test.Asserts } {
+    let k: u64 = 0
+    while k < w.promises.len() {
+        if w.promises[k].sequence >= w.entered {
+            k += 1
+            continue
+        }
+        let promise = w.promises.swap_remove(k) catch { std.NotFound {} => return }
+        assert w.verdicts[promise.sequence] == promise.verdicts
+        for n in 0..promise.batch.count {
+            // One that was there may have been part of a chain that was then undone.
+            let id = small(w.transfer(promise.batch.first + n).id)
+            let verdict = promise.verdicts[n]
+            if verdict == .Made || (verdict == .There && book_row(w.book, id) != NOBODY) { w.confirmed.push(id) }
+        }
     }
 }
 
@@ -673,7 +700,9 @@ priv fn World.strike(mut w: World, a: u64) needs { std.sys.Fs, Machines } fails 
 
 /// Something goes wrong, or right again.
 priv fn World.disturb(mut w: World) needs { std.sys.Fs, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError } {
+    // What happens to the leader, or to one that still believes that it leads, matters most.
     let a = roll(mut w.dice, w.count)
+    for k in 0..w.ids.len() { if w.live.view_linear()[k].role() == .Leader && roll(mut w.dice, 3) == 0 { a = w.ids[k] } }
     let b = (a + 1 + roll(mut w.dice, w.count - 1)) % w.count
     if roll(mut w.dice, 3) == 0 { return w.strike(a)? }
     match roll(mut w.dice, if w.changes { 20 } else if w.events < 1000 { 17 } else { 14 }) {
@@ -700,7 +729,11 @@ priv fn World.disturb(mut w: World) needs { std.sys.Fs, Machines, std.test.Asser
             w.frozen = Vec.filled(SLOTS, false)
             for id in 0..w.count { w.repair(id) }
         }
-        10 => w.frozen[a] = true
+        10 => {
+            w.frozen[a] = true
+            // It may be replaced meanwhile without hearing of it.
+            if roll(mut w.dice, 2) == 0 { for other in 0..w.count { w.cut[other * SLOTS + a] = true } }
+        }
         11 => {
             let losses: [u64; 5] = [0, 0, 5, 25, 60]
             w.loss = losses[roll(mut w.dice, 5)]
@@ -822,6 +855,7 @@ priv fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, Machines, 
 
 /// Every server must hold what the book has, with all that was confirmed, and it must be sound.
 priv fn World.check(mut w: World) needs { std.sys.Fs, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError } {
+    assert w.promises.len() == 0
     for id in w.confirmed { assert book_row(w.book, id) != NOBODY }
     let ids = w.book.transfers.map { t => ledger.u128(t.id) }
     for id in 0..w.count {
