@@ -230,7 +230,7 @@ priv fn sort_step(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { 
 /// The same for tags, of which there may be many more. Marks are hashes, so their first bits divide
 /// them into parts of about the same size. First each step deals some tags into the parts, then
 /// each sorts one part. Every part comes after the one before it, so there is nothing to merge.
-priv fn sort_tags(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn sort_tags(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { std.sys.IoError } {
     let total = s.tags.frozen.entries.len()
     let bits: u64 = 1
     while total >> bits > SORT_ENTRIES / 2 { bits += 1 }

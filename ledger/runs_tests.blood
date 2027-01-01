@@ -121,12 +121,59 @@ test "a damaged page of a run is reported with its place" {
 
 test "the table of new ids survives growth and removal of the last one" {
     let r = recent_new()
-    for i in 0..5000u64 {
-        recent_add(mut r, test_key(i), i)
-    }
+    // Downwards, because ids that go up are not put in the table.
+    for i in 0..5000u64 { recent_add(mut r, test_key(4999 - i), 4999 - i) }
     for i in 0..5000u64 { assert recent_find(r, test_key(i)) == i }
     for _ in 0..2000u64 { recent_remove_last(mut r) }
-    for i in 0..5000u64 { assert recent_find(r, test_key(i)) == (if i < 3000 { i } else { NOT_FOUND }) }
+    for i in 0..5000u64 { assert recent_find(r, test_key(i)) == (if i >= 2000 { i } else { NOT_FOUND }) }
     recent_clear(mut r)
     assert recent_find(r, test_key(1)) == NOT_FOUND
+}
+
+test "the newest ids are found whatever order they came in" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let r = recent_new()
+    let all: Vec<u64> = []
+    let top: u64 = 1
+    for round in 0..40u64 {
+        // Mostly growing ids, sometimes one that fits in between, and sometimes a few taken back.
+        for _ in 0..random.below(200) {
+            top += 2 + random.below(3) * 2
+            let n = if random.below(50) == 0 { random.below(top) | 1 } else { top & ~1 }
+            if all.contains(n) { continue }
+            recent_add(mut r, test_key(n), n)
+            all.push(n)
+        }
+        for _ in 0..std.num.min(random.below(20), all.len()) {
+            recent_remove_last(mut r)
+            let _ = all.pop() ?? 0
+        }
+        if random.below(3) == 0 { recent_expect(mut r, [test_key(random.below(top + 10))]) }
+        for n in all { assert recent_find(r, test_key(n)) == n }
+        for _ in 0..100u64 {
+            let n = random.below(top + 10)
+            assert recent_find(r, test_key(n)) == (if all.contains(n) { n } else { NOT_FOUND })
+        }
+        if round == 20 {
+            recent_clear(mut r)
+            all.clear()
+            assert recent_find(r, test_key(top)) == NOT_FOUND
+        }
+    }
+}
+
+test "tags are sorted by mark and row, also when marks are nearly the same" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    for bits in 1..8u64 {
+        let first = random.below(1u64 << bits) << (64 - bits)
+        let tags: Vec<Tag> = []
+        for row in 0..random.below(3000) + 1 {
+            // Many share a mark, and some marks differ only in their last bits.
+            let mark = if random.below(2) == 0 { random.below(4) } else { random.below(20) << 40 }
+            tags.push(Tag { mark: first | mark, row })
+        }
+        let want = tags.map({ tag => Entry { key: Key { hi: tag.mark, lo: tag.row }, value: 0 } })
+        want.sort_unstable()
+        assert sorted_tags(tags, bits) == want
+    }
 }
