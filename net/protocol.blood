@@ -31,6 +31,10 @@ pub enum Operation {
     PendingStatuses
     ListAccounts
     Stats
+    /// Lists the servers of the cluster, adds one, and removes one.
+    Servers
+    AddServer
+    RemoveServer
 }
 
 /// Whether the server did what a request asked.
@@ -52,13 +56,15 @@ pub enum Status {
     /// This server of a cluster is not the one that leads it now. The body is the address of the
     /// one that does, as text, or empty when this server does not know. Nothing was changed.
     NotLeader
+    /// The servers cannot change like that: see `Change.Refused`.
+    NotPossible
     /// A status of a newer server.
     Unknown
 }
 
 // Numbers on the wire. New ones go at the end and old ones never change.
-priv const OPERATIONS: [Operation; 8] = [.CreateAccounts, .CreateTransfers, .LookupAccounts, .LookupTransfers, .AccountTransfers, .PendingStatuses, .ListAccounts, .Stats]
-priv const STATUSES: [Status; 8] = [.Ok, .BadFrame, .BadRequest, .TooManyClients, .Full, .DiskFailed, .Damaged, .NotLeader]
+priv const OPERATIONS: [Operation; 11] = [.CreateAccounts, .CreateTransfers, .LookupAccounts, .LookupTransfers, .AccountTransfers, .PendingStatuses, .ListAccounts, .Stats, .Servers, .AddServer, .RemoveServer]
+priv const STATUSES: [Status; 9] = [.Ok, .BadFrame, .BadRequest, .TooManyClients, .Full, .DiskFailed, .Damaged, .NotLeader, .NotPossible]
 
 // What the servers of a cluster say to each other. docs/protocol.md has the bodies.
 priv const HELLO: u16 = 20

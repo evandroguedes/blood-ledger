@@ -1,11 +1,13 @@
 // For the tests: a real server on a directory of its own.
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createServer } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { Client } from './index.js'
 
+const run = promisify(execFile)
 export const PROGRAM = process.env.TIGER_BLOOD ?? new URL('../../tiger-blood', import.meta.url).pathname
 
 /** Starts a server on `directory` and answers once it listens. */
@@ -44,11 +46,14 @@ export async function serveCluster(directory, count = 3, options = []) {
   const addresses = ports.map((port) => `127.0.0.1:${port}`)
   const running = new Array(count).fill(null)
   const said = new Array(count).fill('')
+  const directories = running.map((_, i) => join(directory, `server-${i}`))
   for (let i = 0; i < count; i++) {
     execFileSync(PROGRAM, ['format', join(directory, `server-${i}`), '--replica', String(i), '--replicas', String(count)])
   }
+  // A server that was added later knows the others from the cluster itself.
   const start = async (i) => {
-    const server = spawn(PROGRAM, ['serve', join(directory, `server-${i}`), '--cluster', addresses.join(','), '--cache', '128', '--election-timeout', '300', ...options], { stdio: ['ignore', 'ignore', 'pipe'] })
+    const others = i < count ? ['--cluster', addresses.slice(0, count).join(',')] : []
+    const server = spawn(PROGRAM, ['serve', join(directory, `server-${i}`), ...others, '--cache', '128', '--election-timeout', '300', ...options], { stdio: ['ignore', 'ignore', 'pipe'] })
     const gone = new Promise((resolve) => server.on('exit', (code, signal) => resolve(signal ?? code)))
     running[i] = { stop: (signal) => (server.kill(signal), gone) }
     let here = ''
@@ -66,8 +71,20 @@ export async function serveCluster(directory, count = 3, options = []) {
     running[i] = null
     return server?.stop(signal)
   }
+  /** Adds a server to the running cluster, and starts it. */
+  const add = async (known = addresses) => {
+    const i = addresses.length
+    addresses.push(`127.0.0.1:${await freePort()}`)
+    directories.push(join(directory, `server-${i}`))
+    running.push(null)
+    said.push('')
+    const out = await run(PROGRAM, ['join', directories[i], '--cluster', known.join(','), '--address', addresses[i]])
+    if (!out.stdout.includes(`is now server ${i} of the cluster`)) throw new Error(out.stdout)
+    await start(i)
+    return i
+  }
   await Promise.all(running.map((_, i) => start(i)))
-  return { addresses, start, stop, said, directories: running.map((_, i) => join(directory, `server-${i}`)) }
+  return { addresses, start, stop, add, said, directories }
 }
 
 export async function withCluster(run, count = 3, options = []) {

@@ -22,7 +22,8 @@ pub struct ServerOptions {
     pub max_clients: u64 = 128
     /// For a server of a cluster: the addresses of all its servers, in the order of their numbers,
     /// its own among them. The ledger's directory says which number this one is. Empty for a
-    /// ledger on its own.
+    /// ledger on its own. Once servers were added or removed, the cluster's own list counts
+    /// instead.
     pub cluster: Vec<std.sys.SocketAddr> = []
     /// How long the cluster does without a leader before it elects another one, at least. Give
     /// every server the same.
@@ -98,12 +99,18 @@ priv struct Part {
 priv struct Flight {
     operation: Operation
     parts: Vec<Part>
+    /// The server that a change of the servers is about.
+    server: u64 = NOBODY
 }
 
 /// The way to another server of the cluster.
 @derive(Copy)
 priv struct Link {
-    address: std.sys.SocketAddr
+    /// `.None` as long as only the other side knows it.
+    address: Option<std.sys.SocketAddr>
+    /// Whether that server belongs to the cluster, and until when to keep in touch if it does not.
+    seated: bool
+    until: u64
     /// Whether there is a connection to it, or one in the making.
     busy: bool
     /// When to try again.
@@ -122,8 +129,10 @@ priv struct Totals {
 
 pub linear struct Server {
     priv replica: Replica
-    /// One per server of the cluster. Empty for a ledger on its own.
+    /// One per number that a server of the cluster has or had. Empty for a ledger on its own.
     priv links: Vec<Link>
+    /// The `Roster.version` that the links are right for.
+    priv version: u64
     priv election_ns: u64
     priv flight: Option<Flight>
     priv poll: std.sys.Poller
@@ -150,10 +159,11 @@ pub fn start(move db: ledger.Db, options: ServerOptions = .{}) -> Server
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, std.sys.IoError }
 {
     let now = std.sys.Clock.now()
-    let replica = Replica.start(move db, ReplicaOptions { election_ms: options.election_ms, seed: now }, now)?
+    let replica = Replica.start(move db, ReplicaOptions { election_ms: options.election_ms, seed: now }, now, options.cluster.map { address => address.text() })?
     errdefer ledger.abandon(replica.stop())
     // The directory and the addresses must tell of the same cluster.
-    if replica.count() != std.num.max<u64>(options.cluster.len(), 1) { fail ledger.Error.Replica }
+    let first = replica.roster().version == 0
+    if (!replica.is_clustered() && options.cluster.len() > 0) || (replica.is_clustered() && first && replica.count() != options.cluster.len()) { fail ledger.Error.Replica }
     let listener = std.sys.Net.listen(options.listen, std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -162,7 +172,8 @@ pub fn start(move db: ledger.Db, options: ServerOptions = .{}) -> Server
     std.sys.Poll.register_fd(mut poll, listener.borrow(), token(LISTENER), std.sys.Interest.of(.Readable))?
     Server {
         replica: move replica
-        links: options.cluster.map { address => Link { address, busy: false, retry_at: 0 } }
+        links: []
+        version: NOBODY
         election_ns: std.num.max<u64>(options.election_ms, 1) * 1_000_000
         flight: .None
         poll
@@ -191,6 +202,7 @@ pub fn serve(move db: ledger.Db, options: ServerOptions = .{})
     let accounts = db.account_count()
     let transfers = db.transfer_count()
     let s = start(move db, options)?
+    follow_roster(mut s)
     {
         errdefer ledger.abandon(s.stop())
         let signals = std.sys.Signals.open([.Int, .Term])?
@@ -202,7 +214,7 @@ pub fn serve(move db: ledger.Db, options: ServerOptions = .{})
             .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, s.port()?)
             .V6 { ip, scope_id, .. } => std.sys.SocketAddr.v6_scoped(ip, s.port()?, scope_id)
         }
-        let role = if s.links.len() == 0 { "" } else { " as server ${s.replica.index()} of ${s.links.len()}" }
+        let role = if s.replica.is_clustered() { " as server ${s.replica.index()} of ${s.replica.count()}" } else { "" }
         std.sys.Stdio.eprintln("listening on ${address.text()}$role with $accounts accounts and $transfers transfers")
         while !s.stopping { s.turn(REST)? }
         std.sys.Stdio.eprintln("stopping")
@@ -234,7 +246,7 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ledger.Error, std.sys.IoError }
 {
     // A replica has to look at the clock often enough to keep its cluster together.
-    let pause = if s.links.len() == 0 { wait_ns } else { std.num.min(wait_ns, s.election_ns / 20) }
+    let pause = if !s.replica.is_clustered() { wait_ns } else { std.num.min(wait_ns, s.election_ns / 20) }
     let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(if s.work_left { 0 } else { pause }))?
     let start = std.sys.Clock.now()
     if s.ready.len() == 0 {
@@ -263,9 +275,11 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
             }
         }
     }
+    follow_roster(mut s)
     hear_servers(mut s)?
     s.replica.tick(start)?
     run_requests(mut s)?
+    follow_roster(mut s)
     dial(mut s, start)?
     pass_on(mut s)
     for i in 0..s.conns.len() {
@@ -450,12 +464,42 @@ priv fn Server.say_goodbye(mut s: Server)
 
 // --- The other servers of the cluster ---
 
+/// Brings the links up to date with the cluster's list of servers.
+priv fn follow_roster(mut s: Server) {
+    if !s.replica.is_clustered() || !s.replica.has_changed(s.version) { return }
+    let roster = s.replica.roster()
+    s.version = roster.version
+    make_links(mut s, roster.next)
+    for i in 0..s.links.len() {
+        let seat = roster.seat(i)
+        s.links[i].seated = seat is .Some(_)
+        // A server that was removed keeps its address here, to be told.
+        if seat is .Some(seat) { s.links[i].address = (try std.sys.SocketAddr.parse(seat.address)).ok() }
+    }
+}
+
+priv fn make_links(mut s: Server, count: u64) {
+    while s.links.len() < count { s.links.push(Link { address: .None, seated: false, until: 0, busy: false, retry_at: 0 }) }
+}
+
+/// For how long to keep in touch with a server that is not of this cluster, after the last word
+/// for it.
+priv const COURTESY: u64 = 5_000_000_000
+
 /// Connects to the servers that this one has no connection to.
 priv fn dial(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     for i in 0..s.links.len() {
-        if i == s.replica.index() || s.links[i].busy || now < s.links[i].retry_at { continue }
+        if i == s.replica.index() { continue }
+        if !s.links[i].seated && now >= s.links[i].until {
+            if s.links[i].busy {
+                for conn in mut s.conns { if conn.dialed && conn.peer == i { conn.gone = true } }
+            }
+            continue
+        }
+        if s.links[i].busy || now < s.links[i].retry_at { continue }
+        let .Some(address) = s.links[i].address else { continue }
         s.links[i].retry_at = now + s.election_ns / 4
-        let started = std.sys.Net.connect_start(s.links[i].address) catch { std.sys.IoError { .. } => continue }
+        let started = std.sys.Net.connect_start(address) catch { std.sys.IoError { .. } => continue }
         match move started {
             .Connected { fd } => add_link(mut s, i, move fd, false, now)?
             .InProgress { fd } => add_link(mut s, i, move fd, true, now)?
@@ -496,9 +540,25 @@ priv fn finish_dial(mut conn: Conn, fd: std.os.Fd, replica: Replica) needs { std
     push_hello(mut conn.outbox, replica)
 }
 
-/// The first thing a server says on a connection to another: which cluster, who, and of how many.
+/// The first thing a server says on a connection to another: which cluster, who, of how many as
+/// long as that has not changed, and where it listens, in case the other has yet to hear of it.
 priv fn push_hello(mut out: std.bytes.Bytes, replica: Replica) {
-    push_message(mut out, HELLO, [replica.cluster(), replica.index(), replica.count()], [])
+    let roster = replica.roster()
+    let address = match roster.seat(replica.index()) {
+        .Some(seat) => seat.address.clone()
+        .None => ""
+    }
+    push_message(mut out, HELLO, [replica.cluster(), replica.index(), if roster.version == 0 { replica.count() } else { 0 }], std.bytes.of_str(address))
+}
+
+/// Whether the first message on a connection comes from a server that this one talks to.
+priv fn is_hello(s: Server, body: [u8]) -> bool {
+    if !s.replica.is_clustered() || body.len() < 24 || body.len() > 24 + MAX_ADDRESS { return false }
+    let id = std.bytes.load_u64_le(body, 8)
+    let count = std.bytes.load_u64_le(body, 16)
+    if std.bytes.load_u64_le(body, 0) != s.replica.cluster() || id >= MAX_NUMBER || id == s.replica.index() { return false }
+    // Two that were made for clusters of different sizes do not belong together.
+    count == 0 || s.replica.roster().version != 0 || count == s.replica.count()
 }
 
 /// Hands the replica what the other servers sent.
@@ -511,16 +571,18 @@ priv fn hear_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.S
             if s.conns[i].peer == NOBODY {
                 // Whoever starts with anything else is a client.
                 if header.number != HELLO { break }
-                let fits = s.links.len() > 0 && body.len() == 24 && std.bytes.load_u64_le(body, 0) == s.replica.cluster()
-                    && std.bytes.load_u64_le(body, 8) < s.replica.count() && std.bytes.load_u64_le(body, 8) != s.replica.index()
-                    && std.bytes.load_u64_le(body, 16) == s.replica.count()
-                if !fits {
+                if !is_hello(s, body) {
                     std.sys.Stdio.eprintln("turned away a server that is not of this cluster")
                     refuse(mut s.conns[i], HELLO, header.id, .BadRequest)
                     s.conns[i].leaving = true
                     break
                 }
                 let peer = std.bytes.load_u64_le(body, 8)
+                make_links(mut s, peer + 1)
+                if !s.links[peer].seated {
+                    let text = std.text.from_utf8_lossy(body[24..])
+                    if (try std.sys.SocketAddr.parse(text)) is .Ok(address) { s.links[peer].address = .Some(address) }
+                }
                 // A server that connects anew has started again, or is a new one in its place.
                 // What its old connection still holds is not for this cluster any more.
                 for k in 0..s.conns.len() {
@@ -538,10 +600,11 @@ priv fn hear_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.S
 }
 
 /// Puts what the replica has for the other servers on the connections to them.
-priv fn pass_on(mut s: Server) {
+priv fn pass_on(mut s: Server) needs { std.sys.Clock } {
     for to in 0..s.links.len() {
         if !s.replica.has_output(to) { continue }
         let bytes = s.replica.take_output(to)
+        if !s.links[to].seated { s.links[to].until = std.sys.Clock.now() + COURTESY }
         let way = s.conns.find_index({ conn => conn.dialed && conn.peer == to && !conn.dialing && !conn.gone })
         if way is .Some(i) && s.conns[i].outbox.len() - s.conns[i].sent < MAX_PEER_OUTBOX {
             s.conns[i].outbox.push_bytes(bytes.view_of())
@@ -552,16 +615,25 @@ priv fn pass_on(mut s: Server) {
 }
 
 /// Sends the other servers what is ready for them now, without waiting for the end of the turn.
-priv fn send_servers(mut s: Server) needs { std.sys.Net } {
+priv fn send_servers(mut s: Server) needs { std.sys.Net, std.sys.Clock } {
     pass_on(mut s)
     for i in 0..s.conns.len() {
         if s.conns[i].dialed { send(mut s.conns[i], s.sockets.view_linear()[i].fd) }
     }
 }
 
-/// The address of the server that leads the cluster, or nothing when this one does not know.
-priv fn leader_address(s: Server) -> str {
-    if s.replica.leader() < s.links.len() { s.links[s.replica.leader()].address.text() } else { "" }
+/// The address of the server that leads the cluster, or nothing when this one does not know. One
+/// that was removed names another that may know.
+priv fn leader_address(s: Server) -> str needs { std.sys.Clock } {
+    if s.replica.is_removed() {
+        let others = s.replica.roster().seats.filter({ seat => seat.id != s.replica.index() })
+        return if others.len() > 0 { others[std.sys.Clock.now() / 1000 % others.len()].address.clone() } else { "" }
+    }
+    if s.replica.leader() >= s.links.len() { return "" }
+    match s.links[s.replica.leader()].address {
+        .Some(address) => address.text()
+        .None => ""
+    }
 }
 
 // --- Requests ---
@@ -577,6 +649,7 @@ priv fn run_requests(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.N
             // Whatever stands first in line with each client: transfers together, then accounts, then reads.
             // Holds that ran out go first, so that their money is free again.
             let _ = s.replica.expire()?
+            if s.flight is .None && s.replica.can_propose() { change_servers(mut s)? }
             if s.flight is .None && s.replica.can_propose() && !propose(mut s, .CreateTransfers)? { let _ = propose(mut s, .CreateAccounts)? }
             finish_flight(mut s)
             run_reads(mut s)?
@@ -585,6 +658,46 @@ priv fn run_requests(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.N
         s.work_left = true
         continue()
     }
+}
+
+/// Starts the next change of the servers that a client asks for. One at a time, like a batch.
+priv fn change_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    for i in 0..s.conns.len() {
+        let .Some(header) = next_of_client(mut s.conns[i]) else { continue }
+        if !is_change(header) { continue }
+        let first = s.conns[i].done + HEADER
+        let body = s.conns[i].inbox.view_range(first, first + header.len)
+        let change: Change = if header.operation == .Some(.AddServer) {
+            match try std.sys.SocketAddr.parse(std.text.from_utf8_lossy(body)) {
+                .Ok(address) => s.replica.propose_join(address.text())?
+                .Err(_) => .Refused
+            }
+        } else if body.len() == 8 { s.replica.propose_leave(std.bytes.load_u64_le(body, 0))? } else { .Refused }
+        let operation = header.operation ?? .Stats
+        let flight = Flight { operation, parts: [Part { conn: s.conns[i].token, id: header.id, count: 0 }] }
+        request_done(mut s, i, header)
+        match change {
+            .Proposed { id } => {
+                flight.server = id
+                s.flight = .Some(flight)
+            }
+            .Done { id } => {
+                flight.server = id
+                answer_change(mut s, flight)
+            }
+            .Refused => answer_flight(mut s, flight, .NotPossible, std.bytes.Bytes.new())
+        }
+        return
+    }
+}
+
+priv fn is_change(header: Header) -> bool { header.operation == .Some(.AddServer) || header.operation == .Some(.RemoveServer) }
+
+/// Tells whoever asked for a change what the servers are now.
+priv fn answer_change(mut s: Server, flight: Flight) needs { std.sys.Clock } {
+    let body = std.bytes.Bytes.new()
+    push_roster(mut body, s.replica.cluster(), s.replica.roster(), flight.server)
+    answer_flight(mut s, flight, .Ok, body)
 }
 
 /// Whether the client may have more answers before it reads those it has.
@@ -717,9 +830,10 @@ priv fn propose(mut s: Server, operation: Operation) -> bool needs { std.sys.Fs,
 
 /// Answers the clients of the batch that was proposed, once the cluster has agreed on it or this
 /// server has lost the lead.
-priv fn finish_flight(mut s: Server) {
+priv fn finish_flight(mut s: Server) needs { std.sys.Clock } {
     let .Some(outcome) = s.replica.take_outcome() else { return }
     let .Some(flight) = std.mem.replace(mut s.flight, .None) else { return }
+    if flight.server != NOBODY && outcome is .Done { .. } { return answer_change(mut s, flight) }
     let results = std.bytes.Bytes.new()
     let status: Status = match outcome {
         .Lost => .NotLeader
@@ -736,7 +850,7 @@ priv fn finish_flight(mut s: Server) {
 }
 
 /// Answers everyone who sent some of the batch.
-priv fn answer_flight(mut s: Server, flight: Flight, status: Status, results: std.bytes.Bytes) {
+priv fn answer_flight(mut s: Server, flight: Flight, status: Status, results: std.bytes.Bytes) needs { std.sys.Clock } {
     let leader = if status == .NotLeader { leader_address(s) } else { "" }
     let at: u64 = 0
     for part in flight.parts {
@@ -744,7 +858,7 @@ priv fn answer_flight(mut s: Server, flight: Flight, status: Status, results: st
         // The client may have left in the meantime.
         if s.conns.find_index({ conn => conn.token == part.conn }) is .Some(i) {
             let start = begin_frame(mut s.conns[i].outbox, number_of(flight.operation), status, part.id)
-            if status == .Ok && at + size <= results.len() { s.conns[i].outbox.push_bytes(results.view_range(at, at + size)) }
+            if flight.server != NOBODY { s.conns[i].outbox.push_bytes(results.view_of()) } else if status == .Ok && at + size <= results.len() { s.conns[i].outbox.push_bytes(results.view_range(at, at + size)) }
             s.conns[i].outbox.push_str(leader)
             end_frame(mut s.conns[i].outbox, start)
         }
@@ -761,7 +875,7 @@ priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
     for pass in 0..2u64 {
         for i in 0..s.conns.len() {
             while next_of_client(mut s.conns[i]) is .Some(header) {
-                if is_create(header, .CreateTransfers) || is_create(header, .CreateAccounts) { break }
+                if is_create(header, .CreateTransfers) || is_create(header, .CreateAccounts) || is_change(header) { break }
                 if s.conns[i].done + HEADER + header.len > s.conns[i].covered {
                     if pass == 1 { break }
                     if barrier is .None { barrier = .Some(s.replica.read_barrier()?) }
@@ -788,7 +902,7 @@ priv fn run_read(mut s: Server, i: u64, header: Header) -> bool needs { std.sys.
         if answer(mut s, header, body, mut out)? { .Ok } else { .BadRequest }
     } catch {
         ledger.Error.Corrupt { file, offset } => {
-            if s.replica.count() > 1 {
+            if s.replica.is_clustered() {
                 out.truncate(start)
                 s.conns[i].outbox = move out
                 s.replica.hurt(file, offset)?
@@ -851,7 +965,7 @@ priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Byt
             let t = s.totals
             let clients = s.conns.count({ conn => conn.peer == NOBODY })
             let role: u64 = match s.replica.role() {
-                .Follower => if s.replica.is_joining() { 3 } else if !s.replica.is_sound() { 4 } else { 0 }
+                .Follower => if s.replica.is_removed() { 5 } else if !s.replica.is_voter() { 3 } else if !s.replica.is_sound() { 4 } else { 0 }
                 .Candidate => 1
                 .Leader => 2
             }
@@ -862,8 +976,12 @@ priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Byt
                 s.replica.count(), s.replica.index(), role, s.replica.leader(), s.replica.term(), s.replica.db.applied(), s.replica.lag(),
             ] { out.push_u64_le(value) }
         }
-        // Create requests of a wrong length end up here.
-        .CreateAccounts | .CreateTransfers => return false
+        .Servers => {
+            if body.len() != 0 || !s.replica.is_clustered() { return false }
+            push_roster(mut out, s.replica.cluster(), s.replica.roster(), NOBODY)
+        }
+        // Create requests of a wrong length end up here, and changes to a ledger on its own.
+        .CreateAccounts | .CreateTransfers | .AddServer | .RemoveServer => return false
     }
     true
 }

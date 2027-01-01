@@ -123,8 +123,9 @@ export interface Stats {
   /**
    * 'joining' is a server that is new or took the place of another, and has not caught up yet.
    * 'healing' is one that is getting data from the others, because its own was damaged.
+   * 'removed' is one that is not part of the cluster any more, and can be stopped.
    */
-  role: 'leader' | 'follower' | 'candidate' | 'joining' | 'healing'
+  role: 'leader' | 'follower' | 'candidate' | 'joining' | 'healing' | 'removed'
   /** The server that leads, as far as this one knows. */
   leader: number | null
   /** How many elections there have been. */
@@ -147,6 +148,14 @@ export class LedgerError extends Error {
  * For a cluster, give the addresses of all its servers, as a list or with commas in between. The
  * client finds the one that leads, and the next one when the lead changes hands.
  */
+export interface Server {
+  /** Its number, which no other server of the cluster ever had. */
+  server: number
+  address: string
+  /** Whether it counts for a majority. A new one does once it has caught up. */
+  voter: boolean
+}
+
 export class Client {
   constructor(address?: string | string[], options?: { timeout?: number })
   createAccounts(accounts: NewAccount[]): Promise<Result[]>
@@ -162,5 +171,14 @@ export class Client {
   /** Oldest first. */
   listAccounts(options?: { limit?: number; skip?: number }): Promise<Account[]>
   stats(): Promise<Stats>
+  /** The servers of the cluster. */
+  servers(): Promise<Server[]>
+  /**
+   * Adds a server to the cluster, which will listen at `address`, and answers its number. `tiger-blood
+   * join` does this and makes the new server's directory too.
+   */
+  addServer(address: string): Promise<{ server: number; servers: Server[] }>
+  /** Removes a server from the cluster for good, and answers who is left. */
+  removeServer(server: number): Promise<Server[]>
   close(): void
 }

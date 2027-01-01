@@ -11,11 +11,13 @@ export const MAX_BATCH = 8190
 /** As the amount of a post: everything that was reserved. */
 export const POST_ALL = (1n << 128n) - 1n
 
-const OPERATIONS = { createAccounts: 1, createTransfers: 2, lookupAccounts: 3, lookupTransfers: 4, accountTransfers: 5, pendingStatuses: 6, listAccounts: 7, stats: 8 }
-const STATUSES = ['Ok', 'BadFrame', 'BadRequest', 'TooManyClients', 'Full', 'DiskFailed', 'Damaged', 'NotLeader']
-const ROLES = ['follower', 'candidate', 'leader', 'joining', 'healing']
+const OPERATIONS = { createAccounts: 1, createTransfers: 2, lookupAccounts: 3, lookupTransfers: 4, accountTransfers: 5, pendingStatuses: 6, listAccounts: 7, stats: 8, servers: 9, addServer: 10, removeServer: 11 }
+const STATUSES = ['Ok', 'BadFrame', 'BadRequest', 'TooManyClients', 'Full', 'DiskFailed', 'Damaged', 'NotLeader', 'NotPossible']
+const ROLES = ['follower', 'candidate', 'leader', 'joining', 'healing', 'removed']
 /** How long a client of a cluster waits for one server before it tries another, in milliseconds. */
 const PATIENCE = 5000
+/** How often it asks the cluster, while it works with it, which servers there are now, in milliseconds. */
+const LEARN = 10_000
 const PENDING = [undefined, 'None', 'Pending', 'Posted', 'Voided', 'Expired']
 
 // The same numbers as TigerBeetle's.
@@ -77,6 +79,9 @@ export class Client {
   /** The servers, and which of them to ask. */
   #servers
   #current = 0
+  /** The servers that it was told of at first, and when it last asked which there are now. */
+  #given
+  #learned = 0
   #timeout
   #socket = null
   #ready = false
@@ -100,14 +105,9 @@ export class Client {
    */
   constructor(address = '127.0.0.1:7171', { timeout = 30_000 } = {}) {
     const list = Array.isArray(address) ? address : address.split(',')
-    this.#servers = list.map((text) => {
-      const one = text.trim()
-      const colon = one.lastIndexOf(':')
-      const port = Number(one.slice(colon + 1))
-      if (colon < 1 || !Number.isInteger(port)) throw new TypeError(`not an address: ${one}`)
-      return { host: one.slice(0, colon).replace(/^\[|\]$/g, ''), port, text: one }
-    })
+    this.#servers = list.map(parseAddress)
     if (this.#servers.length === 0) throw new TypeError('no address')
+    this.#given = [...this.#servers]
     this.#timeout = timeout
   }
 
@@ -155,8 +155,24 @@ export class Client {
     const alone = { servers: 1, server: 0, role: 2, leader: 0, term: 0, log: 0, lag: 0 }
     const stats = Object.fromEntries(names.map((name, i) => [name, i * 8 < body.length ? Number(body.readBigUInt64LE(i * 8)) : alone[name]]))
     stats.role = ROLES[stats.role] ?? 'follower'
-    if (stats.leader >= stats.servers) stats.leader = null
+    // The largest number there is stands for nobody.
+    if (stats.leader > Number.MAX_SAFE_INTEGER) stats.leader = null
     return stats
+  }
+
+  async servers() {
+    return readServers(await this.#ask('servers', Buffer.alloc(0)))
+  }
+
+  async addServer(address) {
+    const body = await this.#ask('addServer', Buffer.from(address))
+    return { server: Number(body.readBigUInt64LE(16)), servers: readServers(body) }
+  }
+
+  async removeServer(server) {
+    const body = Buffer.alloc(8)
+    body.writeBigUInt64LE(BigInt(server))
+    return readServers(await this.#ask('removeServer', body))
   }
 
   /** Hangs up. Requests that still wait for an answer fail with `Closed`. */
@@ -237,7 +253,10 @@ export class Client {
   #followLeader(body) {
     if (!this.#ready) return // on its way already
     this.#ready = false
-    const leader = this.#servers.findIndex((server) => server.text === body.toString())
+    const address = body.toString()
+    let leader = this.#servers.findIndex((server) => server.text === address)
+    // It may be one that was added to the cluster since.
+    if (leader < 0 && address) leader = this.#servers.push(parseAddress(address)) - 1
     if (leader >= 0 && leader !== this.#current) {
       this.#current = leader
       this.#chosen = true
@@ -276,8 +295,24 @@ export class Client {
     this.#pause = 10
     this.#waiting.delete(id)
     clearTimeout(request.timer)
+    this.#learn()
     if (status === 'Ok') request.resolve(body)
     else request.reject(new LedgerError(status))
+  }
+
+  /** So that the client still finds the cluster when all servers that it was told of at first are gone. */
+  #learn() {
+    if (this.#given.length < 2 || Date.now() < this.#learned + LEARN) return
+    this.#learned = Date.now()
+    this.servers().then((servers) => {
+      const here = this.#servers[this.#current]
+      const known = [...this.#given]
+      for (const server of [...servers.filter((s) => s.address).map((s) => parseAddress(s.address)), here]) {
+        if (!known.some((one) => one.text === server.text)) known.push(server)
+      }
+      this.#servers = known
+      this.#current = known.findIndex((one) => one.text === here.text)
+    }, () => {}) // it was only to be sure
   }
 
   #failAll(error) {
@@ -289,7 +324,24 @@ export class Client {
   }
 }
 
+function parseAddress(text) {
+  const one = text.trim()
+  const colon = one.lastIndexOf(':')
+  const port = Number(one.slice(colon + 1))
+  if (colon < 1 || !Number.isInteger(port)) throw new TypeError(`not an address: ${one}`)
+  return { host: one.slice(0, colon).replace(/^\[|\]$/g, ''), port, text: one }
+}
+
 // --- Bodies ---
+
+/** The list of a cluster's servers, which follows three numbers. */
+function readServers(body) {
+  return items(body.subarray(24), RECORD, (b, at) => ({
+    server: Number(b.readBigUInt64LE(at)),
+    address: b.toString('utf8', at + 32, at + 32 + Number(b.readBigUInt64LE(at + 24))),
+    voter: b.readBigUInt64LE(at + 8) === 1n,
+  }))
+}
 
 function records(list, write) {
   if (list.length > MAX_BATCH) throw new RangeError(`at most ${MAX_BATCH} events in one call`)

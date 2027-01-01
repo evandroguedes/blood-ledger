@@ -239,6 +239,7 @@ pub fn Replica.start(move db: ledger.Db, options: ReplicaOptions, now: u64, addr
     newest_roster(mut r)?
     r.deadline = now + next_timeout(mut r)
     r.nonce = next_timeout(mut r) ^ (r.random << 20) | 1
+    note_removal(mut r)
     if r.joining { r.notes.push("takes the place of server ${r.me}: asks the others where the cluster is") }
     r
 }
@@ -462,7 +463,11 @@ pub fn Replica.tick(mut r: Replica, now: u64) needs { std.sys.Fs, std.sys.Clock 
         return
     }
     if r.role != .Leader {
-        if r.voter[r.me] && r.now >= r.deadline { r.campaign(true)? }
+        if r.now < r.deadline { return }
+        if r.voter[r.me] { return r.campaign(true)? }
+        // Nobody writes to a server that is being removed. So it asks, and is told.
+        r.deadline = r.now + next_timeout(mut r)
+        r.ask()
         return
     }
     // A leader that most of the cluster does not answer may have been replaced without knowing.
@@ -856,7 +861,19 @@ priv fn run_committed(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error,
             r.notes.push("gives up leading: it is no longer one of the servers")
             follow(mut r, NOBODY)
         }
+        note_removal(mut r)
     }
+}
+
+/// Goes quiet when this server is not in the list that the cluster agreed on.
+priv fn note_removal(mut r: Replica) {
+    if !r.alone && !r.removed && r.committed_roster.is_removed(r.me) { was_removed(mut r) }
+}
+
+priv fn was_removed(mut r: Replica) {
+    r.removed = true
+    follow(mut r, NOBODY)
+    r.notes.push("is no longer one of the cluster's servers, and can be stopped")
 }
 
 // --- A newcomer ---
@@ -960,9 +977,7 @@ pub fn Replica.receive(mut r: Replica, number: u16, body: [u8]) -> bool needs { 
     make_places(mut r, r#from + 1)
     if r.removed { return true }
     if number == GONE {
-        r.removed = true
-        follow(mut r, NOBODY)
-        r.notes.push("is no longer one of the cluster's servers, and can be stopped")
+        was_removed(mut r)
         return true
     }
     if r.committed_roster.is_removed(r#from) {

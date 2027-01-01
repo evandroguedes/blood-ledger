@@ -56,7 +56,7 @@ pub enum Command {
         @cli.Command(help: "Address to listen on; anyone who can reach it can move money [default: 127.0.0.1:7171, or this server's address in --cluster]") listen: Option<str>
         @cli.Command(help: "Memory for data pages, in MiB", default: "1024") cache: u64
         @cli.Command(help: "Most clients at a time", default: "128") max_clients: u64
-        @cli.Command(help: "For a server of a cluster: the addresses of all its servers, in order, with commas in between") cluster: Option<str>
+        @cli.Command(help: "For a server of a cluster: the addresses of all its servers, in order, with commas in between; not needed once servers were added or removed") cluster: Option<str>
         @cli.Command(help: "Milliseconds without a leader before the cluster elects another; the same on every server", default: "1000") election_timeout: u64
         @cli.Command(help: "MiB of old log to keep for servers of the cluster that fell behind", default: "1024") keep_log: u64
     }
@@ -66,6 +66,17 @@ pub enum Command {
         @cli.Command(help: "Which of the cluster's servers this is, from 0") replica: u64
         @cli.Command(help: "How many servers the cluster has: 3 survive the loss of one, 5 of two") replicas: u64
         @cli.Command(help: "A number of your choice, the same on every server, that keeps clusters apart", default: "0") cluster_id: u64
+    }
+    /// Add a new server to a cluster that runs, with its ledger in a new directory. Then start it there
+    Join {
+        @cli.Command(positional: true, value_name: "DIRECTORY") path: str
+        @cli.Command(help: "The addresses of the cluster's servers, with commas in between") cluster: str
+        @cli.Command(help: "Where the new server will listen, as the others can reach it") address: str
+    }
+    /// Remove a server from a cluster that runs. It can come back only as a new one
+    Remove {
+        @cli.Command(positional: true, value_name: "CLUSTER") cluster: str
+        @cli.Command(help: "The number of the server, as status shows it") server: u64
     }
     /// Make a ledger take the place of a server whose disk is lost for good
     Replace {
@@ -191,7 +202,9 @@ pub fn run(command: Command)
             }
             let member: Option<ledger_net.Membership> = if std.sys.Fs.exists(path)? { ledger_net.load_membership(path)? } else { .None }
             match member {
-                .Some(m) => if servers.len() != m.roster.seats.len() {
+                .Some(m) => if m.roster.version > 0 {
+                    if servers.len() > 0 { std.sys.Stdio.eprintln("the cluster's servers have changed since it was made, so it goes by its own list and not by --cluster") }
+                } else if servers.len() != m.roster.seats.len() {
                     fail Failure { message: "this ledger is server ${m.index} of a cluster of ${m.roster.seats.len()}: start it with --cluster and their ${m.roster.seats.len()} addresses" }
                 }
                 .None => if servers.len() > 0 { fail Failure { message: "this ledger is not one of a cluster yet: run format on it first" } }
@@ -199,11 +212,16 @@ pub fn run(command: Command)
             let address = match listen {
                 .Some(text) => ledger_net.parse_address(text)?
                 .None => match member {
-                    .Some(m) => servers[m.index]
+                    .Some(m) => if m.roster.version == 0 { servers[m.index] } else {
+                        match m.roster.seat(m.index) {
+                            .Some(seat) => ledger_net.parse_address(seat.address)?
+                            .None => fail Failure { message: "this server was removed from its cluster" }
+                        }
+                    }
                     .None => std.sys.SocketAddr.localhost(ledger_net.DEFAULT_PORT)
                 }
             }
-            let options = ledger_net.ServerOptions { listen: address, max_clients, cluster: servers, election_ms: election_timeout }
+            let options = ledger_net.ServerOptions { listen: address, max_clients, cluster: if member is .Some(m) && m.roster.version > 0 { [] } else { servers }, election_ms: election_timeout }
             let how = ledger.Options { cache_mib: cache, replica: member is .Some(_), keep_log_mib: if member is .Some(_) { keep_log } else { 0 } }
             if member is .None { return ledger_net.serve(ledger.open(path, how)?, options)? }
             let (db, damage) = ledger_net.open_replica(path, how)?
@@ -229,7 +247,7 @@ pub fn run(command: Command)
                     // A copy of another server's directory, made while that server was stopped.
                     if replicas is .Some(n) && n != m.roster.seats.len() { fail Failure { message: "this is a copy from a cluster of ${m.roster.seats.len()} servers, not of $n" } }
                     if cluster_id is .Some(id) && id != m.cluster { fail Failure { message: "this is a copy from the cluster with the number ${m.cluster}, not $id" } }
-                    if replica >= m.roster.seats.len() { fail Failure { message: "--replica must be less than the number of servers: 0 to ${m.roster.seats.len() - 1}" } }
+                    if m.roster.seat(replica) is .None { fail Failure { message: "--replica must be one of the cluster's servers: ${numbers(m.roster)}" } }
                     ledger.close(ledger.open(path)?)?
                     ledger_net.join_replica(path, m.cluster, replica, m.roster.seats.len())?
                 }
@@ -245,6 +263,31 @@ pub fn run(command: Command)
             }
             std.sys.Stdio.write_out("$path now takes the place of server $replica. Start it while all the other servers are up, and never start the old server $replica again\n")?
         }
+        .Join { path, cluster, address } => {
+            let listen = ledger_net.parse_address(address)?
+            if std.sys.Fs.exists(path)? && ledger_net.load_membership(path)? is .Some(m) { fail Failure { message: "this ledger is already server ${m.index} of a cluster" } }
+            let db = ledger.open(path)?
+            let empty = db.account_count() == 0 && db.log_end() == 0
+            ledger.close(move db)?
+            if !empty { fail Failure { message: "this ledger is not empty: a new server gets everything from the others, so give a new directory" } }
+            let client = ledger_net.connect(cluster, 30_000)?
+            defer client.close()
+            let now = client.add_server(listen) catch {
+                ledger_net.Error.Refused { status: .NotPossible } => fail Failure { message: "the cluster cannot add a server at $address: one that listens there has a vote already, or there are ${ledger_net.MAX_SERVERS} servers" }
+                e => fail e
+            }
+            ledger_net.enlist_replica(path, now.cluster, now.changed, now.roster)?
+            std.sys.Stdio.write_out("$path is now server ${now.changed} of the cluster. Start it with: tiger-blood serve $path\n")?
+        }
+        .Remove { cluster, server } => {
+            let client = ledger_net.connect(cluster, 30_000)?
+            defer client.close()
+            let now = client.remove_server(server) catch {
+                ledger_net.Error.Refused { status: .NotPossible } => fail Failure { message: "server $server cannot be removed: there is no such server, or those that are left would be fewer than two or could not go on without it" }
+                e => fail e
+            }
+            std.sys.Stdio.write_out("server $server is removed, and can be stopped. The cluster's servers are now ${numbers(now.roster)}\n")?
+        }
         .Status { address } => {
             let servers = ledger_net.parse_addresses(address)?
             if servers.len() == 1 {
@@ -252,7 +295,16 @@ pub fn run(command: Command)
                 defer client.close()
                 std.sys.Stdio.write_out(status_table(client.stats()?))?
             } else {
-                std.sys.Stdio.write_out(cluster_table(servers)?)?
+                // Some may have been added or removed.
+                let ids = Vec.from_fn(servers.len()) { i => i }
+                let client = ledger_net.connect(address, 3_000)?
+                defer client.close()
+                if (try client.servers()) is .Ok(now) && now.roster.seats.all({ seat => seat.address != "" }) {
+                    servers = []
+                    ids = now.roster.seats.map({ seat => seat.id })
+                    for seat in now.roster.seats { servers.push(ledger_net.parse_address(seat.address)?) }
+                }
+                std.sys.Stdio.write_out(cluster_table(servers, ids)?)?
             }
         }
         .Audit { path } => {
@@ -366,19 +418,26 @@ priv fn role_text(s: ledger_net.Stats) -> str {
     match s.role {
         .Leader => "leader"
         .Candidate => "asks for votes"
-        .Follower => if s.joining { "catches up" } else if s.healing { "heals" } else if s.leader < s.servers { "follows ${s.leader}" } else { "has no leader" }
+        .Follower => if s.removed { "was removed" } else if s.joining { "catches up" } else if s.healing { "heals" } else if s.leader != ledger_net.NOBODY { "follows ${s.leader}" } else { "has no leader" }
     }
 }
 
+/// The numbers of the servers, such as `0, 1, 3`.
+priv fn numbers(roster: ledger_net.Roster) -> str {
+    let text = ""
+    for seat in roster.seats { text.push(if text == "" { "${seat.id}" } else { ", ${seat.id}" }) }
+    text
+}
+
 /// One line for each server of a cluster, asked one by one.
-priv fn cluster_table(servers: Vec<std.sys.SocketAddr>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ledger_net.Error, std.sys.IoError } {
+priv fn cluster_table(servers: Vec<std.sys.SocketAddr>, ids: Vec<u64>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ledger_net.Error, std.sys.IoError } {
     let rows: Vec<Vec<str>> = [["SERVER", "ADDRESS", "ROLE", "TERM", "LOG", "ACCOUNTS", "TRANSFERS"]]
     for i in 0..servers.len() {
         let client = ledger_net.connect(servers[i].text(), 2_000)?
         defer client.close()
         match try client.stats() {
             .Ok(s) => rows.push(["${s.server}", servers[i].text(), role_text(s), "${s.term}", "${s.log}", "${s.accounts}", "${s.transfers}"])
-            .Err(_) => rows.push(["$i", servers[i].text(), "does not answer", "", "", "", ""])
+            .Err(_) => rows.push(["${ids[i]}", servers[i].text(), "does not answer", "", "", "", ""])
         }
     }
     table(rows)

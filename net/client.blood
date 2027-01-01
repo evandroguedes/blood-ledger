@@ -14,6 +14,8 @@ namespace ledger_net
 
 /// How long a client of a cluster waits for one server before it tries another.
 priv const PATIENCE: u64 = 5_000_000_000
+/// How often it asks the cluster, while it works with it, which servers there are now.
+priv const LEARN: u64 = 10_000_000_000
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -34,6 +36,9 @@ pub linear struct Client {
     /// The servers, and which of them to ask.
     priv addresses: Vec<std.sys.SocketAddr>
     priv current: u64
+    /// How many of them `connect` was given. The others are what the cluster said, and when.
+    priv given: u64
+    priv learned: u64
     priv timeout_ns: u64
     /// `.None` before the first request, and after the connection failed.
     priv socket: Option<std.os.Fd>
@@ -65,11 +70,14 @@ pub struct Stats {
     /// Which of them this is, from 0.
     pub server: u64
     pub role: Role
-    /// A server that took the place of another and has not caught up: a follower without a vote.
+    /// A server that is new or took the place of another, and has not caught up: a follower without
+    /// a vote.
     pub joining: bool = false
     /// A server that is getting its ledger from the others, because it was damaged or too far
     /// behind: a follower that has a vote.
     pub healing: bool = false
+    /// A server that is not one of the cluster any more, and can be stopped.
+    pub removed: bool = false
     /// The server that leads, as far as this one knows, or `NOBODY`.
     pub leader: u64
     /// How many elections there have been.
@@ -88,6 +96,8 @@ pub fn connect(address: str, timeout_ms: u64 = 30_000) -> Client
 {
     let addresses = parse_addresses(address)?
     Client {
+        given: addresses.len()
+        learned: 0
         addresses
         current: 0
         timeout_ns: timeout_ms * 1_000_000
@@ -242,8 +252,49 @@ pub fn Client.stats(mut c: Client) -> Stats needs { std.sys.Net, std.sys.Poll, s
     }
     Stats {
         accounts: v[0], transfers: v[1], clients: v[2], uptime_ns: v[3], busy_ns: v[4], requests: v[5], refused: v[6], batches: v[7], events: v[8],
-        servers: v[9], server: v[10], role, joining: v[11] == 3, healing: v[11] == 4, leader: v[12], term: v[13], log: v[14], lag: v[15],
+        servers: v[9], server: v[10], role, joining: v[11] == 3, healing: v[11] == 4, removed: v[11] == 5, leader: v[12], term: v[13], log: v[14], lag: v[15],
     }
+}
+
+/// The servers of a cluster.
+pub struct Cluster {
+    /// The number that keeps clusters apart.
+    pub cluster: u64
+    pub roster: Roster
+    /// The server that was added or removed.
+    pub changed: u64
+}
+
+/// The servers of the cluster, from the one that leads it.
+pub fn Client.servers(mut c: Client) -> Cluster needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let start = begin(mut c, .Servers, 0)?
+    call(mut c, start)?
+    read_cluster(c)?
+}
+
+/// Adds a server to the cluster that will listen at `address`. Make its directory next, with
+/// `enlist_replica`, and start it. It gets a vote as soon as it has caught up. Adding the same one
+/// again, before that, does nothing.
+pub fn Client.add_server(mut c: Client, address: std.sys.SocketAddr) -> Cluster needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let start = begin(mut c, .AddServer, 0)?
+    c.request.push_str(address.text())
+    call(mut c, start)?
+    read_cluster(c)?
+}
+
+/// Removes a server from the cluster for good. Stop it afterwards.
+pub fn Client.remove_server(mut c: Client, id: u64) -> Cluster needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let start = begin(mut c, .RemoveServer, 0)?
+    c.request.push_u64_le(id)
+    call(mut c, start)?
+    read_cluster(c)?
+}
+
+priv fn read_cluster(c: Client) -> Cluster fails { Error } {
+    let body = c.answer.view_range(HEADER, c.answer.len())
+    if body.len() < 24 { fail Error.BadAnswer }
+    let roster = load_seats(body[24..], std.bytes.load_u64_le(body, 8)) ?? fail Error.BadAnswer
+    Cluster { cluster: std.bytes.load_u64_le(body, 0), roster, changed: std.bytes.load_u64_le(body, 16) }
 }
 
 // --- Asking and answering ---
@@ -271,7 +322,7 @@ priv fn call(mut c: Client, start: u64) needs { std.sys.Net, std.sys.Poll, std.s
         let patience = if c.addresses.len() > 1 { std.num.min(end, std.sys.Clock.now() + PATIENCE) } else { end }
         let known = false
         if (try attempt(mut c, patience)) is .Ok(status) {
-            if status == .Ok { return }
+            if status == .Ok { return learn(mut c, end) }
             // These two come with a hang-up.
             if status == .TooManyClients || status == .BadFrame { disconnect(mut c) }
             if status != .NotLeader { fail Error.Refused { status } }
@@ -292,12 +343,42 @@ priv fn call(mut c: Client, start: u64) needs { std.sys.Net, std.sys.Poll, std.s
     }
 }
 
-/// Turns to the server that the answer names as the leader. Answers false when it names none
-/// that this client knows and was not already asking.
+/// Asks now and then which servers the cluster has, so that the client still finds it when all that
+/// it was told of at first are gone. Keeps the answer that the caller waits for.
+priv fn learn(mut c: Client, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if c.addresses.len() < 2 || now < c.learned + LEARN { return }
+    // Programs that ask once and leave need not know.
+    let first = c.learned == 0
+    c.learned = now
+    if first { return }
+    let answer = std.mem.take(mut c.answer)
+    c.request.clear()
+    c.last_id += 1
+    let start = begin_frame(mut c.request, number_of(.Servers), .Ok, c.last_id)
+    end_frame(mut c.request, start)
+    match try attempt(mut c, std.num.min(end, now + PATIENCE)) {
+        .Ok(status) => if status == .Ok && (try read_cluster(c)) is .Ok(cluster) {
+            let here = c.addresses[c.current]
+            c.addresses.truncate(c.given)
+            for seat in cluster.roster.seats {
+                if (try std.sys.SocketAddr.parse(seat.address)) is .Ok(address) && !c.addresses.contains(address) { c.addresses.push(address) }
+            }
+            if !c.addresses.contains(here) { c.addresses.push(here) }
+            c.current = c.addresses.find_index({ address => address == here }) ?? 0
+        }
+        .Err(_) => disconnect(mut c)
+    }
+    c.answer = answer
+}
+
+/// Turns to the server that the answer names as the leader, which may be one that was added since.
+/// Answers false when it names none or the one that was asked.
 priv fn follow_leader(mut c: Client) -> bool {
     let text = std.text.from_utf8_lossy(c.answer.view_range(HEADER, c.answer.len()))
     let .Ok(leader) = try std.sys.SocketAddr.parse(text) else { return false }
-    let .Some(i) = c.addresses.find_index({ address => address == leader }) else { return false }
+    let i = c.addresses.find_index({ address => address == leader }) ?? c.addresses.len()
+    if i == c.addresses.len() { c.addresses.push(leader) }
     if i == c.current { return false }
     c.current = i
     true

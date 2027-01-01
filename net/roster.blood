@@ -201,6 +201,13 @@ priv fn propose_roster(mut r: Replica, roster: Roster, asked: bool) needs { std.
 /// What fits in a record next to its other fields.
 priv const MAX_ADDRESS: u64 = 96
 
+/// Appends the number of the cluster, the version of the list, the number of the server that a
+/// change was about or `NOBODY`, and the list: the answer to requests about the servers.
+priv fn push_roster(mut out: std.bytes.Bytes, cluster: u64, r: Roster, id: u64) {
+    for value in [cluster, r.version, id] { out.push_u64_le(value) }
+    push_seats(mut out, r)
+}
+
 /// Appends one record of `ledger.RECORD` bytes per server.
 priv fn push_seats(mut out: std.bytes.Bytes, r: Roster) {
     for seat in r.seats {

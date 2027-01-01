@@ -252,6 +252,64 @@ test('servers of a cluster repair damaged disks, and catch up after a long time 
   }, 3, ['--keep-log', '0'])
 })
 
+test('every server of a cluster is exchanged for a new one while it works', async () => {
+  await withCluster(async (client, cluster) => {
+    await client.createAccounts(ACCOUNTS)
+    let paying = true
+    let paid = 0
+    const payer = async () => {
+      while (paying) {
+        for (const r of await client.createTransfers(Array.from({ length: 50 }, () => deposit(1)))) assert.match(r.status, /Created|Exists/)
+        paid += 50
+      }
+    }
+    const payers = Promise.all([payer(), payer()])
+    // A failure below is the one to report.
+    payers.catch(() => {})
+    const wait = async (what, done) => {
+      for (let tries = 0; tries < 400; tries++) {
+        if (await done()) return
+        await sleep(50)
+      }
+      assert.fail(`${what}: ${JSON.stringify(await look(cluster))} ${cluster.said.join('\n--\n')}`)
+    }
+
+    for (let old = 0; old < 3; old++) {
+      const i = await cluster.add(cluster.addresses.slice(old))
+      await wait('a new server gets a vote', async () => (await client.servers()).find((s) => s.server === i)?.voter)
+      // The one that goes may be the leader.
+      const said = execFileSync(PROGRAM, ['remove', cluster.addresses.slice(old).join(','), '--server', String(old)], { encoding: 'utf8' })
+      assert.match(said, new RegExp(`server ${old} is removed`))
+      await wait('the old server hears of it', async () => (await look(cluster))[old]?.role === 'removed')
+      assert.equal(await cluster.stop(old, 'SIGTERM'), 0)
+    }
+    assert.deepEqual(await client.servers(), [3, 4, 5].map((i) => ({ server: i, address: cluster.addresses[i], voter: true })))
+    // Nobody may go whom the others need, and only a new server may come.
+    await cluster.stop(5)
+    await sleep(1000)
+    await assert.rejects(client.removeServer(4), { status: 'NotPossible' })
+    await assert.rejects(client.addServer(cluster.addresses[3]), { status: 'NotPossible' })
+    await cluster.start(5)
+    paying = false
+    await payers
+
+    // All of them start again, and find each other without being told where.
+    for (const i of [3, 4, 5]) assert.equal(await cluster.stop(i, 'SIGTERM'), 0)
+    await Promise.all([3, 4, 5].map((i) => cluster.start(i)))
+    await wait('all have everything', async () => (await look(cluster)).slice(3).every((s) => s?.transfers === paid && s.servers === 3))
+    assert.equal((await client.lookupAccounts([2]))[0].creditsPosted, BigInt(paid))
+    const shown = execFileSync(PROGRAM, ['status', cluster.addresses.slice(3).join(',')], { encoding: 'utf8' })
+    assert.match(shown, /^ *5 .*\b(leader|follows \d)\b/m)
+    // One that was removed stays out, even when it starts again with all that it knew.
+    try {
+      await cluster.start(0)
+      await wait('it hears of it again', async () => (await look(cluster))[0]?.role === 'removed')
+    } catch (error) {
+      assert.match(error.message, /was removed from its cluster/)
+    }
+  })
+})
+
 test('a cluster that lost most of its disks starts over from the one that is left', async () => {
   await withCluster(async (client, cluster) => {
     await client.createAccounts(ACCOUNTS)
