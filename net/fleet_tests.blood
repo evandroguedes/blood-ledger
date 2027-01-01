@@ -39,6 +39,7 @@ priv linear struct Fleet {
     failing: Vec<bool>
     keep_mib: u64
     events: u64
+    max_clients: u64
     dice: Dice
     // To know that the test tests something.
     sent_away: u64
@@ -52,7 +53,7 @@ priv fn fleet_address(id: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localh
 
 priv fn Fleet.say(f: Fleet, id: u64, text: str) { if TALK { let _ = dbg("${f.now} ms, server $id: $text") } }
 
-priv fn fleet_new(seed: u64, keep_mib: u64, events: u64) -> Fleet
+priv fn fleet_new(seed: u64, keep_mib: u64, events: u64, max_clients: u64 = 64) -> Fleet
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError }
 {
     let f = Fleet {
@@ -65,6 +66,8 @@ priv fn fleet_new(seed: u64, keep_mib: u64, events: u64) -> Fleet
         failing: Vec.filled(FLEET, false)
         keep_mib
         events
+        // Connections that end while the network is down stay open at the server, for a minute.
+        max_clients
         dice: Dice { state: std.hash.mix64(seed) | 1 }
         sent_away: 0
         lost: 0
@@ -109,7 +112,7 @@ priv fn Fleet.start(mut f: Fleet, id: u64) needs { std.sys.Fs, std.sys.Clock, st
 priv fn Fleet.boot(mut f: Fleet, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.test.Asserts } fails { ledger.Error, std.sys.IoError } {
     let (db, damage) = open_replica("/data/bank", ledger.Options { replica: true, keep_log_mib: f.keep_mib, checkpoint_events: f.events })?
     assert damage is .None
-    let s = start(move db, ServerOptions { listen: fleet_address(id), max_clients: SHOPPERS * 2, cluster: Vec.from_fn(FLEET) { i => fleet_address(i) }, election_ms: ELECTION_MS })?
+    let s = start(move db, ServerOptions { listen: fleet_address(id), max_clients: f.max_clients, cluster: Vec.from_fn(FLEET) { i => fleet_address(i) }, election_ms: ELECTION_MS })?
     f.servers.push_linear(move s)
     f.ids.push(id)
     f.starts += 1
@@ -349,5 +352,42 @@ test "whole servers lose no payment while their network, their programs and thei
             for _ in 0..50 + roll(mut f.dice, 300) { f.step(true)? }
         }
         f.settle()?
+    }
+}
+
+/// Clients that take every connection they can get must not keep a server from coming back.
+test "a server finds its way back into a cluster that is full of clients" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Lab, std.sys.SimFs, std.sys.Stdio.Null } {
+        let f = fleet_new(1, 64, 1000, SHOPPERS)?
+        defer fleet_end(move f)
+        for _ in 0..500u64 { f.step(true)? }
+        let away = (f.servers.view_linear().find_index({ s => s.replica.role() == .Leader }) ?? 0) + 1
+        let away = f.ids[away % FLEET]
+        f.crash(away)?
+        for _ in 0..300u64 { f.step(true)? }
+        let crowd = Vec.new_linear<Peer>()
+        defer Vec.drain_with<Peer>(move crowd, |move p: Peer| peer_close(move p))
+        for n in 0..60u64 {
+            let id = f.ids[n % f.ids.len()]
+            if (try peer_new((DEFAULT_PORT.to_u64() + id).to_u16())) is .Ok(p) { crowd.push_linear(move p) }
+        }
+        f.start(away)?
+        let steps: u64 = 0
+        // Until the leader has heard that it has everything.
+        while !f.servers.view_linear().any({ s => s.replica.is_ready() && s.replica.peers[away].matched + 3 > s.replica.db.log_end() }) {
+            // They all want to know something.
+            for _ in 0..crowd.len() {
+                let p = crowd.swap_remove(roll(mut f.dice, crowd.len()))?
+                let start = begin_frame(mut p.outbox, number_of(.Stats), .Ok, 1)
+                end_frame(mut p.outbox, start)
+                peer_move(mut p)
+                crowd.push_linear(move p)
+            }
+            f.step(true)?
+            steps += 1
+            assert steps < 3000
+        }
+        // No more of them were let in than there is room for.
+        for s in f.servers.view_linear() { assert s.conns.count({ conn => conn.peer == NOBODY }) <= SHOPPERS + 2 }
     }
 }
