@@ -221,7 +221,7 @@ pub fn Db.create_transfers(mut db: Db, transfers: [Transfer]) -> Vec<TransferRes
     if transfers.len() == 0 { return [] }
     if transfers.len() > MAX_BATCH { fail Error.BatchTooLarge }
     if db.tuning.replica { fail Error.Replica }
-    let _ = db.expire_some()?
+    let _ = expire_some(mut db)?
     db.stage_transfers(transfers, 0)?
     db.sync_staged()?
     match db.commit_next()? {
@@ -235,11 +235,11 @@ pub fn Db.create_transfers(mut db: Db, transfers: [Transfer]) -> Vec<TransferRes
 /// transfers as pending.
 pub fn Db.expire_pending(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
     if db.tuning.replica { fail Error.Replica }
-    while db.expire_some()? {}
+    while expire_some(mut db)? {}
 }
 
 /// Expires some of the transfers that are due. Answers whether there may be more.
-priv fn Db.expire_some(mut db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+priv fn expire_some(mut db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
     match db.stage_expiry(0)? {
         .Nothing => false
         .Skipped => true
@@ -749,7 +749,7 @@ pub fn Db.tick(mut db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { E
     if db.broken { fail Error.Broken }
     if db.receiving is .Some(_) { return false }
     // A replica expires transfers only when its cluster says so.
-    if !db.tuning.replica && db.expire_some()? { return true }
+    if !db.tuning.replica && expire_some(mut db)? { return true }
     db.broken = true
     let more = true
     if std.mem.replace(mut db.checkpoint, .None) is .Some(c) {

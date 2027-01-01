@@ -51,8 +51,8 @@ priv fn live(life: Life, mut confirmed: u64, mut notes: Vec<Noted>, take_notes: 
     note_state(mut db, mut confirmed, mut notes, take_notes)?
     for step in life.steps {
         std.sys.Clock.Test.advance(std.time.nanos(step.seconds * NS_PER_SECOND))
-        db.expire_pending()?
-        note_state(mut db, mut confirmed, mut notes, take_notes)?
+        // Each batch of them is a state of its own.
+        while expire_some(mut db)? { note_state(mut db, mut confirmed, mut notes, take_notes)? }
         let _ = db.create_transfers(step.batch)?
         note_state(mut db, mut confirmed, mut notes, take_notes)?
         if step.checkpoint { db.checkpoint_now()? }
