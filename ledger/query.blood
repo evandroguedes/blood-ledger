@@ -64,6 +64,8 @@ pub struct Party {
     pub user_data_64: u64
     pub user_data_32: u32
     pub code: u16
+    /// When it was created.
+    pub timestamp: u64
     /// What it had right after the change. Only accounts with the flag `history` keep that.
     pub balance: Option<AccountBalance>
 }
@@ -277,7 +279,7 @@ pub fn Db.query_transfers(mut db: Db, filter: QueryFilter) -> Vec<Transfer> need
 
 /// Does a limited part of a query, for a server that has others to serve. Appends the records to
 /// `out`, and answers 0 when that is all. Otherwise it answers what `timestamp_min` has to be to go
-/// on, or `timestamp_max` when reversed.
+/// on, or `timestamp_max` when reversed. The limit then has to be lower by what was found.
 pub fn Db.query_some(mut db: Db, accounts: bool, filter: QueryFilter, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if db.broken { fail Error.Broken }
     let found = std.bytes.Bytes.new()
@@ -442,5 +444,5 @@ priv fn read_change(mut s: State, h: Happened) -> Change needs { std.sys.Fs } fa
 /// `balances` is where the account's are, plus one, if it keeps them.
 priv fn read_party(mut s: State, a: Account, balances: u64) -> Party needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let balance: Option<AccountBalance> = if a.flags.history { .Some(read_balance(mut s, balances - 1)?.balance) } else { .None }
-    Party { id: a.id, user_data_128: a.user_data_128, user_data_64: a.user_data_64, user_data_32: a.user_data_32, code: a.code, balance }
+    Party { id: a.id, user_data_128: a.user_data_128, user_data_64: a.user_data_64, user_data_32: a.user_data_32, code: a.code, timestamp: a.timestamp, balance }
 }

@@ -138,6 +138,7 @@ test "a replica that copies the log of another ends the same" (seed: u64, mut ra
         for _ in 0..60u64 {
             std.sys.Clock.Test.advance(std.time.nanos((random.pick(3) + 1) * NS_PER_SECOND))
             let batch = random_batch(mut random, mut next_id, false)
+            if random.pick(4) == 0 { batch = as_imported(batch, leader.state.last_timestamp) }
             if leader.stage_expiry(1)? == .Staged { let _ = leader.commit_next()? }
             leader.stage_transfers(batch, 1)?
             leader.sync_staged()?

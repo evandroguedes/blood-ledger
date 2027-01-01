@@ -37,6 +37,17 @@ priv struct BookTransfer {
     /// When a pending one ends by itself. 0 is never.
     ends: u64
     closes: bool
+    tag: u32
+}
+
+/// Something that happened: transfer `row` was made or expired, and then these accounts had this.
+@derive(Copy, Eq, Show)
+priv struct BookChange {
+    time: u64
+    id: u64
+    expired: bool
+    debit: BookAccount
+    credit: BookAccount
 }
 
 priv struct Book {
@@ -45,9 +56,10 @@ priv struct Book {
     transfers: Vec<BookTransfer>
     rows: Map<u64, u64>
     burnt: Set<u64>
+    changes: Vec<BookChange>
 }
 
-priv fn book_new() -> Book { Book { accounts: [], transfers: [], rows: Map.new(), burnt: Set.new() } }
+priv fn book_new() -> Book { Book { accounts: [], transfers: [], rows: Map.new(), burnt: Set.new(), changes: [] } }
 
 /// Enters one frame of the log. Answers the verdict on each of its events.
 priv fn book_enter(mut b: Book, frame: [u8]) -> Vec<Verdict> needs { std.test.Asserts } {
@@ -61,6 +73,7 @@ priv fn book_enter(mut b: Book, frame: [u8]) -> Vec<Verdict> needs { std.test.As
             let row = std.bytes.load_u64_le(frame, ledger.RECORD + i * 8)
             assert b.transfers[row].status == .Pending && b.transfers[row].ends != 0 && b.transfers[row].ends <= time + i + 1 - count
             b.release(row, .Expired)
+            b.note(row, time + i + 1 - count, true)
         }
     }
     []
@@ -86,6 +99,7 @@ priv fn Book.enter_all(mut b: Book, batch: Vec<ledger.Transfer>, time: u64) -> V
         end = std.num.min(end + 1, batch.len())
         let before = b.accounts.clone()
         let made = b.transfers.len()
+        let noted = b.changes.len()
         let settled: Vec<u64> = []
         let bad = false
         for k in i..end {
@@ -96,6 +110,7 @@ priv fn Book.enter_all(mut b: Book, batch: Vec<ledger.Transfer>, time: u64) -> V
                 // Nothing of the chain happened.
                 bad = true
                 b.accounts = before.clone()
+                b.changes.truncate(noted)
                 for row in settled { b.transfers[row].status = .Pending }
                 while b.transfers.len() > made {
                     let _ = b.rows.remove(b.transfers[b.transfers.len() - 1].id)
@@ -117,7 +132,7 @@ priv fn Book.enter_one(mut b: Book, t: ledger.Transfer, now: u64) -> Verdict {
     let id = small(t.id)
     if book_row(b, id) != NOBODY { return .There }
     if b.burnt.contains(id) { return .Burnt }
-    let made = BookTransfer { id, debit: 0, credit: 0, amount: 0, status: .None, ends: 0, closes: false }
+    let made = BookTransfer { id, debit: 0, credit: 0, amount: 0, status: .None, ends: 0, closes: false, tag: t.user_data_32 }
     if t.flags.post_pending || t.flags.void_pending {
         let row = book_row(b, small(t.pending_id))
         if row == NOBODY { return .Burnt }
@@ -132,6 +147,7 @@ priv fn Book.enter_one(mut b: Book, t: ledger.Transfer, now: u64) -> Verdict {
         }
         made.debit = hold.debit
         made.credit = hold.credit
+        if made.tag == 0 { made.tag = hold.tag }
         made.amount = amount
     } else {
         made.debit = small(t.debit_account_id) - 1
@@ -156,7 +172,13 @@ priv fn Book.enter_one(mut b: Book, t: ledger.Transfer, now: u64) -> Verdict {
     }
     b.rows.insert(id, b.transfers.len())
     b.transfers.push(made)
+    b.note(b.transfers.len() - 1, now, false)
     .Made
+}
+
+priv fn Book.note(mut b: Book, row: u64, time: u64, expired: bool) {
+    let t = b.transfers[row]
+    b.changes.push(BookChange { time, id: t.id, expired, debit: b.accounts[t.debit], credit: b.accounts[t.credit] })
 }
 
 /// Ends a pending transfer, and gives back what it held.
@@ -183,4 +205,36 @@ priv fn book_agrees(b: Book, accounts: Vec<ledger.Account>) -> bool {
         if theirs != mine { return false }
     }
     true
+}
+
+/// Every third account keeps its balances.
+priv fn keeps_balances(id: u64) -> bool { id % 3 == 0 }
+
+/// Whether the ledger has the same changes, past balances and tags as the book. `some` picks which of
+/// the tags and accounts to compare.
+priv fn book_remembers(b: Book, mut db: ledger.Db, some: u64) -> bool needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let changes = db.changes(0, b.changes.len() + 1)?
+    if changes.len() != b.changes.len() { return false }
+    let keeper = some % 2 * 3 + 3
+    let kept: Vec<ledger.AccountBalance> = []
+    for i in 0..changes.len() {
+        let (c, mine) = (changes[i], b.changes[i])
+        if c.timestamp != mine.time || small(c.transfer.id) != mine.id || (c.kind == .TwoPhaseExpired) != mine.expired { return false }
+        for (party, account) in [(c.debit_account, mine.debit), (c.credit_account, mine.credit)] {
+            let .Some(balance) = party.balance else {
+                if keeps_balances(small(party.id)) { return false }
+                continue
+            }
+            if !keeps_balances(small(party.id)) || !same_balance(balance, account) { return false }
+            if small(party.id) == keeper && !mine.expired { kept.push(balance) }
+        }
+    }
+    if db.account_balances(ledger.u128(keeper), .{ limit: kept.len() + 1 })? != kept { return false }
+    let tag = (some % 3 + 1).to_u32()
+    let found = db.query_transfers(ledger.QueryFilter { user_data_32: tag, limit: b.transfers.len() + 1 })?.map { t => small(t.id) }
+    found == b.transfers.filter { t => t.tag == tag }.map { t => t.id }
+}
+
+priv fn same_balance(a: ledger.AccountBalance, b: BookAccount) -> bool {
+    small(a.debits_pending) == b.debits_pending && small(a.debits_posted) == b.debits_posted && small(a.credits_pending) == b.credits_pending && small(a.credits_posted) == b.credits_posted
 }

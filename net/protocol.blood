@@ -35,6 +35,10 @@ pub enum Operation {
     Servers
     AddServer
     RemoveServer
+    QueryAccounts
+    QueryTransfers
+    AccountBalances
+    Changes
 }
 
 /// Whether the server did what a request asked.
@@ -63,11 +67,13 @@ pub enum Status {
 }
 
 // Numbers on the wire. New ones go at the end and old ones never change.
-priv const OPERATIONS: [Operation; 11] = [.CreateAccounts, .CreateTransfers, .LookupAccounts, .LookupTransfers, .AccountTransfers, .PendingStatuses, .ListAccounts, .Stats, .Servers, .AddServer, .RemoveServer]
+priv const OPERATIONS: [Operation; 15] = [.CreateAccounts, .CreateTransfers, .LookupAccounts, .LookupTransfers, .AccountTransfers, .PendingStatuses, .ListAccounts, .Stats, .Servers, .AddServer, .RemoveServer, .QueryAccounts, .QueryTransfers, .AccountBalances, .Changes]
 priv const STATUSES: [Status; 9] = [.Ok, .BadFrame, .BadRequest, .TooManyClients, .Full, .DiskFailed, .Damaged, .NotLeader, .NotPossible]
 
 // What the servers of a cluster say to each other. docs/protocol.md has the bodies.
-priv const HELLO: u16 = 20
+// Servers from before version 3 of the files say hello with 20. They would run the same batches
+// differently, so they must not understand each other.
+priv const HELLO: u16 = 32
 priv const VOTE: u16 = 21
 priv const VOTE_REPLY: u16 = 22
 priv const APPEND: u16 = 23
@@ -186,16 +192,17 @@ priv fn push_result(mut out: std.bytes.Bytes, timestamp: u64, code: u32) {
 }
 
 // The same numbers as TigerBeetle's. The most common status comes first.
-priv const ACCOUNT_CODES: [(ledger.AccountStatus, u32); 20] = [
+priv const ACCOUNT_CODES: [(ledger.AccountStatus, u32); 25] = [
     (.Created, 0xffff_ffff), (.Exists, 21), (.LinkedEventFailed, 1), (.LinkedEventChainOpen, 2), (.TimestampMustBeZero, 3),
     (.IdMustNotBeZero, 6), (.IdMustNotBeIntMax, 7), (.FlagsAreMutuallyExclusive, 8), (.DebitsPendingMustBeZero, 9),
     (.DebitsPostedMustBeZero, 10), (.CreditsPendingMustBeZero, 11), (.CreditsPostedMustBeZero, 12), (.LedgerMustNotBeZero, 13),
     (.CodeMustNotBeZero, 14), (.ExistsWithDifferentFlags, 15), (.ExistsWithDifferentUserData128, 16),
     (.ExistsWithDifferentUserData64, 17), (.ExistsWithDifferentUserData32, 18), (.ExistsWithDifferentLedger, 19),
-    (.ExistsWithDifferentCode, 20),
+    (.ExistsWithDifferentCode, 20), (.ImportedEventExpected, 22), (.ImportedEventNotExpected, 23),
+    (.ImportedEventTimestampOutOfRange, 24), (.ImportedEventTimestampMustNotAdvance, 25), (.ImportedEventTimestampMustNotRegress, 26),
 ]
 
-priv const TRANSFER_CODES: [(ledger.TransferStatus, u32); 59] = [
+priv const TRANSFER_CODES: [(ledger.TransferStatus, u32); 67] = [
     (.Created, 0xffff_ffff), (.Exists, 46), (.LinkedEventFailed, 1), (.LinkedEventChainOpen, 2), (.TimestampMustBeZero, 3),
     (.IdMustNotBeZero, 5), (.IdMustNotBeIntMax, 6), (.FlagsAreMutuallyExclusive, 7), (.DebitAccountIdMustNotBeZero, 8),
     (.DebitAccountIdMustNotBeIntMax, 9), (.CreditAccountIdMustNotBeZero, 10), (.CreditAccountIdMustNotBeIntMax, 11),
@@ -211,9 +218,100 @@ priv const TRANSFER_CODES: [(ledger.TransferStatus, u32); 59] = [
     (.ExistsWithDifferentUserData128, 41), (.ExistsWithDifferentUserData64, 42), (.ExistsWithDifferentUserData32, 43),
     (.ExistsWithDifferentTimeout, 44), (.ExistsWithDifferentCode, 45), (.OverflowsDebitsPending, 47), (.OverflowsCreditsPending, 48),
     (.OverflowsDebitsPosted, 49), (.OverflowsCreditsPosted, 50), (.OverflowsDebits, 51), (.OverflowsCredits, 52), (.OverflowsTimeout, 53),
-    (.ExceedsCredits, 54), (.ExceedsDebits, 55), (.ClosingTransferMustBePending, 64), (.DebitAccountAlreadyClosed, 65),
+    (.ExceedsCredits, 54), (.ExceedsDebits, 55), (.ImportedEventExpected, 56), (.ImportedEventNotExpected, 57),
+    (.ImportedEventTimestampOutOfRange, 58), (.ImportedEventTimestampMustNotAdvance, 59), (.ImportedEventTimestampMustNotRegress, 60),
+    (.ImportedEventTimestampMustPostdateDebitAccount, 61), (.ImportedEventTimestampMustPostdateCreditAccount, 62),
+    (.ImportedEventTimeoutMustBeZero, 63), (.ClosingTransferMustBePending, 64), (.DebitAccountAlreadyClosed, 65),
     (.CreditAccountAlreadyClosed, 66), (.ExistsWithDifferentLedger, 67), (.IdAlreadyFailed, 68),
 ]
+
+// Queries and their answers. An answer to a query begins with the timestamp from which to go on, or
+// zero, because the server does only so much work for one request.
+
+priv const QUERY: u64 = 64
+/// The most rows in one answer.
+priv const MAX_FOUND: u64 = ledger.MAX_BATCH - 1
+priv const BALANCE: u64 = 72
+priv const CHANGE: u64 = 16 + 3 * ledger.RECORD
+priv const MAX_CHANGES: u64 = MAX_BODY / CHANGE
+priv const CHANGES: [ledger.ChangeKind; 5] = [.SinglePhase, .TwoPhasePending, .TwoPhasePosted, .TwoPhaseVoided, .TwoPhaseExpired]
+
+priv fn push_filter(mut out: std.bytes.Bytes, f: ledger.QueryFilter) {
+    push_id(mut out, f.user_data_128)
+    out.push_u64_le(f.user_data_64)
+    out.push_u32_le(f.user_data_32)
+    out.push_u32_le(f.ledger)
+    out.push_u16_le(f.code)
+    out.push_u16_le(if f.reversed { 1 } else { 0 })
+    out.push_u32_le(0)
+    out.push_u64_le(f.timestamp_min)
+    out.push_u64_le(f.timestamp_max)
+    out.push_u64_le(f.limit)
+}
+
+priv fn load_filter(body: [u8]) -> ledger.QueryFilter {
+    ledger.QueryFilter {
+        user_data_128: ledger.load_u128(body, 0)
+        user_data_64: std.bytes.load_u64_le(body, 16)
+        user_data_32: std.bytes.load_u32_le(body, 24)
+        ledger: std.bytes.load_u32_le(body, 28)
+        code: std.bytes.load_u16_le(body, 32)
+        reversed: std.bytes.load_u16_le(body, 34) & 1 != 0
+        timestamp_min: std.bytes.load_u64_le(body, 40)
+        timestamp_max: std.bytes.load_u64_le(body, 48)
+        limit: std.bytes.load_u64_le(body, 56)
+    }
+}
+
+priv fn push_balance(mut out: std.bytes.Bytes, b: ledger.AccountBalance) {
+    out.push_u64_le(b.timestamp)
+    for amount in [b.debits_pending, b.debits_posted, b.credits_pending, b.credits_posted] { push_id(mut out, amount) }
+}
+
+priv fn load_balance(d: [u8], at: u64) -> ledger.AccountBalance {
+    ledger.AccountBalance {
+        timestamp: std.bytes.load_u64_le(d, at)
+        debits_pending: ledger.load_u128(d, at + 8)
+        debits_posted: ledger.load_u128(d, at + 24)
+        credits_pending: ledger.load_u128(d, at + 40)
+        credits_posted: ledger.load_u128(d, at + 56)
+    }
+}
+
+/// The two accounts are written as accounts, with zero for what a change doesn't say.
+priv fn push_change(mut out: std.bytes.Bytes, c: ledger.Change) {
+    out.push_u64_le(c.timestamp)
+    out.push_u32_le(place<ledger.ChangeKind>(CHANGES, c.kind).to_u32())
+    out.push_u32_le((if c.debit_account.balance is .Some(_) { 1u32 } else { 0 }) | (if c.credit_account.balance is .Some(_) { 2u32 } else { 0 }))
+    push_transfer(mut out, c.transfer)
+    for p in [c.debit_account, c.credit_account] {
+        let account = ledger.Account { id: p.id, user_data_128: p.user_data_128, user_data_64: p.user_data_64, user_data_32: p.user_data_32, ledger: c.transfer.ledger, code: p.code, timestamp: p.timestamp }
+        if p.balance is .Some(b) { account = ledger.Account { debits_pending: b.debits_pending, debits_posted: b.debits_posted, credits_pending: b.credits_pending, credits_posted: b.credits_posted, ..account } }
+        push_account(mut out, account)
+    }
+}
+
+/// `.None` when it is of a kind that a newer server knows.
+priv fn load_change(d: [u8], at: u64) -> Option<ledger.Change> {
+    let timestamp = std.bytes.load_u64_le(d, at)
+    let kind = std.bytes.load_u32_le(d, at + 8).to_u64()
+    let known = std.bytes.load_u32_le(d, at + 12)
+    if kind >= CHANGES.len() { return .None }
+    let debit = ledger.load_account(d, at + 16 + ledger.RECORD)
+    let credit = ledger.load_account(d, at + 16 + 2 * ledger.RECORD)
+    .Some(ledger.Change {
+        kind: CHANGES[kind]
+        timestamp
+        transfer: ledger.load_transfer(d, at + 16)
+        debit_account: party_of(debit, timestamp, known & 1 != 0)
+        credit_account: party_of(credit, timestamp, known & 2 != 0)
+    })
+}
+
+priv fn party_of(a: ledger.Account, timestamp: u64, known: bool) -> ledger.Party {
+    let balance = ledger.AccountBalance { timestamp, debits_pending: a.debits_pending, debits_posted: a.debits_posted, credits_pending: a.credits_pending, credits_posted: a.credits_posted }
+    ledger.Party { id: a.id, user_data_128: a.user_data_128, user_data_64: a.user_data_64, user_data_32: a.user_data_32, code: a.code, timestamp: a.timestamp, balance: if known { .Some(balance) } else { .None } }
+}
 
 priv fn code_of<T: Eq + Copy>(codes: [(T, u32)], status: T) -> u32 {
     for entry in codes { if entry.0 == status { return entry.1 } }

@@ -235,6 +235,85 @@ pub fn Client.accounts(mut c: Client, limit: u64, skip: u64 = 0) -> Vec<ledger.A
     read_accounts(c)?
 }
 
+/// The accounts that fit, oldest first. For more than `limit`, ask again with the last `timestamp`
+/// plus one as `timestamp_min`, or minus one as `timestamp_max` when reversed.
+pub fn Client.query_accounts(mut c: Client, filter: ledger.QueryFilter) -> Vec<ledger.Account>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let found = query(mut c, .QueryAccounts, filter)?
+    Vec.from_fn(found.len() / ledger.RECORD) { i => ledger.load_account(found.view_of(), i * ledger.RECORD) }
+}
+
+/// The transfers that fit, oldest first. For more than `limit`, see `query_accounts`.
+pub fn Client.query_transfers(mut c: Client, filter: ledger.QueryFilter) -> Vec<ledger.Transfer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let found = query(mut c, .QueryTransfers, filter)?
+    Vec.from_fn(found.len() / ledger.RECORD) { i => ledger.load_transfer(found.view_of(), i * ledger.RECORD) }
+}
+
+/// Asks until the server has looked at everything, which may take several requests.
+priv fn query(mut c: Client, operation: Operation, filter: ledger.QueryFilter) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let found = std.bytes.Bytes.new()
+    let f = filter
+    loop () {
+        let start = begin(mut c, operation, 0)?
+        push_filter(mut c.request, f)
+        call(mut c, start)?
+        let next = next_part(c, ledger.RECORD)?
+        found.push_bytes(c.answer.view_range(HEADER + 8, c.answer.len()))
+        f.limit = filter.limit.saturating_sub(found.len() / ledger.RECORD)
+        if next == 0 || f.limit == 0 { return found }
+        if f.reversed { f.timestamp_max = next } else { f.timestamp_min = next }
+        continue()
+    }
+}
+
+/// What the account had after each of its transfers, oldest first. Only accounts with the flag
+/// `history` keep this.
+///
+/// For what an account had at some time, ask for that time as `timestamp_max`, with `limit: 1` and
+/// `reversed: true`.
+pub fn Client.account_balances(mut c: Client, id: uint.U128, filter: ledger.BalanceFilter = .{}) -> Vec<ledger.AccountBalance>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let found: Vec<ledger.AccountBalance> = []
+    let f = filter
+    loop () {
+        let start = begin(mut c, .AccountBalances, 0)?
+        push_id(mut c.request, id)
+        for value in [f.timestamp_min, f.timestamp_max, filter.limit - found.len(), if f.reversed { 1 } else { 0 }] { c.request.push_u64_le(value) }
+        call(mut c, start)?
+        let next = next_part(c, BALANCE)?
+        for i in 0..(c.answer.len() - HEADER - 8) / BALANCE { found.push(load_balance(c.answer.view_of(), HEADER + 8 + i * BALANCE)) }
+        if next == 0 || found.len() >= filter.limit { return found }
+        if f.reversed { f.timestamp_max = next } else { f.timestamp_min = next }
+        continue()
+    }
+}
+
+/// Where to go on after this part of an answer, or zero. The rest must be items of this size.
+priv fn next_part(c: Client, size: u64) -> u64 fails { Error } {
+    let len = c.answer.len() - HEADER
+    if len < 8 || (len - 8) % size != 0 { fail Error.BadAnswer }
+    std.bytes.load_u64_le(c.answer.view_of(), HEADER)
+}
+
+/// What happened after the change at `after`, oldest first: up to `limit` changes, and fewer when
+/// one answer has no room for more. Zero starts from the beginning. For the next ones, pass the last
+/// `timestamp` you got. None means that nothing else has happened yet. Changes never come late.
+pub fn Client.changes(mut c: Client, after: u64, limit: u64 = ledger.MAX_BATCH) -> Vec<ledger.Change>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let start = begin(mut c, .Changes, 0)?
+    c.request.push_u64_le(after)
+    c.request.push_u64_le(limit)
+    call(mut c, start)?
+    let changes: Vec<ledger.Change> = []
+    for i in 0..count_of(c, CHANGE)? { changes.push(load_change(c.answer.view_of(), HEADER + i * CHANGE) ?? fail Error.BadAnswer) }
+    changes
+}
+
 /// How the server is doing. Also a good way to see whether it is there.
 pub fn Client.stats(mut c: Client) -> Stats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let start = begin(mut c, .Stats, 0)?

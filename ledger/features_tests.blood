@@ -114,6 +114,7 @@ test "a query does a limited amount of work at a time" {
                 let next = db.query_some(false, f, mut found)?
                 if next == 0 { break }
                 rounds += 1
+                f.limit = filter.limit - found.len() / RECORD
                 if f.reversed { f.timestamp_max = next } else { f.timestamp_min = next }
                 continue()
             }
