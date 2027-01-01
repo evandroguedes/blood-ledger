@@ -56,10 +56,10 @@ priv fn book_enter(mut b: Book, frame: [u8]) -> Vec<Verdict> needs { std.test.As
     let count = std.bytes.load_u64_le(frame, 40)
     if kind == 1 { return Vec.from_fn(count) { i => b.open_account(ledger.load_account(frame, ledger.RECORD * (i + 1))) } }
     if kind == 2 { return b.enter_all(Vec.from_fn(count) { i => ledger.load_transfer(frame, ledger.RECORD * (i + 1)) }, time) }
-    if kind == 3 {
+    if kind == 6 {
         for i in 0..count {
             let row = std.bytes.load_u64_le(frame, ledger.RECORD + i * 8)
-            assert b.transfers[row].status == .Pending && b.transfers[row].ends != 0 && b.transfers[row].ends <= time
+            assert b.transfers[row].status == .Pending && b.transfers[row].ends != 0 && b.transfers[row].ends <= time + i + 1 - count
             b.release(row, .Expired)
         }
     }

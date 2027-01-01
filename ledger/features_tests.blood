@@ -1,0 +1,241 @@
+/// Past balances, queries, imported events and the list of changes. `random_tests.blood` compares
+/// each with a simpler way to the same answer, and these tests show the rules.
+namespace ledger
+
+/// 2001-09-09, in nanoseconds since 1970.
+priv const THEN: u64 = 1_000_000_000_000_000_000
+
+/// The bank of `rules_tests.blood`, where Alice also keeps her balances. It begins a minute after
+/// `THEN`.
+priv fn bank_with_history() -> Db needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError } {
+    std.sys.Clock.Test.advance(std.time.nanos(THEN + 60 * NS_PER_SECOND))
+    let db = open_tuned("/bank", .EveryBatch, SMALL)?
+    errdefer abandon(move db)
+    let flags = AccountFlags { debits_must_not_exceed_credits: true }
+    let made = db.create_accounts([
+        Account { id: CASH, ledger: 1, code: 1 }
+        Account { id: ALICE, ledger: 1, code: 2, flags: AccountFlags { history: true, ..flags }, user_data_64: 5 }
+        Account { id: BOB, ledger: 1, code: 2, flags, user_data_64: 5, user_data_32: 6 }
+    ])?
+    assert made.all { r => r.status == .Created }
+    db
+}
+
+/// (debits pending, debits posted, credits pending, credits posted)
+priv fn past(list: Vec<AccountBalance>) -> Vec<(u64, u64, u64, u64)> {
+    list.map { b => (b.debits_pending.low_u64(), b.debits_posted.low_u64(), b.credits_pending.low_u64(), b.credits_posted.low_u64()) }
+}
+
+priv fn hold(t: Transfer, timeout: u32) -> Transfer { Transfer { flags: TransferFlags { pending: true }, timeout, ..t } }
+
+test "an account with history says what it had at any time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = bank_with_history()?
+        defer close(move db)?
+        let times: Vec<u64> = []
+        for t in [
+            pay(1, CASH, ALICE, 100)
+            pay(2, CASH, BOB, 7)
+            hold(pay(3, ALICE, BOB, 30), 0)
+            Transfer { id: u128(4), pending_id: u128(3), amount: u128(20), flags: TransferFlags { post_pending: true } }
+        ] {
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let made = db.create_transfers([t])?[0]
+            assert made.status == .Created
+            times.push(made.timestamp)
+        }
+        let all = db.account_balances(ALICE)?
+        assert past(all) == [(0, 0, 0, 100), (30, 0, 0, 100), (0, 20, 0, 100)]
+        assert all.map { b => b.timestamp } == [times[0], times[2], times[3]]
+        // What she had a nanosecond before the last one, and before the first.
+        assert past(db.account_balances(ALICE, .{ limit: 1, timestamp_max: times[3] - 1, reversed: true })?) == [(30, 0, 0, 100)]
+        assert db.account_balances(ALICE, .{ limit: 1, timestamp_max: times[0] - 1, reversed: true })?.len() == 0
+        assert db.account_balances(ALICE, .{ timestamp_min: times[2], timestamp_max: times[2] })?.len() == 1
+        assert past(db.account_balances(ALICE, .{ limit: 2, reversed: true })?) == [(0, 20, 0, 100), (30, 0, 0, 100)]
+        // The others don't keep theirs, and there is no account 9.
+        assert db.account_balances(BOB)?.len() == 0 && db.account_balances(u128(9))?.len() == 0
+        assert is_sound(mut db)?
+    }
+}
+
+test "a chain that fails leaves no balances and no tags" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = bank_with_history()?
+        defer close(move db)?
+        let linked = TransferFlags { linked: true }
+        let good = Transfer { user_data_32: 9, ..pay(1, CASH, ALICE, 100) }
+        assert run(mut db, [Transfer { flags: linked, ..good }, Transfer { user_data_32: 9, ..pay(2, ALICE, BOB, 101) }])? == [TransferStatus.LinkedEventFailed, .ExceedsCredits]
+        assert db.account_balances(ALICE)?.len() == 0 && db.query_transfers(QueryFilter { user_data_32: 9 })?.len() == 0 && db.changes(0, 10)?.len() == 0
+        assert run_one(mut db, Transfer { id: u128(3), ..good })? == .Created
+        assert past(db.account_balances(ALICE)?) == [(0, 0, 0, 100)] && ids(db.query_transfers(QueryFilter { user_data_32: 9 })?) == [3u64]
+        assert is_sound(mut db)?
+    }
+}
+
+test "accounts and transfers are found by what the program put in them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = bank_with_history()?
+        defer close(move db)?
+        for i in 1..=12u64 {
+            assert run_one(mut db, Transfer { user_data_128: u128(i % 2), user_data_64: i % 3, user_data_32: 6, code: (i % 4 + 1).to_u16(), ..pay(i, CASH, ALICE, 1) })? == .Created
+        }
+        // A post takes over what the pending transfer has, where it says nothing of its own.
+        assert run_one(mut db, hold(Transfer { user_data_128: u128(77), ..pay(13, CASH, ALICE, 1) }, 0))? == .Created
+        assert run_one(mut db, Transfer { id: u128(14), pending_id: u128(13), amount: POST_ALL, flags: TransferFlags { post_pending: true } })? == .Created
+        assert ids(db.query_transfers(QueryFilter { user_data_128: u128(77) })?) == [13u64, 14]
+        assert ids(db.query_transfers(QueryFilter { user_data_64: 2 })?) == [2u64, 5, 8, 11]
+        assert ids(db.query_transfers(QueryFilter { user_data_64: 2, user_data_128: u128(1) })?) == [5u64, 11]
+        assert ids(db.query_transfers(QueryFilter { user_data_32: 6, code: 2, limit: 2, reversed: true })?) == [9u64, 5]
+        assert ids(db.query_transfers(QueryFilter { code: 2 })?) == [1u64, 5, 9]
+        assert db.query_transfers(QueryFilter { user_data_32: 7 })?.len() == 0 && db.query_transfers(QueryFilter { ledger: 2 })?.len() == 0
+        // The next page begins after the last of the one before.
+        let first = db.query_transfers(QueryFilter { user_data_64: 2, limit: 3 })?
+        assert ids(db.query_transfers(QueryFilter { user_data_64: 2, timestamp_min: first[2].timestamp + 1 })?) == [11u64]
+        // The same value in an account and in a transfer, or in another field, is something else.
+        assert db.query_accounts(QueryFilter { user_data_64: 5 })?.map { a => a.id } == [ALICE, BOB]
+        assert db.query_accounts(QueryFilter { user_data_64: 5, user_data_32: 6 })?.map { a => a.id } == [BOB]
+        assert db.query_accounts(QueryFilter { user_data_64: 6 })?.len() == 0 && db.query_accounts(QueryFilter { code: 2 })?.len() == 2
+    }
+}
+
+test "a query does a limited amount of work at a time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_tuned("/bank", .Never, Tuning { cache_pages: 32768, interval: 30_000 })?
+        defer close(move db)?
+        let _ = db.create_accounts(two_accounts())?
+        for n in 0..15u64 {
+            let made = db.create_transfers(Vec.from_fn(8000) { i => Transfer { user_data_32: 1 + (i % 2).to_u32(), ..payment(n * 8000 + i + 1) } })?
+            assert made.all { r => r.status == .Created }
+        }
+        for filter in [QueryFilter { code: 9 }, QueryFilter { user_data_32: 1, code: 9 }, QueryFilter { user_data_32: 1, limit: 12_000, reversed: true }] {
+            let f = filter
+            let (rounds, found) = (1u64, std.bytes.Bytes.new())
+            loop () {
+                let next = db.query_some(false, f, mut found)?
+                if next == 0 { break }
+                rounds += 1
+                if f.reversed { f.timestamp_max = next } else { f.timestamp_min = next }
+                continue()
+            }
+            assert rounds >= 2 && rounds < 10
+            if filter.code == 0 { assert found.len() == 12_000 * RECORD }
+        }
+        assert db.query_transfers(QueryFilter { user_data_32: 1, code: 9 })?.len() == 0
+        assert db.query_transfers(QueryFilter { user_data_32: 2, limit: 100_000 })?.len() == 60_000
+        assert db.changes(0, 200_000)?.len() == 120_000
+    }
+}
+
+test "imported accounts and transfers keep their own timestamps" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(THEN + 60 * NS_PER_SECOND))
+        let db = open_tuned("/bank", .EveryBatch, SMALL)?
+        defer close(move db)?
+        let flags = AccountFlags { imported: true }
+        let old = Account { id: CASH, ledger: 1, code: 1, flags, timestamp: THEN }
+        let got = db.create_accounts([
+            old
+            Account { id: ALICE, timestamp: THEN + 10, ..old }
+            old
+            Account { id: BOB, timestamp: THEN + 10, ..old }
+            Account { id: BOB, timestamp: 0, ..old }
+            Account { id: BOB, timestamp: 1 << 63, ..old }
+            Account { id: BOB, timestamp: THEN + 61 * NS_PER_SECOND, ..old }
+            Account { id: BOB, timestamp: THEN + 20, flags: AccountFlags {}, ..old }
+            Account { id: BOB, timestamp: THEN + 20, ..old }
+        ])?
+        assert got.map { r => r.status } == [
+            AccountStatus.Created, .Created, .Exists, .ImportedEventTimestampMustNotRegress, .ImportedEventTimestampOutOfRange, .ImportedEventTimestampOutOfRange,
+            .ImportedEventTimestampMustNotAdvance, .ImportedEventExpected, .Created,
+        ]
+        assert got[0].timestamp == THEN && got[2].timestamp == THEN
+        let new = Account { id: u128(4), ledger: 1, code: 1 }
+        assert db.create_accounts([new, Account { id: u128(5), ..old }])?.map { r => r.status } == [AccountStatus.Created, .ImportedEventNotExpected]
+
+        let t = Transfer { flags: TransferFlags { imported: true }, timestamp: THEN + 30, ..pay(1, CASH, ALICE, 5) }
+        let got = db.create_transfers([
+            Transfer { timestamp: THEN + 10, ..t }
+            Transfer { timestamp: THEN + 15, credit_account_id: BOB, ..t }
+            Transfer { timestamp: THEN + 15, debit_account_id: BOB, credit_account_id: CASH, ..t }
+            Transfer { timeout: 1, flags: TransferFlags { imported: true, pending: true }, ..t }
+            t
+            t
+            Transfer { id: u128(2), ..t }
+            Transfer { id: u128(2), timestamp: 0, ..t }
+            Transfer { id: u128(2), timestamp: THEN + 99 * NS_PER_SECOND, ..t }
+            pay(2, CASH, ALICE, 1)
+            hold(pay(3, CASH, ALICE, 1), 0)
+        ])?
+        assert got.map { r => r.status } == [
+            TransferStatus.ImportedEventTimestampMustNotRegress, .ImportedEventTimestampMustPostdateCreditAccount, .ImportedEventTimestampMustPostdateDebitAccount, .ImportedEventTimeoutMustBeZero,
+            .Created, .Exists, .ImportedEventTimestampMustNotRegress, .ImportedEventTimestampOutOfRange, .ImportedEventTimestampMustNotAdvance, .ImportedEventExpected, .ImportedEventExpected,
+        ]
+        assert got[4].timestamp == THEN + 30
+        // The two halves of a payment that took two steps.
+        let held = Transfer { id: u128(3), timestamp: THEN + 40, flags: TransferFlags { imported: true, pending: true }, ..t }
+        let post = Transfer { id: u128(4), pending_id: u128(3), amount: POST_ALL, timestamp: THEN + 50, flags: TransferFlags { imported: true, post_pending: true } }
+        assert run(mut db, [held, post])? == [TransferStatus.Created, .Created]
+        assert balance(mut db, ALICE)? == (0, 0, 0, 10)
+        // What happens now comes after it, and then the past is over.
+        assert run(mut db, [pay(5, CASH, ALICE, 1), Transfer { id: u128(6), timestamp: THEN + 60, ..t }])? == [TransferStatus.Created, .ImportedEventNotExpected]
+        assert run_one(mut db, Transfer { id: u128(6), timestamp: THEN + 60, ..t })? == .ImportedEventTimestampMustNotRegress
+        assert db.query_transfers(QueryFilter { timestamp_max: THEN + 45 })?.len() == 2
+        assert is_sound(mut db)?
+    }
+}
+
+test "the changes are everything that happened, in order" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = bank_with_history()?
+        defer close(move db)?
+        assert run(mut db, [pay(1, CASH, ALICE, 100), hold(pay(2, ALICE, BOB, 10), 5), hold(pay(3, ALICE, BOB, 20), 0), hold(pay(4, CASH, BOB, 1), 5)])?.all { s => s == .Created }
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        db.expire_pending()?
+        assert run_one(mut db, Transfer { id: u128(5), pending_id: u128(3), flags: TransferFlags { void_pending: true } })? == .Created
+        let all = db.changes(0, 100)?
+        assert all.map { c => (c.transfer.id.low_u64(), c.kind) } == [
+            (1u64, ChangeKind.SinglePhase), (2, .TwoPhasePending), (3, .TwoPhasePending), (4, .TwoPhasePending), (2, .TwoPhaseExpired), (4, .TwoPhaseExpired), (5, .TwoPhaseVoided),
+        ]
+        for i in 1..all.len() { assert all[i].timestamp > all[i - 1].timestamp }
+        // Alice keeps her balances, and the cash and Bob don't.
+        let alice: Vec<AccountBalance> = []
+        for c in all {
+            assert c.debit_account.id == c.transfer.debit_account_id && c.credit_account.id == c.transfer.credit_account_id
+            for p in [c.debit_account, c.credit_account] {
+                assert p.balance is .Some(_) == (p.id == ALICE)
+                if p.balance is .Some(b) { alice.push(b) }
+            }
+        }
+        assert past(alice) == [(0, 0, 0, 100), (10, 0, 0, 100), (30, 0, 0, 100), (20, 0, 0, 100), (0, 0, 0, 100)]
+        assert all[4].debit_account.user_data_64 == 5 && all[4].credit_account.user_data_32 == 6 && all[4].credit_account.code == 2
+        // From anywhere on, and a few at a time.
+        assert db.changes(all[3].timestamp, 2)? == [all[4], all[5]]
+        assert db.changes(all[6].timestamp, 9)?.len() == 0
+        // Expiring is not in Alice's own list, as in TigerBeetle.
+        assert db.account_balances(ALICE)?.len() == 4
+    }
+}
+
+test "the newest tags are taken back in any number" (seed: u64, mut random: std.Tape) {
+    let marks = marks_new()
+    let list: Vec<(u64, u64)> = []
+    for row in 0..3000u64 {
+        // Some differ only in the half that the table does not keep.
+        let mark = (random.pick(40) * 0x0123_4567_0000_0000).wrapping_add(random.pick(3))
+        marks_add(mut marks, mark, row)
+        list.push((mark, row))
+        if random.pick(50) == 0 {
+            list.truncate(list.len() - random.pick(std.num.min(list.len(), 100)))
+            marks_truncate(mut marks, list.len())
+        }
+    }
+    for hi in 0..40u64 {
+        for lo in 0..3u64 {
+            let mark = (hi * 0x0123_4567_0000_0000).wrapping_add(lo)
+            let rows: Vec<u64> = []
+            marks_rows(marks, mark, mut rows)
+            rows.reverse()
+            assert rows == list.filter { e => e.0 == mark }.map { e => e.1 }
+        }
+    }
+}

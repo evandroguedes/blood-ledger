@@ -390,7 +390,7 @@ priv fn World.read_log(mut w: World, mut r: Replica) needs { std.sys.Fs, std.tes
     for i in 0..way.len() {
         let .Some(frame) = w.frames.remove(way[way.len() - 1 - i]) else { return assert false }
         let verdicts = book_enter(mut w.book, frame.view_of())
-        if std.bytes.load_u64_le(frame.view_of(), 32) == 3 { w.tally.expired += std.bytes.load_u64_le(frame.view_of(), 40) }
+        if std.bytes.load_u64_le(frame.view_of(), 32) == 6 { w.tally.expired += std.bytes.load_u64_le(frame.view_of(), 40) }
         w.tally.made += verdicts.count({ v => v == .Made })
         w.tally.refused += verdicts.count({ v => v == .Burnt || v == .Refused })
         w.verdicts.push(verdicts)

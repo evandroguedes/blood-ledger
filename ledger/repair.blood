@@ -8,7 +8,7 @@
 /// there. So every copy of a page comes with the sequences between which it did not change, and
 /// it fits where those overlap with the sequences between which the damaged page did not.
 ///
-///     in `accounts` or `transfers`    another replica has a copy that fits: `offer_page`, `mend_page`
+///     in a file of rows               another replica has a copy that fits: `offer_page`, `mend_page`
 ///     anywhere else                   take over the whole ledger of another: snapshot.blood
 ///
 /// Pages that nobody asks for could be damaged for years, until the good copies are gone too. So
@@ -22,7 +22,7 @@ priv struct Place {
     page: u64
 }
 
-/// A page of `accounts` or `transfers`, and the first and last sequence at which it was as the
+/// A page of a file of rows, and the first and last sequence at which it was as the
 /// disk of this replica should have it.
 @derive(Copy, Eq, Show)
 pub struct Damage {
@@ -40,6 +40,7 @@ pub fn Db.damage_at(db: Db, file: str, offset: u64) -> Option<Damage> {
     let number = match file {
         "accounts" => ACCOUNTS_FILE
         "transfers" => TRANSFERS_FILE
+        "balances" => BALANCES_FILE
         _ => return .None
     }
     if db.receiving is .Some(_) { return .None }
@@ -59,7 +60,7 @@ priv fn span_of(db: Db, key: u64) -> Damage {
 /// Whether the page belongs to the checkpoint in force.
 priv fn in_root(db: Db, key: u64) -> bool {
     let file = key >> 32
-    file <= TRANSFERS_FILE && (key & 0xffff_ffff) < pages_of(db.root.meta)[file]
+    file < ROW_FILES && (key & 0xffff_ffff) < pages_of(db.root.meta)[file]
 }
 
 /// Appends a copy of the page to `out` that did not change between two sequences, and answers
@@ -69,8 +70,7 @@ pub fn Db.offer_page(mut db: Db, want: Damage, mut out: std.bytes.Bytes) -> Opti
     let key = want.page
     let file = key >> 32
     let page = key & 0xffff_ffff
-    let rows = if file == ACCOUNTS_FILE { (db.state.accounts, ACCOUNTS_PER_PAGE) } else { (db.state.transfers, TRANSFERS_PER_PAGE) }
-    if file > TRANSFERS_FILE || page * rows.1 >= rows.0 { return .None }
+    if file >= ROW_FILES || page >= pages_for(db.state.accounts, db.state.transfers, db.state.balances)[file] { return .None }
     let root = db.root.meta.sequence
     let frame = page_find(db.state.pager, key)
     if frame == NO_FRAME || db.state.pager.flags[frame] & (DIRTY | HELD) == 0 {
@@ -99,7 +99,7 @@ pub fn Db.offer_page(mut db: Db, want: Damage, mut out: std.bytes.Bytes) -> Opti
 /// does not fit.
 pub fn Db.mend_page(mut db: Db, have: Damage, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let key = have.page
-    if db.broken || db.receiving is .Some(_) || key >> 32 > TRANSFERS_FILE || bytes.len() != PAGE || !page_is_good(bytes, key) { return false }
+    if db.broken || db.receiving is .Some(_) || key >> 32 >= ROW_FILES || bytes.len() != PAGE || !page_is_good(bytes, key) { return false }
     // Memory has it: then nobody needs the one on disk before the next checkpoint writes it anew.
     if page_find(db.state.pager, key) != NO_FRAME { return true }
     let want = span_of(db, key)
@@ -159,7 +159,7 @@ pub fn Db.scrub(mut db: Db, pages: u64) needs { std.sys.Fs } fails { Error, std.
             Error.Corrupt { file, offset } => {
                 // What is in memory as well is no loss.
                 let key = page_key(number, page)
-                if number > TRANSFERS_FILE || page_find(db.state.pager, key) == NO_FRAME { fail Error.Corrupt { file, offset } }
+                if number >= ROW_FILES || page_find(db.state.pager, key) == NO_FRAME { fail Error.Corrupt { file, offset } }
                 db.rewrite_page(key)?
             }
             e => fail e
@@ -171,10 +171,10 @@ pub fn Db.scrub(mut db: Db, pages: u64) needs { std.sys.Fs } fails { Error, std.
 /// it is and how many pages it has.
 priv fn scrub_file(db: Db, i: u64) -> Option<(u64, u64)> {
     let root = db.root
-    if i <= TRANSFERS_FILE { return .Some((i, pages_of(root.meta)[i])) }
-    let run = if i - 2 < root.runs.len() { root.runs[i - 2] } else {
+    if i < ROW_FILES { return .Some((i, pages_of(root.meta)[i])) }
+    let run = if i - ROW_FILES < root.runs.len() { root.runs[i - ROW_FILES] } else {
         let since = run_list(db.state).filter({ run => !root.runs.any({ old => old.file == run.file }) })
-        since.get_cloned(i - 2 - root.runs.len())?
+        since.get_cloned(i - ROW_FILES - root.runs.len())?
     }
     .Some((run.file, run_pages(run.entries)))
 }

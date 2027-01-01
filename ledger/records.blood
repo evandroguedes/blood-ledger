@@ -40,7 +40,7 @@ priv fn put_balances(mut out: std.bytes.Bytes, at: u64, a: Account) {
     put_u128(mut out, at + 48, a.credits_pending)
     put_u128(mut out, at + 64, a.credits_posted)
     let f = a.flags
-    out.put_u16_le(at + 118, bit(f.linked, 1) | bit(f.debits_must_not_exceed_credits, 2) | bit(f.credits_must_not_exceed_debits, 4) | bit(f.closed, 32))
+    out.put_u16_le(at + 118, bit(f.linked, 1) | bit(f.debits_must_not_exceed_credits, 2) | bit(f.credits_must_not_exceed_debits, 4) | bit(f.history, 8) | bit(f.imported, 16) | bit(f.closed, 32))
 }
 
 pub fn load_account(d: [u8], at: u64) -> Account {
@@ -60,6 +60,8 @@ pub fn load_account(d: [u8], at: u64) -> Account {
             linked: f & 1 != 0
             debits_must_not_exceed_credits: f & 2 != 0
             credits_must_not_exceed_debits: f & 4 != 0
+            history: f & 8 != 0
+            imported: f & 16 != 0
             closed: f & 32 != 0
         }
         timestamp: std.bytes.load_u64_le(d, at + 120)
@@ -81,7 +83,7 @@ pub fn put_transfer(mut out: std.bytes.Bytes, at: u64, t: Transfer) {
     out.put_u16_le(at + 116, t.code)
     let f = t.flags
     let low = bit(f.linked, 1) | bit(f.pending, 2) | bit(f.post_pending, 4) | bit(f.void_pending, 8)
-    let high = bit(f.balancing_debit, 16) | bit(f.balancing_credit, 32) | bit(f.closing_debit, 64) | bit(f.closing_credit, 128)
+    let high = bit(f.balancing_debit, 16) | bit(f.balancing_credit, 32) | bit(f.closing_debit, 64) | bit(f.closing_credit, 128) | bit(f.imported, 256)
     out.put_u16_le(at + 118, low | high)
     out.put_u64_le(at + 120, t.timestamp)
 }
@@ -109,6 +111,7 @@ pub fn load_transfer(d: [u8], at: u64) -> Transfer {
             balancing_credit: f & 32 != 0
             closing_debit: f & 64 != 0
             closing_credit: f & 128 != 0
+            imported: f & 256 != 0
         }
         timestamp: std.bytes.load_u64_le(d, at + 120)
     }

@@ -1,0 +1,247 @@
+/// Finds rows by something that many of them share: a `user_data` field, or the account whose
+/// balances they are. Only what is set is indexed, so a program that uses none of this pays nothing.
+///
+/// A tag is a mark and a row. The mark is a hash of what the rows share, so two things may have the
+/// same one, and whoever follows a mark checks each row that it leads to. Tags are sorted by mark,
+/// then row, which puts the rows of one mark next to each other in the order of time. The newest are
+/// in memory and the rest in runs, like the ids.
+namespace ledger
+
+/// What a mark stands for.
+priv const TRANSFER_MARK: u64 = 1
+priv const ACCOUNT_MARK: u64 = 2
+priv const HISTORY_MARK: u64 = 3
+
+@inline
+priv fn mark_of(kind: u64, field: u64, hi: u64, lo: u64) -> u64 {
+    std.hash.mix64(lo ^ std.hash.mix64(hi ^ std.hash.mix64(kind << 32 | field)))
+}
+
+@inline
+priv fn mark_128(kind: u64, data: uint.U128) -> u64 {
+    let (hi, lo) = data.split()
+    mark_of(kind, 128, hi, lo)
+}
+
+@inline
+priv fn mark_64(kind: u64, data: u64) -> u64 { mark_of(kind, 64, 0, data) }
+
+@inline
+priv fn mark_32(kind: u64, data: u32) -> u64 { mark_of(kind, 32, 0, data.to_u64()) }
+
+// --- The newest tags ---
+
+@derive(Copy)
+priv struct Tag {
+    mark: u64
+    row: u64
+    /// The place of the tag before it with the same mark, plus one. Zero is none.
+    older: u64
+}
+
+/// A hash table from each mark to its newest tag.
+priv struct Marks {
+    /// In the order they were added.
+    entries: Vec<Tag>
+    /// Zero when empty, else 32 bits of the mark in the high half and the place of its newest tag
+    /// plus one in the low half.
+    slots: Vec<u64>
+    shift: u64
+}
+
+priv fn marks_new() -> Marks { Marks { entries: [], slots: Vec.filled(1024, 0u64), shift: 22 } }
+
+/// The slot that has the mark, or the empty one where it would go.
+@inline
+priv fn marks_slot(m: Marks, mark: u64) -> u64 {
+    let mask = m.slots.len() - 1
+    let at = (mark >> 32) >> m.shift
+    loop () {
+        let slot = m.slots[at]
+        if slot == 0 || (slot >> 32 == mark >> 32 && m.entries[(slot & 0xffff_ffff) - 1].mark == mark) { return at }
+        at = (at + 1) & mask
+        continue()
+    }
+}
+
+priv fn marks_add(mut m: Marks, mark: u64, row: u64) {
+    if (m.entries.len() + 1) * 2 > m.slots.len() { marks_grow(mut m) }
+    let at = marks_slot(m, mark)
+    m.entries.push(Tag { mark, row, older: m.slots[at] & 0xffff_ffff })
+    m.slots[at] = (mark & 0xffff_ffff_0000_0000) | m.entries.len()
+}
+
+@cold
+priv fn marks_grow(mut m: Marks) {
+    let size = m.slots.len() * 2
+    m.shift -= 1
+    let old = std.mem.replace(mut m.slots, Vec.filled(size, 0u64))
+    for slot in old {
+        if slot != 0 { place(mut m.slots, slot, m.shift) }
+    }
+}
+
+/// Takes back all but the first `count` tags. The newest goes first, so a slot that becomes empty
+/// was the last one to be filled, and no other's path leads over it.
+priv fn marks_truncate(mut m: Marks, count: u64) {
+    while m.entries.len() > count {
+        let last = m.entries[m.entries.len() - 1]
+        let at = marks_slot(m, last.mark)
+        m.slots[at] = if last.older == 0 { 0 } else { (last.mark & 0xffff_ffff_0000_0000) | last.older }
+        m.entries.truncate(m.entries.len() - 1)
+    }
+}
+
+/// Empties the table but keeps its memory.
+priv fn marks_clear(mut m: Marks) {
+    if m.entries.len() == 0 { return }
+    m.entries.clear()
+    let size = m.slots.len()
+    std.slice.fill<u64>(mut m.slots.slice_mut(0, size), 0)
+}
+
+/// Adds the rows of a mark to `rows`, newest first.
+priv fn marks_rows(m: Marks, mark: u64, mut rows: Vec<u64>) {
+    let slot = m.slots[marks_slot(m, mark)]
+    let next = slot & 0xffff_ffff
+    while next != 0 {
+        let tag = m.entries[next - 1]
+        rows.push(tag.row)
+        next = tag.older
+    }
+}
+
+// --- All tags ---
+
+priv struct Tags {
+    recent: Marks
+    /// The tags that the checkpoint in progress is writing to a run.
+    frozen: Marks
+    runs: Runs
+    /// How many were added since merging last did its part.
+    added: u64
+}
+
+priv fn tags_new() -> Tags { Tags { recent: marks_new(), frozen: marks_new(), runs: runs_new(), added: 0 } }
+
+@inline
+priv fn tags_add(mut t: Tags, mark: u64, row: u64) {
+    marks_add(mut t.recent, mark, row)
+    t.added += 1
+}
+
+/// What a run answers when asked for the next row of a mark.
+@derive(Copy)
+priv enum Peek {
+    Unknown
+    Row { row: u64 }
+    /// There is none any more.
+    End
+}
+
+/// Walks along the rows of one mark, up or down.
+priv struct Trail {
+    mark: u64
+    down: bool
+    /// The rows that are in memory, newest first.
+    near: Vec<u64>
+    peeks: Vec<Peek>
+}
+
+priv fn trail_new(t: Tags, mark: u64, down: bool) -> Trail {
+    let near: Vec<u64> = []
+    marks_rows(t.recent, mark, mut near)
+    marks_rows(t.frozen, mark, mut near)
+    Trail { mark, down, near: move near, peeks: Vec.filled(t.runs.list.len(), Peek.Unknown) }
+}
+
+/// The first row of the trail at or after `row`, or at or before it when the trail goes down. From
+/// one call to the next, `row` may only move in the trail's direction.
+priv fn trail_next(mut p: Pager, runs: Runs, mut t: Trail, row: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let best: Option<u64> = .None
+    // `near` goes down. The rows above `row` come first.
+    let above = std.slice.partition_point(t.near.view_of(), |r| r > row)
+    if t.down {
+        if above < t.near.len() { best = .Some(t.near[above]) }
+    } else if above < t.near.len() && t.near[above] == row {
+        best = .Some(row)
+    } else if above > 0 {
+        best = .Some(t.near[above - 1])
+    }
+    for i in 0..runs.list.len() {
+        let stale = match t.peeks[i] {
+            .Unknown => true
+            .Row { row: r } => if t.down { r > row } else { r < row }
+            .End => false
+        }
+        if stale {
+            t.peeks[i] = match run_seek(mut p, runs.list[i], Key { hi: t.mark, lo: row }, t.down)? {
+                .Some(key) => if key.hi == t.mark { .Row { row: key.lo } } else { .End }
+                .None => .End
+            }
+        }
+        if t.peeks[i] is .Row { row: r } {
+            best = match best {
+                .Some(b) => .Some(if t.down { std.num.max(b, r) } else { std.num.min(b, r) })
+                .None => .Some(r)
+            }
+        }
+    }
+    best
+}
+
+/// The first key of the run at or after `key`, or the last one at or before it when looking `down`.
+priv fn run_seek(mut p: Pager, run: Run, key: Key, down: bool) -> Option<Key> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if key_less(key, run.fences[0]) { return if down { .None } else { .Some(run.fences[0]) } }
+    if key_less(run.last, key) { return if down { .Some(run.last) } else { .None } }
+    let segment = segment_of(run, key)
+    let len = segment_len(run.entries, segment)
+    let base = page_key(run.file, segment * SEGMENT_PAGES)
+    // The first key of the segment is not above `key`, so there is such a page and such an entry.
+    let fences = page_load(mut p, base)? * PAGE
+    let page = search_keys(p.frames.view_range(fences, fences + PAGE), 16, data_pages(len), key)
+    let after: Option<Key> = if page < data_pages(len) { .Some(load_key(p.frames.view_of(), fences + page * 16)) } else if segment + 1 < run.fences.len() { .Some(run.fences[segment + 1]) } else { .None }
+    let data = page_load(mut p, base + filter_pages(len) + page)? * PAGE
+    let count = std.num.min(len - (page - 1) * ENTRIES_PER_PAGE, ENTRIES_PER_PAGE)
+    let found = search_keys(p.frames.view_range(data, data + PAGE), ENTRY, count, key)
+    let at = load_key(p.frames.view_of(), data + (found - 1) * ENTRY)
+    if down || at == key { return .Some(at) }
+    if found < count { .Some(load_key(p.frames.view_of(), data + found * ENTRY)) } else { after }
+}
+
+// --- Ledgers from before there were tags ---
+
+/// How many tags to collect before they go to a run.
+priv const TAG_CHUNK: u64 = 1_000_000
+
+/// Gives every row its tags, for a ledger from before version 3. The next checkpoint makes it last.
+priv fn tag_all_rows(mut s: State) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    for table in [ACCOUNTS_FILE, TRANSFERS_FILE] {
+        let end = table_rows(s, table)
+        let row: u64 = 0
+        while row < end {
+            let stop = std.num.min(row + 64 * table_per_page(table), end)
+            bytes.clear()
+            read_current(s.pager, table, row / table_per_page(table), (stop - row + table_per_page(table) - 1) / table_per_page(table), mut bytes)?
+            for i in 0..stop - row {
+                let at = place_of(table, i)
+                let view = bytes.view_of()
+                add_tags(mut s.tags, kind_of(table), row + i, load_u128(view, at + 80), std.bytes.load_u64_le(view, at + 96), std.bytes.load_u32_le(view, at + 104))
+            }
+            if s.tags.recent.entries.len() >= TAG_CHUNK { tags_to_run(mut s)? }
+            row = stop
+        }
+    }
+}
+
+/// Writes the tags in memory to a run.
+priv fn tags_to_run(mut s: State) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let entries = s.tags.recent.entries.map({ tag => Entry { key: Key { hi: tag.mark, lo: tag.row }, value: 0 } })
+    marks_clear(mut s.tags.recent)
+    entries.sort_unstable()
+    let merge = Merge { sources: [source_of_entries(move entries)], writer: run_create(mut s.pager)?, inputs: [], level: 0, left: 0, owed: 0 }
+    while !merge_step(mut s.pager, mut merge)? {}
+    let Merge { writer, .. } = move merge
+    if run_finish(mut s.pager, move writer, 0)? is .Some(run) { s.tags.runs.list.push(run) }
+}

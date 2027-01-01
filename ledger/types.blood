@@ -29,6 +29,10 @@ pub struct AccountFlags {
     pub debits_must_not_exceed_credits: bool = false
     /// Refuses transfers that would take credits past posted debits (an asset).
     pub credits_must_not_exceed_debits: bool = false
+    /// Keeps the balances after every transfer, for `account_balances`. Can't be turned on later.
+    pub history: bool = false
+    /// Brings in an account that exists elsewhere, with its own `timestamp`.
+    pub imported: bool = false
     /// Refuses every transfer except voiding a pending one.
     pub closed: bool = false
 }
@@ -51,7 +55,8 @@ pub struct Account {
     /// Your chart-of-accounts code.
     pub code: u16
     pub flags: AccountFlags = AccountFlags {}
-    /// When it was created, in nanoseconds since 1970. Set by the ledger: send zero.
+    /// When it was created, in nanoseconds since 1970. Set by the ledger: send zero, unless it is
+    /// `imported`.
     pub timestamp: u64 = 0
 }
 
@@ -73,6 +78,8 @@ pub struct TransferFlags {
     pub closing_debit: bool = false
     /// Closes the credit account. Needs `pending`; voiding the transfer reopens the account.
     pub closing_credit: bool = false
+    /// Brings in a transfer that happened elsewhere, with its own `timestamp`.
+    pub imported: bool = false
 }
 
 /// One movement of `amount` from the debit account to the credit account. Never changes once made.
@@ -94,7 +101,8 @@ pub struct Transfer {
     /// Your code for why the money moved.
     pub code: u16 = 0
     pub flags: TransferFlags = TransferFlags {}
-    /// When it was created, in nanoseconds since 1970. Set by the ledger: send zero.
+    /// When it was created, in nanoseconds since 1970. Set by the ledger: send zero, unless it is
+    /// `imported`.
     pub timestamp: u64 = 0
 }
 
@@ -115,7 +123,13 @@ pub enum AccountStatus {
     Created
     LinkedEventFailed
     LinkedEventChainOpen
+    /// The first event of the batch is imported and this one is not, or the other way round.
+    ImportedEventExpected
+    ImportedEventNotExpected
     TimestampMustBeZero
+    ImportedEventTimestampOutOfRange
+    /// It is not in the past.
+    ImportedEventTimestampMustNotAdvance
     IdMustNotBeZero
     IdMustNotBeIntMax
     ExistsWithDifferentFlags
@@ -132,6 +146,8 @@ pub enum AccountStatus {
     CreditsPostedMustBeZero
     LedgerMustNotBeZero
     CodeMustNotBeZero
+    /// It is not later than that of the last account, or a transfer has it.
+    ImportedEventTimestampMustNotRegress
 }
 
 /// What happened to one transfer of a batch.
@@ -140,7 +156,13 @@ pub enum TransferStatus {
     Created
     LinkedEventFailed
     LinkedEventChainOpen
+    /// The first event of the batch is imported and this one is not, or the other way round.
+    ImportedEventExpected
+    ImportedEventNotExpected
     TimestampMustBeZero
+    ImportedEventTimestampOutOfRange
+    /// It is not in the past.
+    ImportedEventTimestampMustNotAdvance
     IdMustNotBeZero
     IdMustNotBeIntMax
     ExistsWithDifferentFlags
@@ -187,6 +209,11 @@ pub enum TransferStatus {
     PendingTransferAlreadyPosted
     PendingTransferAlreadyVoided
     PendingTransferExpired
+    /// It is not later than that of the last transfer, made or expired, or an account has it.
+    ImportedEventTimestampMustNotRegress
+    ImportedEventTimestampMustPostdateDebitAccount
+    ImportedEventTimestampMustPostdateCreditAccount
+    ImportedEventTimeoutMustBeZero
     DebitAccountAlreadyClosed
     CreditAccountAlreadyClosed
     OverflowsDebitsPending

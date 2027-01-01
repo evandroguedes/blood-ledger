@@ -154,8 +154,8 @@ pub linear struct Db {
     priv scrubbed: Place
     /// Events since the last checkpoint began.
     priv since: u64
-    /// How many pages of transfers and accounts were written as soon as they were full.
-    priv written: [u64; 2]
+    /// How many pages of each file of rows were written as soon as they were full.
+    priv written: [u64; 3]
     priv broken: bool
 }
 
@@ -326,7 +326,8 @@ pub fn Db.stage_expiry(mut db: Db, term: u64) -> Expiry needs { std.sys.Fs, std.
     }
     db.frame.resize(RECORD + rows.len() * 8, 0)
     for i in 0..rows.len() { db.frame.put_u64_le(RECORD + i * 8, rows[i]) }
-    write_frame(mut db, .Expire, rows.len(), timestamp, done, term)?
+    // Each gets a timestamp of its own, and none may be before the time it was due.
+    write_frame(mut db, .Expire, rows.len(), timestamp + rows.len() - 1, done, term)?
     .Staged
 }
 
@@ -425,7 +426,15 @@ priv fn run_frame(mut db: Db, bytes: [u8], live: bool) -> Committed needs { std.
             for i in 0..count { rows.push(std.bytes.load_u64_le(bytes, RECORD + i * 8)) }
             prepare_expiry(mut db.state, rows)?
             db.broken = true
-            expire(mut db.state, rows, header.done, header.timestamp)?
+            expire(mut db.state, rows, header.done, header.timestamp, true)?
+            .Other
+        }
+        .ExpireTogether => {
+            let rows = Vec.with_capacity<u64>(count)
+            for i in 0..count { rows.push(std.bytes.load_u64_le(bytes, RECORD + i * 8)) }
+            prepare_expiry(mut db.state, rows)?
+            db.broken = true
+            expire(mut db.state, rows, header.done, header.timestamp, false)?
             .Other
         }
         .Nothing => {
@@ -627,7 +636,8 @@ priv fn next_timestamp(db: Db, count: u64) -> u64 needs { std.sys.Clock } {
 /// The most pages a batch can change.
 priv fn pages_changed(kind: FrameKind, count: u64) -> u64 {
     // A transfer changes two accounts, and at worst a pending transfer far back.
-    if kind == .Accounts { count / ACCOUNTS_PER_PAGE + 2 } else { count * 3 }
+    // It adds a row of balances for each of them that has a history.
+    if kind == .Accounts { count / ACCOUNTS_PER_PAGE + 2 } else { count * 3 + count * 2 / BALANCES_PER_PAGE + 2 }
 }
 
 /// Checks that a batch may be staged. When it will run next, also makes sure that memory can hold
@@ -695,11 +705,14 @@ priv fn sync_log(db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync(db.log, .Stable) catch { e => fail named(e, log_path(db.dir, db.log_number)) }
 }
 
+/// How many pages of each file of rows are full.
+priv fn full_pages(s: State) -> [u64; 3] { [s.accounts / ACCOUNTS_PER_PAGE, s.transfers / TRANSFERS_PER_PAGE, s.balances / BALANCES_PER_PAGE] }
+
 /// Does the background work that the batch pays for.
 priv fn end_batch(mut db: Db, count: u64, live: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     // Full pages of new rows go out now, so that a checkpoint finds little left to write.
-    let full = [db.state.accounts / ACCOUNTS_PER_PAGE, db.state.transfers / TRANSFERS_PER_PAGE]
-    for file in 0..2u64 {
+    let full = full_pages(db.state)
+    for file in 0..ROW_FILES {
         if full[file] > db.written[file] {
             page_write_new(mut db.state.pager, file, db.written[file], full[file])?
             db.written[file] = full[file]
@@ -729,12 +742,20 @@ priv fn background(mut db: Db, count: u64) needs { std.sys.Fs } fails { Error, s
         }
         if !complete { db.checkpoint = .Some(c) }
     }
-    merge_runs(mut db.state, count)?
+    let tags = std.mem.replace(mut db.state.tags.added, 0)
+    merge_runs(mut db.state, count, tags)?
 }
 
-priv fn merge_runs(mut s: State, count: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn is_merging(s: State) -> bool {
+    s.account_index.runs.merges.len() + s.transfer_index.runs.merges.len() + s.expiries.runs.merges.len() + s.tags.runs.merges.len() + s.expired.runs.merges.len() > 0
+}
+
+/// `count` events added `tags` tags.
+priv fn merge_runs(mut s: State, count: u64, tags: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     runs_work(mut s.pager, mut s.account_index.runs, count, ZERO_KEY)?
     runs_work(mut s.pager, mut s.transfer_index.runs, count, ZERO_KEY)?
+    runs_work(mut s.pager, mut s.tags.runs, tags, ZERO_KEY)?
+    runs_work(mut s.pager, mut s.expired.runs, count, ZERO_KEY)?
     if s.expiries.runs.merges.len() > 0 {
         runs_work(mut s.pager, mut s.expiries.runs, count, s.expiries.done)?
         expiries_set_cursors(mut s.pager, mut s.expiries)?
@@ -756,8 +777,8 @@ pub fn Db.tick(mut db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { E
         let c = c
         if !step(mut db, mut c)? { db.checkpoint = .Some(c) }
     } else {
-        merge_runs(mut db.state, SEGMENT_ENTRIES / 2)?
-        more = db.state.account_index.runs.merges.len() + db.state.transfer_index.runs.merges.len() + db.state.expiries.runs.merges.len() > 0
+        merge_runs(mut db.state, SEGMENT_ENTRIES / 2, SEGMENT_ENTRIES / 2)?
+        more = is_merging(db.state)
     }
     db.broken = false
     more
@@ -835,7 +856,7 @@ priv fn step(mut db: Db, mut c: Checkpoint) -> bool needs { std.sys.Fs } fails {
     }
     if !checkpoint_step(mut db.state, mut c)? { return false }
     db.needed_log = c.meta.log
-    db.root = Root { meta: c.meta, runs: std.mem.take(mut c.runs) }
+    db.root = Root { meta: c.meta, runs: std.mem.take(mut c.runs), old: false }
     drop_old_logs(mut db)?
     true
 }
@@ -879,6 +900,8 @@ priv fn open_tuned(path: str, sync: Sync, tuning: Tuning) -> Db needs { std.sys.
     let db = open_checkpoint(path, sync, tuning)?
     errdefer abandon(move db)
     replay(mut db)?
+    // Brings files from before version 3 up to date at once, rather than every time until the next checkpoint.
+    if db.root.old { db.checkpoint_now()? }
     db
 }
 
@@ -905,7 +928,7 @@ priv fn open_checkpoint(path: str, sync: Sync, tuning: Tuning) -> Db needs { std
     Db {
         dir
         lock: move lock
-        written: [state.accounts / ACCOUNTS_PER_PAGE, state.transfers / TRANSFERS_PER_PAGE]
+        written: full_pages(state)
         state: move state
         sync
         tuning
@@ -952,6 +975,8 @@ priv fn open_root(dir: str, tuning: Tuning) -> Opened needs { std.sys.Fs } fails
     errdefer state_close(move state)
     file_open(mut state.pager, ACCOUNTS_FILE, .ReadWrite)?
     file_open(mut state.pager, TRANSFERS_FILE, .ReadWrite)?
+    // Ledgers from before version 3 have none.
+    file_open(mut state.pager, BALANCES_FILE, .ReadWriteCreate)?
     let root = std.sys.Fs.open("$dir/checkpoint", .Read)?
     state.pager.files.push_linear(OpenFile { number: CHECKPOINT_FILE, fd: move root })
     let loaded = checkpoint_load(state.pager)?
@@ -963,7 +988,7 @@ priv fn open_root(dir: str, tuning: Tuning) -> Opened needs { std.sys.Fs } fails
         std.sys.IoError { kind: .NotFound, .. } => fail Error.Corrupt { file: "log-$first", offset: 0 }
         e => fail e
     }
-    Opened { state: move state, log: move log, root: Root { meta: loaded.meta, runs: loaded.runs } }
+    Opened { state: move state, log: move log, root: Root { meta: loaded.meta, runs: loaded.runs, old: loaded.old } }
 }
 
 /// Goes back to what is on the disk, as if the ledger had been closed by a crash and opened again.
@@ -975,7 +1000,7 @@ pub fn Db.reload(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError
     // The memory of the old state goes before the new one takes as much.
     state_close(std.mem.replace(mut db.state, state_new(pager_new(db.dir, 16))))
     let Opened { state, log, root } = open_root(db.dir, db.tuning)?
-    db.written = [state.accounts / ACCOUNTS_PER_PAGE, state.transfers / TRANSFERS_PER_PAGE]
+    db.written = full_pages(state)
     state_close(std.mem.replace(mut db.state, move state))
     std.sys.Fs.close_quiet(std.mem.replace(mut db.log, move log))
     let m = root.meta
@@ -1012,7 +1037,7 @@ priv fn ledger_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error, s
     }
     let names = entries.map { entry => entry.name.clone() }
     for name in names {
-        let fixed: Vec<str> = ["lock", "accounts", "transfers", "checkpoint", "checkpoint.new", "log.new", "replica", "replica.new", "pinned", "damaged", "lost+found"]
+        let fixed: Vec<str> = ["lock", "accounts", "transfers", "balances", "checkpoint", "checkpoint.new", "log.new", "replica", "replica.new", "pinned", "damaged", "lost+found"]
         let ours = fixed.contains(name) || number_after(name, "log-") is .Some(_) || number_after(name, "run-") is .Some(_)
         if !ours { fail Error.NotALedger }
     }
@@ -1024,7 +1049,7 @@ priv fn ledger_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error, s
 priv fn create_ledger(dir: str, over_rows: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let p = pager_new(dir, 16)
     defer pager_close(move p)
-    for number in [ACCOUNTS_FILE, TRANSFERS_FILE] {
+    for number in 0..ROW_FILES {
         file_open(mut p, number, .ReadWriteCreate)?
         // Rows without a checkpoint mean that the checkpoint was lost, not that this is new.
         if !over_rows && std.sys.Fs.size(p.files.view_linear()[number].fd)? > 0 { fail Error.Corrupt { file: "checkpoint", offset: 0 } }
@@ -1033,7 +1058,7 @@ priv fn create_ledger(dir: str, over_rows: bool) needs { std.sys.Fs } fails { Er
     file_open(mut p, CHECKPOINT_FILE, .ReadWriteCreateTrunc)?
     // The directory's own name must survive power loss too.
     sync_dir(std.path.parent(dir) ?? "")?
-    commit(mut p, Meta { sequence: 0, log: 1, accounts: 0, transfers: 0, last_timestamp: 0, done: ZERO_KEY, sum: 0, term: 0 }, [], [])?
+    commit(mut p, Meta { sequence: 0, log: 1, accounts: 0, transfers: 0, balances: 0, last_timestamp: 0, done: ZERO_KEY, sum: 0, term: 0 }, [], [])?
 }
 
 /// Deletes what a crash left behind: files that the checkpoint does not mention.

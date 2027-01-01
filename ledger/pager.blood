@@ -15,8 +15,12 @@ priv const PAGE_BODY: u64 = 4088
 
 priv const ACCOUNTS_FILE: u64 = 0
 priv const TRANSFERS_FILE: u64 = 1
+/// What accounts with the flag `history` had after each transfer.
+priv const BALANCES_FILE: u64 = 2
+/// How many of these files of rows there are. They come first.
+priv const ROW_FILES: u64 = 3
 /// A checkpoint being written, or being copied to its places.
-priv const CHECKPOINT_FILE: u64 = 2
+priv const CHECKPOINT_FILE: u64 = 0xffff_fffe
 /// Pages of a pinned checkpoint that were overwritten since: see snapshot.blood.
 priv const PINNED_FILE: u64 = 0xffff_ffff
 /// The first number for runs. A number is never used twice.
@@ -54,8 +58,8 @@ priv linear struct Pager {
     next_file: u64
     /// Runs that no longer count, to be deleted once a checkpoint without them is in place.
     garbage: Vec<u64>
-    /// How many pages of `accounts` and `transfers` belong to the last checkpoint.
-    fixed: [u64; 2]
+    /// How many pages of each file of rows belong to the last checkpoint.
+    fixed: [u64; 3]
     /// How many frames cannot be reused before a checkpoint finishes.
     stuck: u64
     /// The frames marked `HELD`.
@@ -79,7 +83,7 @@ priv fn pager_new(dir: str, frames: u64) -> Pager {
         hand: 0
         next_file: FIRST_RUN
         garbage: []
-        fixed: [0, 0]
+        fixed: [0, 0, 0]
         stuck: 0
         held: []
         pin: .None
@@ -100,6 +104,7 @@ priv fn pager_close(move p: Pager) needs { std.sys.Fs } {
 priv fn file_name(number: u64) -> str {
     if number == ACCOUNTS_FILE { return "accounts" }
     if number == TRANSFERS_FILE { return "transfers" }
+    if number == BALANCES_FILE { return "balances" }
     if number == CHECKPOINT_FILE { return "checkpoint.new" }
     if number == PINNED_FILE { return "pinned" }
     "run-$number"
@@ -191,7 +196,7 @@ priv fn unreadable(p: Pager, number: u64, first: u64, count: u64) -> u64 needs {
     fail std.sys.IoError { path: file_path(p, number), kind: .Other { code: 5 } }
 }
 
-/// Appends pages of `accounts` or `transfers` to `into` as they are now, whether that is in
+/// Appends pages of a file of rows to `into` as they are now, whether that is in
 /// memory or in the file, without changing what is in memory.
 priv fn read_current(p: Pager, number: u64, first: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let start = into.len()
@@ -299,7 +304,7 @@ priv fn page_changed(mut p: Pager, frame: u64) {
 @inline
 priv fn is_fixed(p: Pager, key: u64) -> bool {
     let file = key >> 32
-    file <= TRANSFERS_FILE && (key & 0xffff_ffff) < p.fixed[file]
+    file < ROW_FILES && (key & 0xffff_ffff) < p.fixed[file]
 }
 
 /// Puts the checksum at the end of a page.

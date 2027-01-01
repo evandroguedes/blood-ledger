@@ -17,6 +17,7 @@ priv struct Step {
     seconds: u64
     batch: Vec<Transfer>
     checkpoint: bool
+    imported: bool
 }
 
 /// The ledger after a step, by how many batches its log had by then.
@@ -32,7 +33,7 @@ priv fn random_life(mut random: std.Tape) -> Life {
     let life = Life { big: random.pick(4) == 0, steps: [] }
     let next_id: u64 = 1
     for _ in 0..10u64 {
-        life.steps.push(Step { seconds: random.pick(4) + 1, batch: random_batch(mut random, mut next_id, life.big), checkpoint: random.pick(6) == 0 })
+        life.steps.push(Step { seconds: random.pick(4) + 1, batch: random_batch(mut random, mut next_id, life.big), checkpoint: random.pick(6) == 0, imported: random.pick(4) == 0 })
     }
     life
 }
@@ -53,7 +54,7 @@ priv fn live(life: Life, mut confirmed: u64, mut notes: Vec<Noted>, take_notes: 
         std.sys.Clock.Test.advance(std.time.nanos(step.seconds * NS_PER_SECOND))
         // Each batch of them is a state of its own.
         while expire_some(mut db)? { note_state(mut db, mut confirmed, mut notes, take_notes)? }
-        let _ = db.create_transfers(step.batch)?
+        let _ = db.create_transfers(if step.imported { as_imported(step.batch, db.state.last_timestamp) } else { step.batch.clone() })?
         note_state(mut db, mut confirmed, mut notes, take_notes)?
         if step.checkpoint { db.checkpoint_now()? }
     }
@@ -118,10 +119,10 @@ test "power loss at every write, sync and rename keeps every confirmed batch" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
         let hold = Transfer { flags: TransferFlags { pending: true }, timeout: 2, ..payment(1) }
         let life = Life { big: false, steps: [
-            Step { seconds: 1, batch: [hold, payment(2), payment(3)], checkpoint: false }
-            Step { seconds: 1, batch: [payment(4), payment(5), payment(6), payment(7)], checkpoint: false }
-            Step { seconds: 1, batch: [payment(8), payment(9)], checkpoint: true }
-            Step { seconds: 1, batch: [payment(10)], checkpoint: false }
+            Step { seconds: 1, batch: [hold, payment(2), payment(3)], checkpoint: false, imported: false }
+            Step { seconds: 1, batch: [payment(4), payment(5), payment(6), payment(7)], checkpoint: false, imported: false }
+            Step { seconds: 1, batch: [payment(8), payment(9)], checkpoint: true, imported: false }
+            Step { seconds: 1, batch: [payment(10)], checkpoint: false, imported: false }
         ] }
         new_disk(0, false)?
         let confirmed: u64 = 0
