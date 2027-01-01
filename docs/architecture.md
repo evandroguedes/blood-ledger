@@ -50,10 +50,10 @@ A fixed number of pages is in memory, 256 MiB by default. When a page is needed 
 for longest goes, more or less (the clock algorithm).
 
 Ids are the hard part: each new transfer must be compared with all earlier ids, and there may be billions. The newest
-ids are in a hash table. At each checkpoint they are sorted and written to a run. Whenever there are four runs of one
-size, they are merged into one, so there are never many. Each run has a Bloom filter, which rules out 99 of 100 ids
-that are not there by reading one page. And when ids grow over time, as those of `new_id()` do, a new id is larger than
-everything in the runs, and nothing is read at all.
+ids are in memory, with a hash table for those that did not simply grow. At each checkpoint they are sorted and
+written to a run. Whenever there are four runs of one size, they are merged into one, so there are never many. Each
+run has a Bloom filter, which rules out 99 of 100 ids that are not there by reading one page. And when ids grow over
+time, as those of `new_id()` do, a new id is larger than everything in the runs, and nothing is read at all.
 
 An account's history needs no index of its own. Each transfer remembers the previous transfer of both its accounts, so
 the history is a list to walk along, newest first.
@@ -69,7 +69,9 @@ value, and the row. Tags are kept like ids, with the newest in memory and the re
 value are next to each other there, in the order of time. A query follows the tags of each field that it asks for, and
 skips ahead to where the others are, until all agree on a row. Then it reads the row itself, so two values with the same
 hash do no harm. Adding a tag to those in memory is only adding to a list. The table that finds them there is brought up
-to date when a query needs it, so a program that only writes doesn't pay for it.
+to date when a query needs it, so a program that only writes doesn't pay for it. At a checkpoint the tags are divided by
+the first bits of their hashes, and each part is sorted on its own. Their runs have no Bloom filters, because a query
+asks for a range of rows and not for one tag.
 
 **Past balances** have a tag too, for their account. Each transfer also knows which ones it led to, which is how the
 list of changes has the balances of that moment.
@@ -101,9 +103,11 @@ checkpoint are never changed in their place while they are still needed:
 
 ## Opening after a crash
 
-1. Read `checkpoint` and check it. Copy its pages to their places again.
-2. Delete files that it doesn't mention: work that was not finished.
-3. Run the batches in the log again.
+1. Read `checkpoint` and check it.
+2. Sync the directory, in case the rename of that checkpoint is not on the disk yet. Then delete files that it doesn't
+   mention: work that was not finished.
+3. Copy its pages to their places again.
+4. Run the batches in the log again.
 
 If the log ends in the middle of a batch, the power went while it was written. Nobody was told that it was saved, so it
 is dropped. Damage anywhere else is reported, and nothing is changed: see
