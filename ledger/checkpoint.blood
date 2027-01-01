@@ -92,8 +92,11 @@ priv struct Checkpoint {
     tree: u64
     /// The expiries to write.
     expiries: Vec<Key>
-    /// How many entries of the current set were sorted.
+    /// How many entries of the current set were sorted, or for tags, dealt into `parts`.
     sorted: u64
+    /// The tags, divided by the first bits of their marks, and how many parts were sorted.
+    parts: Vec<Vec<Tag>>
+    parts_sorted: u64
     sources: Vec<Source>
     writing: Option<Merge>
     copied: u64
@@ -122,7 +125,7 @@ priv fn checkpoint_begin(mut s: State, sequence: u64, log: u64, sum: u64, term: 
     s.expired.frozen = std.mem.take(mut s.expired.recent)
 
     let entries = s.account_index.frozen.entries.len() + s.transfer_index.frozen.entries.len() + expiries.len() + s.tags.frozen.entries.len() + s.expired.frozen.len()
-    let steps = 8 + entries / SORT_ENTRIES + entries / SEGMENT_ENTRIES + pages.len() / COPY_PAGES
+    let steps = 8 + (entries + s.tags.frozen.entries.len()) / SORT_ENTRIES + entries / SEGMENT_ENTRIES + pages.len() / COPY_PAGES
     Checkpoint {
         meta: Meta { sequence, log, accounts: s.accounts, transfers: s.transfers, balances: s.balances, last_timestamp: s.last_timestamp, done: s.expiries.done, sum, term }
         pages: move pages
@@ -131,6 +134,8 @@ priv fn checkpoint_begin(mut s: State, sequence: u64, log: u64, sum: u64, term: 
         tree: ACCOUNT_IDS
         expiries: move expiries
         sorted: 0
+        parts: []
+        parts_sorted: 0
         sources: []
         writing: .None
         copied: 0
@@ -186,11 +191,12 @@ priv fn checkpoint_step(mut s: State, mut c: Checkpoint) -> bool needs { std.sys
 
 /// Sorts the next entries of the set the checkpoint is at.
 priv fn sort_step(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if c.tree == TAGS && s.tags.frozen.entries.len() > 0 { return sort_tags(mut s, mut c)? }
     let total = match c.tree {
         ACCOUNT_IDS => s.account_index.frozen.entries.len()
         TRANSFER_IDS => s.transfer_index.frozen.entries.len()
         EXPIRIES => c.expiries.len()
-        TAGS => s.tags.frozen.entries.len()
+        TAGS => 0
         _ => s.expired.frozen.len()
     }
     let end = std.num.min(c.sorted + SORT_ENTRIES, total)
@@ -202,7 +208,6 @@ priv fn sort_step(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { 
             // Most pending transfers are posted or voided soon, and need no entry any more. If the
             // ledger crashes, the log posts, voids or expires them again.
             EXPIRIES => if is_due(mut s, c.expiries[i])? { part.push(Entry { key: c.expiries[i], value: 0 }) }
-            TAGS => part.push(Entry { key: Key { hi: s.tags.frozen.entries[i].mark, lo: s.tags.frozen.entries[i].row }, value: 0 })
             _ => part.push(s.expired.frozen[i])
         }
     }
@@ -215,11 +220,65 @@ priv fn sort_step(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { 
     c.sorted = 0
     if c.sources.len() > 0 {
         let sources = std.mem.take(mut c.sources)
-        c.writing = .Some(Merge { sources: move sources, writer: run_create(mut s.pager)?, inputs: [], level: 0, left: 0, owed: 0 })
+        c.writing = .Some(Merge { sources: move sources, writer: run_create(mut s.pager, c.tree != TAGS)?, inputs: [], level: 0, left: 0, owed: 0 })
         c.stage = .Write
     } else {
         next_tree(mut s, mut c)
     }
+}
+
+/// The same for tags, of which there may be many more. Marks are hashes, so their first bits divide
+/// them into parts of about the same size. First each step deals some tags into the parts, then
+/// each sorts one part. Every part comes after the one before it, so there is nothing to merge.
+priv fn sort_tags(mut s: State, mut c: Checkpoint) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let total = s.tags.frozen.entries.len()
+    let bits: u64 = 1
+    while total >> bits > SORT_ENTRIES / 2 { bits += 1 }
+    if c.sorted < total {
+        if c.sorted == 0 { c.parts = Vec.from_fn(1u64 << bits) { _ => Vec.with_capacity<Tag>((total >> bits) + (total >> (bits + 3)) + 16) } }
+        let end = std.num.min(c.sorted + SORT_ENTRIES, total)
+        for i in c.sorted..end {
+            let tag = s.tags.frozen.entries[i]
+            c.parts[tag.mark >> (64 - bits)].push(tag)
+        }
+        c.sorted = end
+        return
+    }
+    let part = std.mem.take(mut c.parts[c.parts_sorted])
+    c.parts_sorted += 1
+    if part.len() > 0 { c.sources.push(source_of_entries(sorted_tags(part, bits))) }
+    if c.parts_sorted < c.parts.len() { return }
+    c.sorted = 0
+    c.parts = []
+    c.parts_sorted = 0
+    let sources = std.mem.take(mut c.sources)
+    c.writing = .Some(Merge { sources: move sources, writer: run_create(mut s.pager, false)?, inputs: [], level: 0, left: 0, owed: 0 })
+    c.stage = .Write
+}
+
+/// Sorts tags whose marks all start with the same `bits` bits. Sorting plain numbers is several
+/// times faster than sorting tags, so this sorts numbers made of the next bits of the mark and the
+/// tag's place. Tags with the same mark were added in the order of their rows, and stay in it.
+priv fn sorted_tags(tags: Vec<Tag>, bits: u64) -> Vec<Entry> {
+    let low: u64 = 1
+    while low < tags.len() { low *= 2 }
+    low -= 1
+    let order = Vec.with_capacity<u64>(tags.len())
+    for i in 0..tags.len() { order.push(((tags[i].mark << bits) & ~low) | i) }
+    order.sort_u64()
+    let sorted = Vec.with_capacity<Entry>(tags.len())
+    let last = ZERO_KEY
+    let good = true
+    for n in order {
+        let tag = tags[n & low]
+        let key = Key { hi: tag.mark, lo: tag.row }
+        if key_less(key, last) { good = false }
+        last = key
+        sorted.push(Entry { key, value: 0 })
+    }
+    // Two marks that differ only in their last bits are rare, but possible.
+    if !good { sorted.sort_unstable() }
+    sorted
 }
 
 /// Writes one segment of the run the checkpoint is at.

@@ -9,10 +9,18 @@ priv const FAILED_ID: u64 = 0xffff_ffff_ffff_fffe
 
 // --- The newest ids ---
 
-/// A hash table of the entries added since the last checkpoint began.
+/// The entries added since the last checkpoint began, and a hash table to find them.
+///
+/// Ids that grow over time need no table: a new one is above all the others, so it is not there.
+/// The table therefore leaves out the newest entries for as long as each is above all before it. It
+/// catches up when an entry comes that is not, or when somebody looks for one that it leaves out.
 priv struct Recent {
     /// In the order they were added.
     entries: Vec<Entry>
+    /// How many of them are in the table. The keys of the rest go up, and are above all of these.
+    placed: u64
+    /// No key is above this one.
+    high: Key
     /// Open addressing with linear probing. A slot is zero when empty, else 32 bits of the id's
     /// hash in the high half and its place in `entries` plus one in the low half.
     slots: Vec<u64>
@@ -20,10 +28,25 @@ priv struct Recent {
     shift: u64
 }
 
-priv fn recent_new() -> Recent { Recent { entries: [], slots: Vec.filled(1024, 0u64), shift: 22 } }
+priv fn recent_new() -> Recent { Recent { entries: [], placed: 0, high: ZERO_KEY, slots: Vec.filled(1024, 0u64), shift: 22 } }
 
 @inline
 priv fn recent_find(r: Recent, key: Key) -> u64 {
+    if key_less(r.high, key) { return NOT_FOUND }
+    recent_look(r, key)
+}
+
+priv fn recent_look(r: Recent, key: Key) -> u64 {
+    if r.placed < r.entries.len() && !key_less(key, r.entries[r.placed].key) {
+        // It can only be among those that are not in the table, which are in order.
+        let lo = r.placed
+        let hi = r.entries.len()
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if key_less(key, r.entries[mid].key) { hi = mid } else { lo = mid }
+        }
+        return if r.entries[lo].key == key { r.entries[lo].value } else { NOT_FOUND }
+    }
     let tag = key_hash(key) >> 32
     let mask = r.slots.len() - 1
     let at = tag >> r.shift
@@ -39,11 +62,20 @@ priv fn recent_find(r: Recent, key: Key) -> u64 {
     }
 }
 
-/// Makes room for `more` entries, so that adding them never moves the table.
-priv fn recent_reserve(mut r: Recent, more: u64) {
-    let want = (r.entries.len() + more) * 2
+/// Puts all entries in the table.
+priv fn recent_index(mut r: Recent) {
+    let count = r.entries.len()
+    if count * 2 > r.slots.len() { recent_grow(mut r, count * 2) }
+    while r.placed < count {
+        let key = r.entries[r.placed].key
+        r.placed += 1
+        place(mut r.slots, (key_hash(key) & 0xffff_ffff_0000_0000) | r.placed, r.shift)
+    }
+}
+
+@cold
+priv fn recent_grow(mut r: Recent, want: u64) {
     let size = r.slots.len()
-    if want <= size { return }
     while size < want {
         size *= 2
         r.shift -= 1
@@ -51,6 +83,16 @@ priv fn recent_reserve(mut r: Recent, more: u64) {
     let old = std.mem.replace(mut r.slots, Vec.filled(size, 0u64))
     for slot in old {
         if slot != 0 { place(mut r.slots, slot, r.shift) }
+    }
+}
+
+/// Call before looking for many keys: when one of them may be an entry that is not in the table,
+/// brings the table up to date. Nothing that is found depends on it, only how fast.
+priv fn recent_expect(mut r: Recent, keys: Vec<Key>) {
+    if r.placed == r.entries.len() { return }
+    let low = r.entries[r.placed].key
+    for key in keys {
+        if !key_less(key, low) && !key_less(r.high, key) { return recent_index(mut r) }
     }
 }
 
@@ -62,29 +104,35 @@ priv fn place(mut slots: Vec<u64>, slot: u64, shift: u64) {
     slots[at] = slot
 }
 
-/// Adds a key that is nowhere in the index yet. Call `recent_reserve` first.
+/// Adds a key that is nowhere in the index yet.
 @inline
 priv fn recent_add(mut r: Recent, key: Key, value: u64) {
+    let grows = key_less(r.high, key)
     r.entries.push(Entry { key, value })
-    place(mut r.slots, (key_hash(key) & 0xffff_ffff_0000_0000) | r.entries.len(), r.shift)
+    if grows { r.high = key } else { recent_index(mut r) }
 }
 
 /// Takes back the entry added last. Only the last may go, because clearing an older slot would
 /// cut the probe path of an entry that was placed after it.
 priv fn recent_remove_last(mut r: Recent) {
     let count = r.entries.len()
-    let want = (key_hash(r.entries[count - 1].key) & 0xffff_ffff_0000_0000) | count
-    let mask = r.slots.len() - 1
-    let at = (want >> 32) >> r.shift
-    while r.slots[at] != want { at = (at + 1) & mask }
-    r.slots[at] = 0
+    if r.placed == count {
+        let want = (key_hash(r.entries[count - 1].key) & 0xffff_ffff_0000_0000) | count
+        let mask = r.slots.len() - 1
+        let at = (want >> 32) >> r.shift
+        while r.slots[at] != want { at = (at + 1) & mask }
+        r.slots[at] = 0
+        r.placed -= 1
+    }
     r.entries.truncate(count - 1)
 }
 
 /// Empties the table but keeps its memory.
 priv fn recent_clear(mut r: Recent) {
-    if r.entries.len() == 0 { return }
     r.entries.clear()
+    r.high = ZERO_KEY
+    if r.placed == 0 { return }
+    r.placed = 0
     let size = r.slots.len()
     std.slice.fill<u64>(mut r.slots.slice_mut(0, size), 0)
 }
@@ -98,9 +146,11 @@ priv struct Runs {
     /// Oldest first within each level.
     list: Vec<Run>
     merges: Vec<Merge>
+    /// Whether the runs get filters, which only help to find single keys.
+    filter: bool
 }
 
-priv fn runs_new() -> Runs { Runs { list: [], merges: [] } }
+priv fn runs_new(filter: bool = true) -> Runs { Runs { list: [], merges: [], filter } }
 
 /// Starts merging every level that has enough runs. Entries with keys up to `done` are dropped.
 priv fn runs_start_merges(mut p: Pager, mut runs: Runs, done: Key) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -118,7 +168,7 @@ priv fn runs_start_merges(mut p: Pager, mut runs: Runs, done: Key) needs { std.s
         let files = inputs.map { i => runs.list[i].file }
         let left: u64 = 0
         for i in inputs { left += runs.list[i].entries }
-        runs.merges.push(Merge { sources: move sources, writer: run_create(mut p)?, inputs: move files, level: level + 1, left, owed: 0 })
+        runs.merges.push(Merge { sources: move sources, writer: run_create(mut p, runs.filter)?, inputs: move files, level: level + 1, left, owed: 0 })
     }
 }
 
@@ -168,8 +218,10 @@ priv fn index_new() -> Index { Index { recent: recent_new(), frozen: recent_new(
 
 /// Finds many keys at once, except those in `recent`. `found[i]` becomes the value for `keys[i]`,
 /// or `NOT_FOUND`. Pages that are not in memory are fetched side by side.
-priv fn index_find_old(mut p: Pager, index: Index, keys: Vec<Key>, mut found: Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn index_find_old(mut p: Pager, mut index: Index, keys: Vec<Key>, mut found: Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     found.clear()
+    recent_expect(mut index.recent, keys)
+    recent_expect(mut index.frozen, keys)
     let frozen = index.frozen.entries.len() > 0
     for key in keys { found.push(if frozen { recent_find(index.frozen, key) } else { NOT_FOUND }) }
     // Ids that grow over time are above everything in the runs, so often no run needs a look.
