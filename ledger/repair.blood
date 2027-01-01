@@ -125,12 +125,12 @@ pub fn Db.rewrite_page(mut db: Db, page: u64) needs { std.sys.Fs } fails { Error
     file_write(db.state.pager, page >> 32, (page & 0xffff_ffff) * PAGE, db.state.pager.frames.view_range(frame * PAGE, frame * PAGE + PAGE))?
 }
 
-/// Reads the next `pages` pages of the checkpoint from disk, starting over after the last. Fails
+/// Reads the next `pages` pages that belong to the ledger from disk, starting over after the last. Fails
 /// when one is damaged. The next call then goes on after it.
 pub fn Db.scrub(mut db: Db, pages: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if db.broken || db.receiving is .Some(_) { return }
     let at = db.scrubbed
-    let (number, end) = scrub_file(db.root, at.file) ?? {
+    let (number, end) = scrub_file(db, at.file) ?? {
         db.scrubbed = Place { file: 0, page: 0 }
         return
     }
@@ -164,11 +164,15 @@ pub fn Db.scrub(mut db: Db, pages: u64) needs { std.sys.Fs } fails { Error, std.
     }
 }
 
-/// The files of a checkpoint, one after the other: which it is and how many pages it has.
-priv fn scrub_file(root: Root, i: u64) -> Option<(u64, u64)> {
+/// The files of the checkpoint, and then the runs that were made since, one after the other: which
+/// it is and how many pages it has.
+priv fn scrub_file(db: Db, i: u64) -> Option<(u64, u64)> {
+    let root = db.root
     if i <= TRANSFERS_FILE { return .Some((i, pages_of(root.meta)[i])) }
-    if i - 2 >= root.runs.len() { return .None }
-    let run = root.runs[i - 2]
+    let run = if i - 2 < root.runs.len() { root.runs[i - 2] } else {
+        let since = run_list(db.state).filter({ run => !root.runs.any({ old => old.file == run.file }) })
+        since.get_cloned(i - 2 - root.runs.len())?
+    }
     .Some((run.file, run_pages(run.entries)))
 }
 

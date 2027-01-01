@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { cp, rm } from 'node:fs/promises'
+import { cp, open, readdir, rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Client, id } from './index.js'
 import { PROGRAM, withCluster } from './server.js'
@@ -172,6 +172,84 @@ test('a new server takes the place of one whose disk is lost', async () => {
     assert.ok(all.every((s, i) => s.server === i && s.transfers === 500), `${all.map((s) => s.transfers)}`)
     assert.equal((await client.lookupAccounts([2]))[0].creditsPosted, 500n)
   })
+})
+
+/** Changes one byte in every `every` of a file, from `first` on, and answers how many. */
+async function damage(path, first, every = Infinity) {
+  const file = await open(path, 'r+')
+  try {
+    const { size } = await file.stat()
+    let count = 0
+    for (let at = first < 0 ? size + first : first; at < size; at += every) {
+      const { buffer } = await file.read(Buffer.alloc(1), 0, 1, at)
+      buffer[0] ^= 0x10
+      await file.write(buffer, 0, 1, at)
+      count++
+    }
+    return count
+  } finally {
+    await file.close()
+  }
+}
+
+test('servers of a cluster repair damaged disks, and catch up after a long time away', async () => {
+  await withCluster(async (client, cluster) => {
+    await client.createAccounts(ACCOUNTS)
+    let paid = 0
+    const pay = async (batches) => {
+      for (let n = 0; n < batches; n++) {
+        for (const r of await client.createTransfers(Array.from({ length: 8000 }, () => deposit(1)))) assert.match(r.status, /Created|Exists/)
+        paid += 8000
+      }
+    }
+    /** Waits until every server is well and has everything. */
+    const well = async () => {
+      for (let tries = 0; tries < 400; tries++) {
+        const all = await look(cluster)
+        if (all.every((s) => s && ['leader', 'follower'].includes(s.role) && s.transfers === paid)) return all
+        await sleep(50)
+      }
+      assert.fail(`not well: ${JSON.stringify(await look(cluster))} ${cluster.said.join('\n--\n')}`)
+    }
+
+    // Server 2 is away until the others have long deleted the logs from when it left.
+    await pay(2)
+    await well()
+    await cluster.stop(2)
+    await pay(40)
+    await cluster.start(2)
+    await well()
+    assert.match(cluster.said[2], /takes over the ledger of server/)
+
+    // Two servers get a damaged page here and there, and find that by themselves.
+    await pay(3)
+    await well()
+    for (const i of [0, 1]) assert.equal(await cluster.stop(i, 'SIGTERM'), 0)
+    const spots = []
+    for (const i of [0, 1]) spots[i] = await damage(`${cluster.directories[i]}/transfers`, 1_000_000 * (i + 1), 9_000_000)
+    await Promise.all([cluster.start(0), cluster.start(1)])
+    const mended = (i) => cluster.said[i].match(/mended the damage/g)?.length ?? 0
+    for (let tries = 0; tries < 400 && (mended(0) < spots[0] || mended(1) < spots[1]); tries++) await sleep(50)
+    assert.ok(spots[0] > 3 && mended(0) >= spots[0] && mended(1) >= spots[1], cluster.said.join('\n--\n'))
+    await pay(1)
+
+    // Server 2 can't even open what it has.
+    await well()
+    await cluster.stop(2)
+    await damage(`${cluster.directories[2]}/checkpoint`, -100)
+    await cluster.start(2)
+    await well()
+    assert.match(cluster.said[2], /the ledger is damaged: file checkpoint/)
+    await pay(1)
+
+    const all = await well()
+    assert.ok(all.every((s) => s.log === all[0].log || Math.abs(s.log - all[0].log) < 3))
+    for (let i = 0; i < 3; i++) assert.equal(await cluster.stop(i, 'SIGTERM'), 0)
+    for (const directory of cluster.directories) {
+      assert.match(execFileSync(PROGRAM, ['audit', directory], { encoding: 'utf8' }), new RegExp(`ok: 2 accounts, ${paid} transfers`))
+      assert.ok(!(await readdir(directory)).includes('damaged'))
+    }
+  }, 3, ['--keep-log', '0'])
 })
 
 test('a cluster that lost most of its disks starts over from the one that is left', async () => {

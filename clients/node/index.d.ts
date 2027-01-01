@@ -120,8 +120,11 @@ export interface Stats {
   servers: number
   /** Which of them answered, from 0. */
   server: number
-  /** 'joining' is a server that took the place of another and has not caught up yet. */
-  role: 'leader' | 'follower' | 'candidate' | 'joining'
+  /**
+   * 'joining' is a server that is new or took the place of another, and has not caught up yet.
+   * 'healing' is one that is getting data from the others, because its own was damaged.
+   */
+  role: 'leader' | 'follower' | 'candidate' | 'joining' | 'healing'
   /** The server that leads, as far as this one knows. */
   leader: number | null
   /** How many elections there have been. */

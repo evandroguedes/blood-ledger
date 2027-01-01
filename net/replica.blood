@@ -569,7 +569,7 @@ priv fn follow(mut r: Replica, leader: u64) {
     r.deadline = r.now + next_timeout(mut r)
     r.healing.behind = false
     // One that is too damaged to be of use as a leader lets others try first.
-    if r.healing.whole { r.deadline += r.election_ns * 2 }
+    if r.healing.whole || r.db.is_receiving() { r.deadline += r.election_ns * 2 }
     if r.proposal != NO_PROPOSAL {
         r.proposal = NO_PROPOSAL
         r.outcome = .Some(.Lost)

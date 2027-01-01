@@ -245,7 +245,7 @@ priv fn heal(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.
             r.needs_whole()
         }
     }
-    if r.healing.whole && r.role == .Leader {
+    if (r.healing.whole || r.db.is_receiving()) && r.role == .Leader {
         // Another can do better, as soon as one has all that this log has.
         let end = r.db.log_end()
         for i in 0..r.count {
@@ -314,7 +314,9 @@ priv fn Replica.take_over(mut r: Replica) {
     r.healing.giver = r.leader
     r.healing.tag = next_timeout(mut r) ^ (r.random << 20) | 1
     r.healing.serial = 0
-    r.question(DESCRIBE, r.db.log_begins(), 0, 0, [])
+    // Where the leader's log is of no use, its ledger must be from after that place.
+    let least = if r.healing.behind { std.num.max(r.verified, r.db.applied()) + 1 } else { 0 }
+    r.question(DESCRIBE, std.num.max(least, r.db.log_begins()), 0, 0, [])
 }
 
 priv fn Replica.question(mut r: Replica, kind: u64, a: u64, b: u64, c: u64, pages: [u64]) {

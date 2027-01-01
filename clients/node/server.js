@@ -35,30 +35,31 @@ function freePort() {
 
 /**
  * Makes a cluster of `count` servers under `directory` and starts it. `start(i)` starts server
- * `i` (again) and `stop(i, signal)` stops it.
+ * `i` (again) and `stop(i, signal)` stops it. `options` are more options for `serve`, and
+ * `said[i]` is all that server `i` has written.
  */
-export async function serveCluster(directory, count = 3) {
+export async function serveCluster(directory, count = 3, options = []) {
   const ports = []
   for (let i = 0; i < count; i++) ports.push(await freePort())
   const addresses = ports.map((port) => `127.0.0.1:${port}`)
   const running = new Array(count).fill(null)
+  const said = new Array(count).fill('')
   for (let i = 0; i < count; i++) {
     execFileSync(PROGRAM, ['format', join(directory, `server-${i}`), '--replica', String(i), '--replicas', String(count)])
   }
   const start = async (i) => {
-    const server = spawn(PROGRAM, ['serve', join(directory, `server-${i}`), '--cluster', addresses.join(','), '--cache', '128', '--election-timeout', '300'], { stdio: ['ignore', 'ignore', 'pipe'] })
+    const server = spawn(PROGRAM, ['serve', join(directory, `server-${i}`), '--cluster', addresses.join(','), '--cache', '128', '--election-timeout', '300', ...options], { stdio: ['ignore', 'ignore', 'pipe'] })
     const gone = new Promise((resolve) => server.on('exit', (code, signal) => resolve(signal ?? code)))
     running[i] = { stop: (signal) => (server.kill(signal), gone) }
-    let said = ''
-    for await (const chunk of server.stderr) {
-      said += chunk
-      if (said.includes('listening on')) {
-        // Let it go on talking without anyone listening.
-        server.stderr.resume()
-        return
-      }
-    }
-    throw new Error(`server ${i} did not start: ${said}`)
+    let here = ''
+    await new Promise((resolve, reject) => {
+      server.stderr.on('data', (chunk) => {
+        said[i] += chunk
+        here += chunk
+        if (here.includes('listening on')) resolve()
+      })
+      server.stderr.on('end', () => reject(new Error(`server ${i} did not start: ${here}`)))
+    })
   }
   const stop = async (i, signal = 'SIGKILL') => {
     const server = running[i]
@@ -66,12 +67,12 @@ export async function serveCluster(directory, count = 3) {
     return server?.stop(signal)
   }
   await Promise.all(running.map((_, i) => start(i)))
-  return { addresses, start, stop, directories: running.map((_, i) => join(directory, `server-${i}`)) }
+  return { addresses, start, stop, said, directories: running.map((_, i) => join(directory, `server-${i}`)) }
 }
 
-export async function withCluster(run, count = 3) {
+export async function withCluster(run, count = 3, options = []) {
   const directory = await mkdtemp(join(tmpdir(), 'ledger-'))
-  const cluster = await serveCluster(directory, count)
+  const cluster = await serveCluster(directory, count, options)
   const client = new Client(cluster.addresses)
   try {
     await run(client, cluster)

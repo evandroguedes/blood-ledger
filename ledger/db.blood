@@ -90,6 +90,8 @@ priv struct Cursor {
     log: u64
     sequence: u64
     offset: u64
+    /// The checksum of the frame before, which the next one is checked with.
+    sum: u64
 }
 
 priv const NO_FRAME_HELD: u64 = 0xffff_ffff_ffff_ffff
@@ -444,7 +446,7 @@ pub fn Db.drop_staged(mut db: Db, sequence: u64) needs { std.sys.Fs } fails { Er
         db.head = 0
     }
     if db.frame_at != NO_FRAME_HELD && db.frame_at >= sequence { db.frame_at = NO_FRAME_HELD }
-    if db.cursor.log == db.log_number && db.cursor.sequence > sequence { db.cursor = Cursor { log: 0, sequence: 0, offset: 0 } }
+    if db.cursor.log == db.log_number && db.cursor.sequence > sequence { db.cursor = Cursor { log: 0, sequence: 0, offset: 0, sum: 0 } }
     db.broken = false
 }
 
@@ -468,10 +470,10 @@ pub fn Db.read_frames(mut db: Db, r#from: u64, max: u64, mut out: std.bytes.Byte
         limit = if i < db.old_logs.len() { db.old_logs[i].start } else { db.log_start }
     }
     // Where to start looking for the frame: staged frames are known, others are found by walking
-    // the log, from where the last walk ended when that helps.
-    let near = Cursor { log: number, sequence: start, offset: RECORD }
+    // the log, from where the last walk ended when that helps. Offset 0 is the log's own header.
+    let near = Cursor { log: number, sequence: start, offset: 0, sum: 0 }
     if number == db.log_number && r#from >= db.applied {
-        near = Cursor { log: number, sequence: r#from, offset: db.staged[db.head + (r#from - db.applied)].offset }
+        near = Cursor { log: number, sequence: r#from, offset: db.staged[db.head + (r#from - db.applied)].offset, sum: db.sum_before(r#from) ?? 0 }
     } else if db.cursor.log == number && db.cursor.sequence <= r#from && db.cursor.sequence >= start {
         near = db.cursor
     }
@@ -496,8 +498,17 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
     let bad = Error.Corrupt { file: "log-${near.log}", offset: 0 }
     let offset = near.offset
     let sequence = near.sequence
+    // What the log says is only worth sending when it is what was once written.
+    let seed = near.sum
     let block = std.bytes.Bytes.new()
     let at: u64 = 0
+    if offset == 0 {
+        let _ = std.sys.Fs.read_at(file, 0, RECORD, mut block)?
+        let .Some(header) = decode_log_header(block.view_of()) else { fail bad }
+        seed = if header.chained { header.seed } else { header.checksum }
+        offset = RECORD
+        block.clear()
+    }
     while sequence < r#from {
         if at + RECORD > block.len() {
             block.clear()
@@ -511,6 +522,7 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
         sequence += 1
         offset += len
         at += len
+        seed = header.sum
     }
     let base = out.len()
     let _ = std.sys.Fs.read_at(file, offset, std.num.min(std.num.max(max, RECORD), size.saturating_sub(offset)), mut out)?
@@ -520,7 +532,15 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
         if r#from + count == limit { break }
         match frame_info(out.view_range(end, out.len())) {
             .Some(frame) => {
-                if frame.sequence != r#from + count { fail bad }
+                let good = match decode_frame_header(out.view_range(end, out.len()), seed, r#from + count) {
+                    .Some(header) => std.hash.xxh64(out.view_range(end + RECORD, end + frame.len), seed) == header.body_checksum
+                    .None => false
+                }
+                if !good {
+                    if count == 0 { fail bad }
+                    break
+                }
+                seed = frame.sum
                 count += 1
                 end += frame.len
                 continue()
@@ -539,7 +559,7 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
     }
     out.truncate(end)
     if count == 0 { return .None }
-    .Some(Cursor { log: near.log, sequence: r#from + count, offset: offset + (end - base) })
+    .Some(Cursor { log: near.log, sequence: r#from + count, offset: offset + (end - base), sum: seed })
 }
 
 /// The number of the next frame that will be staged: all before it are in the log.
@@ -860,7 +880,7 @@ priv fn open_checkpoint(path: str, sync: Sync, tuning: Tuning) -> Db needs { std
         unsynced: false
         frame: std.bytes.Bytes.new()
         frame_at: NO_FRAME_HELD
-        cursor: Cursor { log: 0, sequence: 0, offset: 0 }
+        cursor: Cursor { log: 0, sequence: 0, offset: 0, sum: 0 }
         checkpoint: .None
         root: move root
         keep_from: NO_FRAME_HELD
@@ -928,7 +948,7 @@ pub fn Db.reload(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError
     db.head = 0
     db.unsynced = false
     db.frame_at = NO_FRAME_HELD
-    db.cursor = Cursor { log: 0, sequence: 0, offset: 0 }
+    db.cursor = Cursor { log: 0, sequence: 0, offset: 0, sum: 0 }
     db.since = 0
     replay(mut db)?
     db.broken = false
