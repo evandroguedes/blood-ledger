@@ -3,3 +3,7 @@
 *.ledger
 /tiger-blood
 /nonstop-failures
+__pycache__/
+*.egg-info/
+/clients/python/build/
+/clients/python/dist/

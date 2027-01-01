@@ -244,10 +244,12 @@ of Raft's authors, with one server at a time:
 - **The real thing:** the Node.js tests kill a running server again and again while clients pay. Every payment must
   arrive exactly once ([client.test.js](../clients/node/client.test.js)). The same with a cluster of three, whose
   leader is killed each time, with servers that are replaced by new ones, and with files that are damaged between runs
-  ([cluster.test.js](../clients/node/cluster.test.js)).
+  ([cluster.test.js](../clients/node/cluster.test.js)). The tests of the [Python](../clients/python/tests) and
+  [Go](../clients/go) clients do so too, freeze leaders instead of killing them, and play servers that send damaged
+  answers or none.
 - **The version before:** a ledger that it made opens, with everything in it
   ([client.test.js](../clients/node/client.test.js)).
-- **The documentation:** every example in [the recipes](recipes.md) runs
+- **The documentation:** every example in [the recipes](recipes.md) and on the pages of the clients runs
   ([docs.test.js](../clients/node/docs.test.js)).
 - **Nonstop:** GitHub runs the random tests around the clock, always with new cases
   ([nonstop.yml](../.github/workflows/nonstop.yml)). A case that fails opens an issue with the command that repeats it.

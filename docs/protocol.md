@@ -1,8 +1,8 @@
 # Protocol
 
 How programs talk to the server. You only need this to write a client in another language: there are clients for
-[Blood](../net/client.blood) and [Node.js](../clients/node/index.js) already, and the second one is a good example of
-500 lines.
+[Blood](../net/client.blood), [Node.js](../clients/node/index.js), [Python](../clients/python/tiger_blood) and
+[Go](../clients/go) already. The one for Node.js is a good example, in one file of 500 lines.
 
 A client opens a TCP connection and sends requests. The server answers each one, in the order they were sent. There is
 no greeting, and a client doesn't need to wait for an answer before it sends the next request. All numbers are

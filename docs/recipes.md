@@ -1,8 +1,9 @@
 # Recipes
 
-How common money movements look as transfers. The examples use the [Node.js client](../clients/node/README.md), and
-the tests run every one of them. They share these accounts, all in ledger 840 (US dollars, in cents) except the last
-two, which are in ledger 978 (euros):
+How common money movements look as transfers. The examples use the [Node.js client](../clients/node/README.md), and the
+tests run every one of them. In [Python](../clients/python/README.md) and [Go](../clients/go/README.md) the calls and
+fields are the same, written as those languages do. They share these accounts, all in ledger 840 (US dollars, in cents)
+except the last two, which are in ledger 978 (euros):
 
 ```js
 await client.createAccounts([
