@@ -71,6 +71,8 @@ priv struct Conn {
     writes: bool
     /// It will send no more. What it did send is still answered.
     ended: bool
+    /// It came when there was no room for more clients, and may only stay if it is a server.
+    extra: bool
     /// Hang up once the outbox is empty.
     leaving: bool
     /// Hang up now.
@@ -276,7 +278,7 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
         }
     }
     follow_roster(mut s)
-    hear_servers(mut s)?
+    hear_servers(mut s, start)?
     s.replica.tick(start)?
     run_requests(mut s)?
     follow_roster(mut s)
@@ -288,8 +290,9 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
         s.conns[i].done = 0
         s.conns[i].covered = s.conns[i].covered.saturating_sub(done)
         if s.conns[i].ended && s.conns[i].next is .None { s.conns[i].leaving = true }
-        // Nothing comes back on a connection that this server made, except its end.
-        if s.conns[i].dialed && s.conns[i].ended { s.conns[i].gone = true }
+        // Nothing comes back on a connection that this server made, except its end, or complaints of
+        // one that does not know who this is. Either way a new one is needed.
+        if s.conns[i].dialed && (s.conns[i].ended || s.conns[i].inbox.len() > 0) { s.conns[i].gone = true }
         send(mut s.conns[i], s.sockets.view_linear()[i].fd)
         watch(mut s.poll, mut s.conns[i], s.sockets.view_linear()[i].fd)?
     }
@@ -315,6 +318,7 @@ priv fn conn_new(token: u64, now: u64) -> Conn {
         reads: true
         writes: false
         ended: false
+        extra: false
         leaving: false
         gone: false
         peer: NOBODY
@@ -337,11 +341,12 @@ priv fn accept(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.s
                 return
             }
         }
-        // The servers of the cluster come on top of the clients.
-        let limit = s.max_clients + s.links.len() * 2
-        if s.conns.len() >= limit { make_way(mut s, now) }
-        let full = s.conns.len() >= limit
+        // The servers of the cluster come on top of the clients. Whether this is one of them shows
+        // only when it speaks, and until then it takes a place that is theirs.
+        if client_count(s) >= s.max_clients { make_way(mut s, now) }
         let conn = conn_new(s.next_token, now)
+        conn.extra = client_count(s) >= s.max_clients
+        let full = s.conns.len() >= s.max_clients + s.links.len() * 2
         s.next_token += 1
         if full {
             // Tell it why, if it listens, and forget it.
@@ -361,6 +366,14 @@ priv fn accept(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.s
         s.conns.push(conn)
         continue()
     }
+}
+
+priv fn client_count(s: Server) -> u64 { s.conns.count({ conn => conn.peer == NOBODY && !conn.extra }) }
+
+/// Turns a client away for which there is no room.
+priv fn turn_out(mut conn: Conn) {
+    refuse(mut conn, 0, 0, .TooManyClients)
+    conn.leaving = true
 }
 
 /// Hangs up on the client that has been quiet for longest, if that is long enough.
@@ -562,15 +575,22 @@ priv fn is_hello(s: Server, body: [u8]) -> bool {
 }
 
 /// Hands the replica what the other servers sent.
-priv fn hear_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+priv fn hear_servers(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     for i in 0..s.conns.len() {
         if s.conns[i].dialed || s.conns[i].gone { continue }
+        if s.conns[i].extra && !s.conns[i].leaving && now >= s.conns[i].heard + s.election_ns { turn_out(mut s.conns[i]) }
         while next_request(mut s.conns[i]) is .Some(header) {
             let first = s.conns[i].done + HEADER
             let body = s.conns[i].inbox.view_range(first, first + header.len)
             if s.conns[i].peer == NOBODY {
                 // Whoever starts with anything else is a client.
-                if header.number != HELLO { break }
+                if header.number != HELLO {
+                    if s.conns[i].extra {
+                        s.conns[i].extra = client_count(s) >= s.max_clients
+                        if s.conns[i].extra { turn_out(mut s.conns[i]) }
+                    }
+                    break
+                }
                 if !is_hello(s, body) {
                     std.sys.Stdio.eprintln("turned away a server that is not of this cluster")
                     refuse(mut s.conns[i], HELLO, header.id, .BadRequest)
@@ -589,6 +609,7 @@ priv fn hear_servers(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.S
                     if k != i && !s.conns[k].dialed && s.conns[k].peer == peer { s.conns[k].gone = true }
                 }
                 s.conns[i].peer = peer
+                s.conns[i].extra = false
             } else if body.len() < 16 || std.bytes.load_u64_le(body, 8) != s.conns[i].peer || !s.replica.receive(header.number, body)? {
                 s.conns[i].gone = true
                 break
@@ -874,6 +895,8 @@ priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
     let barrier: Option<u64> = .None
     for pass in 0..2u64 {
         for i in 0..s.conns.len() {
+            // Answers keep the order of the requests, and a client may read what it has just paid.
+            if s.flight is .Some(flight) && flight.parts.any({ part => part.conn == s.conns[i].token }) { continue }
             while next_of_client(mut s.conns[i]) is .Some(header) {
                 if is_create(header, .CreateTransfers) || is_create(header, .CreateAccounts) || is_change(header) { break }
                 if s.conns[i].done + HEADER + header.len > s.conns[i].covered {

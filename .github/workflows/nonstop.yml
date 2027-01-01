@@ -1,0 +1,45 @@
+# The simulators, around the clock: each run tries cases that no run has tried before, until just before
+# the next one begins. A case that fails opens an issue with the command that repeats it.
+#
+# GitHub stops the schedule when nothing was committed for 60 days. The Actions page starts it again.
+name: Nonstop
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: For how long
+        default: "30"
+
+permissions:
+  contents: read
+  issues: write
+
+# One at a time. The next waits for the one before.
+concurrency:
+  group: nonstop
+
+jobs:
+  simulate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Try new cases
+        env:
+          MINUTES: ${{ inputs.minutes || '335' }}
+          FIRST: ${{ github.run_number }}${{ github.run_attempt }}00000000
+        run: sh tests/nonstop.sh "$MINUTES" "$FIRST"
+      - name: Open issues for what failed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: sh tests/report.sh

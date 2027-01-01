@@ -1,0 +1,186 @@
+/// The same bookkeeping once more, in the simplest way there is: lists in memory, one transfer at a
+/// time, and small numbers. It shares no code with the ledger but the form of the records. A
+/// simulated cluster hands it every batch that was committed, and then every balance and every
+/// answer of the cluster must be what this book says.
+///
+/// It knows the rules as far as `world_transfer` in world_tests.blood goes, and of each answer only
+/// whether the transfer was made, was there before, or was refused.
+namespace ledger_net
+
+@derive(Copy, Eq, Show)
+priv enum Verdict {
+    Made
+    There
+    /// Refused, and refused again if it is asked for later.
+    Burnt
+    Refused
+}
+
+@derive(Copy, Eq, Show)
+priv struct BookAccount {
+    debits_pending: u64
+    debits_posted: u64
+    credits_pending: u64
+    credits_posted: u64
+    /// Its debits may not go past its credits.
+    limited: bool
+    closed: bool
+}
+
+@derive(Copy)
+priv struct BookTransfer {
+    id: u64
+    debit: u64
+    credit: u64
+    amount: u64
+    status: ledger.PendingStatus
+    /// When a pending one ends by itself. 0 is never.
+    ends: u64
+    closes: bool
+}
+
+priv struct Book {
+    accounts: Vec<BookAccount>
+    /// In the order they were made.
+    transfers: Vec<BookTransfer>
+    rows: Map<u64, u64>
+    burnt: Set<u64>
+}
+
+priv fn book_new() -> Book { Book { accounts: [], transfers: [], rows: Map.new(), burnt: Set.new() } }
+
+/// Enters one frame of the log. Answers the verdict on each of its events.
+priv fn book_enter(mut b: Book, frame: [u8]) -> Vec<Verdict> needs { std.test.Asserts } {
+    let time = std.bytes.load_u64_le(frame, 24)
+    let kind = std.bytes.load_u64_le(frame, 32)
+    let count = std.bytes.load_u64_le(frame, 40)
+    if kind == 1 { return Vec.from_fn(count) { i => b.open_account(ledger.load_account(frame, ledger.RECORD * (i + 1))) } }
+    if kind == 2 { return b.enter_all(Vec.from_fn(count) { i => ledger.load_transfer(frame, ledger.RECORD * (i + 1)) }, time) }
+    if kind == 3 {
+        for i in 0..count {
+            let row = std.bytes.load_u64_le(frame, ledger.RECORD + i * 8)
+            assert b.transfers[row].status == .Pending && b.transfers[row].ends != 0 && b.transfers[row].ends <= time
+            b.release(row, .Expired)
+        }
+    }
+    []
+}
+
+/// Accounts have the ids 1, 2, 3 and so on.
+priv fn Book.open_account(mut b: Book, a: ledger.Account) -> Verdict needs { std.test.Asserts } {
+    let id = small(a.id)
+    if id <= b.accounts.len() { return .There }
+    assert id == b.accounts.len() + 1
+    b.accounts.push(BookAccount { debits_pending: 0, debits_posted: 0, credits_pending: 0, credits_posted: 0, limited: a.flags.debits_must_not_exceed_credits, closed: false })
+    .Made
+}
+
+priv fn Book.enter_all(mut b: Book, batch: Vec<ledger.Transfer>, time: u64) -> Vec<Verdict> {
+    let verdicts: Vec<Verdict> = []
+    let i: u64 = 0
+    while i < batch.len() {
+        // One transfer, or a chain that holds together.
+        let end = i
+        while end < batch.len() && batch[end].flags.linked { end += 1 }
+        let open = end == batch.len()
+        end = std.num.min(end + 1, batch.len())
+        let before = b.accounts.clone()
+        let made = b.transfers.len()
+        let settled: Vec<u64> = []
+        let bad = false
+        for k in i..end {
+            let last = open && k + 1 == end
+            let verdict: Verdict = if bad || last { .Refused } else { b.enter_one(batch[k], time + k + 1 - batch.len()) }
+            if verdict == .Made && !batch[k].pending_id.is_zero() { settled.push(book_row(b, small(batch[k].pending_id))) }
+            if verdict != .Made && !bad && end - i > 1 {
+                // Nothing of the chain happened.
+                bad = true
+                b.accounts = before.clone()
+                for row in settled { b.transfers[row].status = .Pending }
+                while b.transfers.len() > made {
+                    let _ = b.rows.remove(b.transfers[b.transfers.len() - 1].id)
+                    b.transfers.truncate(b.transfers.len() - 1)
+                }
+                for j in i..k { verdicts[j] = .Refused }
+            }
+            if verdict == .Burnt { let _ = b.burnt.insert(small(batch[k].id)) }
+            verdicts.push(verdict)
+        }
+        i = end
+    }
+    verdicts
+}
+
+priv fn book_row(b: Book, id: u64) -> u64 { b.rows.lookup(id) ?? NOBODY }
+
+priv fn Book.enter_one(mut b: Book, t: ledger.Transfer, now: u64) -> Verdict {
+    let id = small(t.id)
+    if book_row(b, id) != NOBODY { return .There }
+    if b.burnt.contains(id) { return .Burnt }
+    let made = BookTransfer { id, debit: 0, credit: 0, amount: 0, status: .None, ends: 0, closes: false }
+    if t.flags.post_pending || t.flags.void_pending {
+        let row = book_row(b, small(t.pending_id))
+        if row == NOBODY { return .Burnt }
+        let hold = b.transfers[row]
+        let amount = if t.flags.void_pending || t.amount == ledger.POST_ALL { hold.amount } else { small(t.amount) }
+        if hold.status != .Pending || amount > hold.amount || (hold.ends != 0 && hold.ends <= now) { return .Refused }
+        if t.flags.post_pending && (b.accounts[hold.debit].closed || b.accounts[hold.credit].closed) { return .Burnt }
+        b.release(row, if t.flags.post_pending { .Posted } else { .Voided })
+        if t.flags.post_pending {
+            b.accounts[hold.debit].debits_posted += amount
+            b.accounts[hold.credit].credits_posted += amount
+        }
+        made.debit = hold.debit
+        made.credit = hold.credit
+        made.amount = amount
+    } else {
+        made.debit = small(t.debit_account_id) - 1
+        made.credit = small(t.credit_account_id) - 1
+        made.amount = small(t.amount)
+        let debit = b.accounts[made.debit]
+        if debit.closed || b.accounts[made.credit].closed { return .Burnt }
+        let used = debit.debits_posted + debit.debits_pending
+        if t.flags.balancing_debit { made.amount = std.num.min(made.amount, debit.credits_posted.saturating_sub(used)) }
+        if debit.limited && used + made.amount > debit.credits_posted { return .Burnt }
+        if t.flags.pending {
+            b.accounts[made.debit].debits_pending += made.amount
+            b.accounts[made.credit].credits_pending += made.amount
+            made.status = .Pending
+            if t.timeout > 0 { made.ends = now + t.timeout.to_u64() * 1_000_000_000 }
+            made.closes = t.flags.closing_debit
+            if made.closes { b.accounts[made.debit].closed = true }
+        } else {
+            b.accounts[made.debit].debits_posted += made.amount
+            b.accounts[made.credit].credits_posted += made.amount
+        }
+    }
+    b.rows.insert(id, b.transfers.len())
+    b.transfers.push(made)
+    .Made
+}
+
+/// Ends a pending transfer, and gives back what it held.
+priv fn Book.release(mut b: Book, row: u64, status: ledger.PendingStatus) {
+    let hold = b.transfers[row]
+    b.transfers[row].status = status
+    b.accounts[hold.debit].debits_pending -= hold.amount
+    b.accounts[hold.credit].credits_pending -= hold.amount
+    if hold.closes && status != .Posted { b.accounts[hold.debit].closed = false }
+}
+
+priv fn small(x: uint.U128) -> u64 {
+    let (_, low) = x.split()
+    low
+}
+
+/// Whether the ledger has the accounts as the book does.
+priv fn book_agrees(b: Book, accounts: Vec<ledger.Account>) -> bool {
+    if accounts.len() != b.accounts.len() { return false }
+    for i in 0..accounts.len() {
+        let a = accounts[i]
+        let mine = b.accounts[i]
+        let theirs = BookAccount { debits_pending: small(a.debits_pending), debits_posted: small(a.debits_posted), credits_pending: small(a.credits_pending), credits_posted: small(a.credits_posted), limited: a.flags.debits_must_not_exceed_credits, closed: a.flags.closed }
+        if theirs != mine { return false }
+    }
+    true
+}

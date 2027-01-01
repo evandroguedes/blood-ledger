@@ -33,7 +33,7 @@ tiger-blood serve /var/lib/tiger-blood/main
 |---|---|---|
 | `--listen` | `127.0.0.1:7171` | Address and port. Read [security](#security) before you change it |
 | `--cache` | `1024` | Memory for data pages, in MiB |
-| `--max-clients` | `128` | Connections at a time. When all are taken, one that was quiet for a minute makes way for a new one |
+| `--max-clients` | `128` | Connections at a time. When all are taken, one that was quiet for a minute makes way for a new one. The other servers of a cluster have places of their own on top |
 
 The directory is created if it doesn't exist. Only one program can have a ledger open; a second one is refused.
 

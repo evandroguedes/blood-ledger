@@ -105,8 +105,10 @@ pub fn Db.mend_page(mut db: Db, have: Damage, bytes: [u8]) -> bool needs { std.s
     let want = span_of(db, key)
     if have.low > want.high || have.high < want.low { return false }
     // This is what the disk should have all along, so it may go straight to its place. A crash in
-    // the middle leaves it damaged, as it was.
+    // the middle leaves it damaged, as it was. After this it must stay well: no later checkpoint
+    // writes a page that did not change.
     file_write(db.state.pager, key >> 32, (key & 0xffff_ffff) * PAGE, bytes)?
+    file_sync(db.state.pager, key >> 32)?
     true
 }
 
@@ -123,6 +125,7 @@ pub fn Db.rewrite_page(mut db: Db, page: u64) needs { std.sys.Fs } fails { Error
     if db.state.pager.flags[frame] & (DIRTY | HELD) != 0 { return db.checkpoint_now()? }
     page_seal(mut db.state.pager, frame)
     file_write(db.state.pager, page >> 32, (page & 0xffff_ffff) * PAGE, db.state.pager.frames.view_range(frame * PAGE, frame * PAGE + PAGE))?
+    file_sync(db.state.pager, page >> 32)?
 }
 
 /// Reads the next `pages` pages that belong to the ledger from disk, starting over after the last. Fails
