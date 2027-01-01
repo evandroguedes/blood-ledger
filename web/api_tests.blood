@@ -1,0 +1,164 @@
+/// Who is let in, what each address asks for, and JSON in both directions.
+namespace ledger_web
+
+priv fn request(method: str, target: str, host: str = "localhost:7180") -> Request {
+    let mark = target.find("?") ?? target.len()
+    Request {
+        method: method.clone(), path: target[..mark].clone(), query: if mark < target.len() { target[mark + 1..].clone() } else { "" }
+        host: host.clone(), origin: "", authorization: "", content_type: "application/json"
+        forwarded: false, expects_continue: false, keep: true, body_len: 0
+    }
+}
+
+priv fn status_of(r: Request, guard: Guard) -> u16 {
+    match try check(r, guard) {
+        .Ok(_) => 200
+        .Err(refusal) => refusal.status
+    }
+}
+
+/// What `target` asks for, or why it is refused.
+priv fn asked(method: str, target: str, body: str = "") -> Result<Ask, Refusal> { try understand(request(method, target), std.bytes.of_str(body)) }
+
+priv fn why(result: Result<Ask, Refusal>) -> (u16, str) {
+    match result {
+        .Ok(_) => (200, "")
+        .Err(r) => (r.status, r.message.clone())
+    }
+}
+
+test "without a token only this computer's own programs and pages are answered" {
+    let open = Guard {}
+    for host in ["localhost", "localhost:7180", "LOCALHOST:1", "127.0.0.1", "127.0.0.1:7180", "[::1]", "[::1]:7180", "10.0.0.7:80"] { assert "$host: ${status_of(request("GET", "/v1/status", host), open)}" == "$host: 200" }
+    for host in ["", "evil.example", "evil.example:7180", "localhost.evil.example", "127.0.0.1.evil.example:7180", "localhost:", "localhost:x", "[localhost]x"] { assert "$host: ${status_of(request("GET", "/v1/status", host), open)}" == "$host: 403" }
+    let r = request("POST", "/v1/transfers")
+    r.origin = "http://localhost:7180"
+    assert status_of(r, open) == 200
+    for origin in ["http://evil.example", "https://localhost:7180", "http://localhost:3000", "http://127.0.0.1:7180", "null"] {
+        r.origin = origin.clone()
+        assert "$origin: ${status_of(r, open)}" == "$origin: 403"
+    }
+    let r = request("GET", "/v1/status")
+    r.forwarded = true
+    assert status_of(r, open) == 403
+}
+
+test "with a token nobody gets in without it, and only the page itself is open" {
+    let guard = Guard { token: .Some("0123456789abcdef") }
+    let r = request("GET", "/v1/status", "ledger.example")
+    let cases: Vec<(str, u16)> = [
+        ("", 401), ("Bearer", 401), ("Bearer ", 401), ("0123456789abcdef", 401), ("Basic 0123456789abcdef", 401), ("Bearer 0123456789abcde", 401),
+        ("Bearer 0123456789abcdeF", 401), ("Bearer 0123456789abcdef0", 401), ("Bearer 0123456789abcdef", 200), ("bearer  0123456789abcdef", 200),
+    ]
+    for one in cases {
+        r.authorization = one.0.clone()
+        assert "${one.0}: ${status_of(r, guard)}" == "${one.0}: ${one.1}"
+    }
+    for path in ["/", "/dashboard.js", "/dashboard.css"] { assert status_of(request("GET", path, "ledger.example"), guard) == 200 }
+}
+
+test "read only means that nothing is created" {
+    let guard = Guard { read_only: true }
+    assert status_of(request("GET", "/v1/accounts"), guard) == 200
+    assert status_of(request("HEAD", "/v1/accounts"), guard) == 200
+    for path in ["/v1/accounts", "/v1/transfers"] { assert status_of(request("POST", path), guard) == 403 }
+}
+
+test "an address says what it asks for" {
+    let .Ok(.Account { id }) = asked("GET", "/v1/accounts/340282366920938463463374607431768211455") else { fail bad("not an account") }
+    assert id == uint.U128.MAX
+    assert asked("HEAD", "/v1/transfers/7") is .Ok(.Transfer { .. })
+    let .Ok(.AccountTransfers { limit, before, .. }) = asked("GET", "/v1/accounts/7/transfers") else { fail bad("not its transfers") }
+    assert limit == ROWS && before == 0
+    let .Ok(.AccountBalances { filter, .. }) = asked("GET", "/v1/accounts/7/balances?reversed=true&limit=5&timestamp_min=1970-01-02&timestamp_max=1970-01-02") else { fail bad("not its balances") }
+    assert filter.reversed && filter.limit == 5 && filter.timestamp_min == 86_400_000_000_000 && filter.timestamp_max == 2 * 86_400_000_000_000 - 1
+    let .Ok(.QueryTransfers { filter }) = asked("GET", "/v1/transfers?user_data_128=1&user_data_64=18446744073709551615&user_data_32=3&ledger=4&code=65535") else { fail bad("not a query") }
+    assert filter.user_data_128 == uint.U128.from_u64(1) && filter.user_data_64 == std.u64.MAX && filter.user_data_32 == 3 && filter.ledger == 4 && filter.code == 65535
+    let .Ok(.Changes { after, .. }) = asked("GET", "/v1/changes?after=1970-01-01T00%3A00%3A01Z") else { fail bad("not the changes") }
+    assert after == 1_000_000_000
+    assert asked("GET", "/v1/status") is .Ok(.Status)
+    assert asked("GET", "/") is .Ok(.File { file: .Page })
+}
+
+test "an address with a mistake is refused, never half understood" {
+    let cases: Vec<(str, str, u16)> = [
+        ("GET", "/v2/accounts", 404), ("GET", "/v1", 404), ("GET", "/v1/", 404), ("GET", "/v1/accounts/1/", 404), ("GET", "/v1/accounts/1/transfers/2", 404), ("GET", "/v1/transfers/1/balances", 404),
+        ("GET", "/v1/status/1", 404), ("GET", "/dashboard", 404), ("GET", "/../secret", 404),
+        ("GET", "/v1/accounts/", 400), ("GET", "/v1/accounts/x", 400), ("GET", "/v1/accounts/-1", 400), ("GET", "/v1/accounts/340282366920938463463374607431768211456", 400),
+        ("DELETE", "/v1/accounts/1", 405), ("POST", "/v1/accounts/1", 405), ("PUT", "/v1/accounts", 405), ("POST", "/", 405), ("POST", "/v1/status", 405),
+        ("GET", "/v1/accounts?limt=1", 400), ("GET", "/v1/accounts?limit=0", 400), ("GET", "/v1/accounts?limit=1001", 400), ("GET", "/v1/accounts?limit=1&limit=2", 400), ("GET", "/v1/accounts?limit=", 400),
+        ("GET", "/v1/accounts?code=65536", 400), ("GET", "/v1/accounts?ledger=4294967296", 400), ("GET", "/v1/accounts?user_data_64=18446744073709551616", 400), ("GET", "/v1/accounts?code=0", 400),
+        ("GET", "/v1/accounts?reversed=yes", 400), ("GET", "/v1/accounts?timestamp_min=soon", 400), ("GET", "/v1/accounts?code=%4", 400), ("GET", "/v1/accounts/1?limit=1", 400), ("GET", "/v1/status?x=1", 400),
+    ]
+    for one in cases { assert "${one.1}: ${why(asked(one.0, one.1)).0}" == "${one.1}: ${one.2}" }
+    let r = request("POST", "/v1/transfers")
+    for content_type in ["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; x=application/json"] {
+        r.content_type = content_type.clone()
+        assert why(try understand(r, std.bytes.of_str("[]"))).0 == 415
+    }
+    r.content_type = "Application/JSON; charset=utf-8"
+    assert understand(r, std.bytes.of_str("[]"))? is .CreateTransfers { .. }
+}
+
+test "the link to the next rows asks the same question" {
+    let first = "/v1/transfers?user_data_128=9&user_data_64=8&user_data_32=7&ledger=6&code=5&timestamp_min=10&timestamp_max=90&limit=2"
+    for reversed in [false, true] {
+        let .Ok(.QueryTransfers { filter }) = asked("GET", if reversed { "$first&reversed=true" } else { first.clone() }) else { fail bad("not a query") }
+        let .Ok(.QueryTransfers { filter: next }) = asked("GET", query_link("transfers", filter, after_row(reversed, 50))) else { fail bad("not a query") }
+        assert next.user_data_128 == filter.user_data_128 && next.user_data_64 == 8 && next.user_data_32 == 7 && next.ledger == 6 && next.code == 5 && next.limit == 2 && next.reversed == reversed
+        assert (next.timestamp_min, next.timestamp_max) == if reversed { (10, 49) } else { (51, 90) }
+    }
+}
+
+test "a transfer comes out of JSON as it went in" {
+    let body = "{\"id\":\"340282366920938463463374607431768211455\",\"debit_account_id\":1,\"credit_account_id\":\"2\",\"amount\":\"340282366920938463463374607431768211454\",\"pending_id\":\"3\",\"user_data_128\":\"4\",\"user_data_64\":\"18446744073709551615\",\"user_data_32\":4294967295,\"timeout\":6,\"ledger\":7,\"code\":65535,\"flags\":[\"linked\",\"pending\",\"closing_credit\"],\"timestamp\":\"9\"}"
+    let .Ok(.CreateTransfers { transfers }) = asked("POST", "/v1/transfers", body) else { fail bad("not read") }
+    assert transfers.len() == 1
+    let w = std.json.Writer.new()
+    put_transfer(mut w, transfers[0], .Some(.Pending))
+    let shown = w.finish()
+    assert shown == "{\"id\":\"340282366920938463463374607431768211455\",\"debit_account_id\":\"1\",\"credit_account_id\":\"2\",\"amount\":\"340282366920938463463374607431768211454\",\"pending_id\":\"3\",\"user_data_128\":\"4\",\"user_data_64\":\"18446744073709551615\",\"user_data_32\":4294967295,\"timeout\":6,\"ledger\":7,\"code\":65535,\"flags\":[\"linked\",\"pending\",\"closing_credit\"],\"timestamp\":\"9\",\"pending_status\":\"Pending\"}"
+}
+
+test "every flag has the same name in both directions" {
+    for flag in ["linked", "pending", "post_pending", "void_pending", "balancing_debit", "balancing_credit", "closing_debit", "closing_credit", "imported"] {
+        let .Ok(.CreateTransfers { transfers }) = asked("POST", "/v1/transfers", "{\"id\":1,\"amount\":1,\"flags\":[\"$flag\"]}") else { fail bad("$flag is not read") }
+        let w = std.json.Writer.new()
+        put_transfer(mut w, transfers[0], .None)
+        assert w.finish().contains("\"flags\":[\"$flag\"]")
+    }
+    for flag in ["linked", "debits_must_not_exceed_credits", "credits_must_not_exceed_debits", "history", "imported", "closed"] {
+        let .Ok(.CreateAccounts { accounts }) = asked("POST", "/v1/accounts", "[{\"id\":1,\"flags\":[\"$flag\"]}]") else { fail bad("$flag is not read") }
+        let w = std.json.Writer.new()
+        put_account(mut w, accounts[0])
+        assert w.finish().contains("\"flags\":[\"$flag\"]")
+    }
+}
+
+test "a mistake in an event is named, and nothing of the request goes on" {
+    for one in [
+        ("", "not JSON"), ("{", "not JSON"), ("7", "must be an object or a list"), ("[7]", "transfer 0 is not an object"), ("{\"amount\":1}", "has no \"id\""), ("{\"id\":1}", "has no \"amount\""),
+        ("[{\"id\":1,\"amount\":1},{\"id\":2,\"ammount\":1}]", "transfer 1: there is no field \"ammount\""), ("{\"id\":1,\"id\":2,\"amount\":1}", "\"id\" is there twice"),
+        ("{\"id\":1,\"amount\":-1}", "not negative"), ("{\"id\":1,\"amount\":1.5}", "whole number"), ("{\"id\":1,\"amount\":1e3}", "whole number"), ("{\"id\":1,\"amount\":\"\"}", "whole number"),
+        ("{\"id\":1,\"amount\":null}", "whole number"), ("{\"id\":1,\"amount\":true}", "whole number"), ("{\"id\":1,\"amount\":\" 1\"}", "whole number"), ("{\"id\":1,\"amount\":\"0x1\"}", "whole number"),
+        // The first number that JavaScript rounds.
+        ("{\"id\":1,\"amount\":9007199254740992}", "write it as text"), ("{\"id\":1,\"amount\":\"340282366920938463463374607431768211456\"}", "too large"),
+        ("{\"id\":1,\"amount\":1,\"code\":65536}", "room for 16 bits"), ("{\"id\":1,\"amount\":1,\"flags\":\"linked\"}", "list of names"), ("{\"id\":1,\"amount\":1,\"flags\":[\"Linked\"]}", "no flag \"Linked\""),
+    ] {
+        let (status, message) = why(asked("POST", "/v1/transfers", one.0))
+        assert status == 400
+        if !message.contains(one.1) { fail bad("${one.0} gave: $message") }
+    }
+    assert asked("POST", "/v1/transfers", "{\"id\":1,\"amount\":9007199254740991}") is .Ok(_)
+}
+
+test "only a hold that is posted or voided may leave out the amount" {
+    let .Ok(.CreateTransfers { transfers }) = asked("POST", "/v1/transfers", "[{\"id\":1,\"pending_id\":9,\"flags\":[\"post_pending\"]},{\"id\":2,\"pending_id\":8,\"flags\":[\"void_pending\"]},{\"id\":3,\"amount\":0,\"pending_id\":9,\"flags\":[\"post_pending\"]}]") else { fail bad("not read") }
+    assert transfers[0].amount == ledger.POST_ALL && transfers[1].amount.is_zero() && transfers[2].amount.is_zero()
+}
+
+test "the dashboard has no code in its page, as its Content-Security-Policy demands" {
+    assert !PAGE.contains("<style") && !PAGE.contains(" onclick") && !PAGE.contains("style=")
+    assert PAGE.split("<script").len() == 2 && PAGE.contains("<script type=\"module\" src=\"/dashboard.js\"></script>")
+    assert !SCRIPT.contains("innerHTML") && !SCRIPT.contains("http://") || SCRIPT.split("http://").len() == 2
+}

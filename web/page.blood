@@ -1,0 +1,679 @@
+/// The files of the dashboard. They are part of the program, so there is nothing to install.
+namespace ledger_web
+
+@derive(Copy, Eq, Show)
+pub enum File { Page, Script, Style }
+
+priv fn file_at(path: str) -> Option<File> {
+    match path {
+        "/" => .Some(.Page)
+        "/dashboard.js" => .Some(.Script)
+        "/dashboard.css" => .Some(.Style)
+        _ => .None
+    }
+}
+
+priv fn file_text(file: File) -> str {
+    match file {
+        .Page => PAGE.clone()
+        .Script => SCRIPT.clone()
+        .Style => STYLE.clone()
+    }
+}
+
+priv const PAGE: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tiger-blood</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 1h3l3 14H4zM6 1h3l3 14H9zM11 1h3l1 5v9h-1z' fill='%23b3261e'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/dashboard.css">
+<script type="module" src="/dashboard.js"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="#/"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 1h3l3 14H4zM6 1h3l3 14H9zM11 1h3l1 5v9h-1z"/></svg>tiger-blood</a>
+  <nav aria-label="Pages">
+    <a href="#/">Overview</a>
+    <a href="#/accounts">Accounts</a>
+    <a href="#/transfers">Transfers</a>
+  </nav>
+  <form id="find" role="search">
+    <input name="id" type="text" inputmode="numeric" autocomplete="off" placeholder="Account or transfer id" aria-label="Find an account or a transfer by its id">
+    <button>Find</button>
+  </form>
+  <span id="health" class="state" role="status"></span>
+</header>
+<main id="page"><noscript>This page needs JavaScript. The same data is at /v1/accounts, /v1/transfers and /v1/status.</noscript></main>
+<dialog id="ask-token" aria-labelledby="token-title">
+  <form>
+    <h2 id="token-title">This ledger asks for its token</h2>
+    <p id="token-why">It is the line in the file that was given as --token-file. This tab forgets it when you close it.</p>
+    <input name="token" type="password" autocomplete="off" aria-label="Token" required>
+    <button>Open the ledger</button>
+  </form>
+</dialog>
+</body>
+</html>
+"##
+
+priv const STYLE: str = r##":root {
+  color-scheme: light;
+  --page: #f7f6f3; --surface: #ffffff; --line: #e4e2dc; --grid: #ecebe7;
+  --ink: #191919; --ink-2: #5f5e5a; --link: #1b64be; --brand: #b3261e;
+  --series: #257de0; --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #111110; --surface: #191919; --line: #33322f; --grid: #282826;
+    --ink: #efefef; --ink-2: #a3a29e; --link: #6aabf1; --brand: #ee6a5f;
+    --series: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 3px; }
+h1 { font-size: 22px; line-height: 1.3; margin: 0; font-weight: 650; overflow-wrap: anywhere; }
+h2 { font-size: 15px; margin: 0; font-weight: 650; }
+p { margin: 0; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; padding: 12px 24px; background: var(--surface); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; color: var(--ink); }
+.brand svg { width: 16px; height: 16px; fill: var(--brand); }
+nav { display: flex; gap: 20px; }
+nav a { color: var(--ink-2); padding: 4px 0; border-bottom: 2px solid transparent; }
+nav a[aria-current] { color: var(--ink); border-color: var(--ink); }
+nav a:hover { text-decoration: none; color: var(--ink); }
+#find { display: flex; gap: 8px; margin-left: auto; }
+input, select, button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; min-width: 0; }
+input::placeholder { color: var(--ink-2); opacity: 1; }
+#find input { width: 220px; }
+button { cursor: pointer; font-weight: 550; }
+button:hover { border-color: var(--ink-2); }
+main { max-width: 1160px; margin: 0 auto; padding: 24px; display: grid; gap: 24px; }
+main > * { min-width: 0; }
+.stale { opacity: .55; }
+.state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--ink-2); flex: none; }
+.state.good::before { background: var(--good); }
+.state.warning::before { background: var(--warning); border-radius: 1px; rotate: 45deg; }
+.state.critical::before { background: var(--critical); border-radius: 1px; }
+.state.open::before { background: none; border: 2px solid var(--ink-2); }
+.state:empty { display: none; }
+.figures { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.figures div { padding: 14px 20px; border-left: 1px solid var(--line); }
+.figures div:first-child { border-left: 0; }
+.figures dt { color: var(--ink-2); }
+.figures dd { margin: 0; font-size: 26px; line-height: 1.3; font-weight: 600; }
+dl { margin: 0; }
+section { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+section:empty { display: none; }
+.top { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; justify-content: space-between; padding: 14px 20px 10px; }
+.quiet { color: var(--ink-2); }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 7px 12px; text-align: left; white-space: nowrap; border-top: 1px solid var(--line); }
+th { font-weight: 500; color: var(--ink-2); border-top: 0; }
+th:first-child, td:first-child { padding-left: 20px; }
+th:last-child, td:last-child { padding-right: 20px; }
+.number { text-align: right; font-variant-numeric: tabular-nums; }
+td { font-variant-numeric: tabular-nums; }
+.empty { padding: 4px 20px 18px; color: var(--ink-2); }
+.more { padding: 10px 20px 14px; border-top: 1px solid var(--line); }
+.filters { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: end; }
+.filters label { display: grid; gap: 2px; color: var(--ink-2); font-size: 13px; }
+.filters input { width: 130px; font-size: 15px; color: var(--ink); }
+.filters .wide { width: 190px; }
+.chart { position: relative; padding: 0 20px 14px; }
+.chart svg { display: block; width: 100%; height: 200px; overflow: visible; }
+.chart .grid { stroke: var(--grid); }
+.chart .axis { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .wash { fill: var(--series); opacity: .1; }
+.chart .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+.chart .hair { stroke: var(--ink-2); }
+.tip { position: absolute; top: 0; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; box-shadow: 0 2px 8px rgb(0 0 0 / .12); white-space: nowrap; font-size: 13px; }
+.tip b { display: block; font-size: 15px; }
+.tip[hidden] { display: none; }
+details { padding: 0 20px 14px; }
+summary { cursor: pointer; color: var(--ink-2); }
+details .scroll { max-height: 260px; overflow: auto; margin-top: 8px; }
+details th:first-child, details td:first-child { padding-left: 0; }
+/* An account as bookkeepers draw it: a T, with debits on the left and credits on the right. */
+.t-account { display: grid; grid-template-columns: 1fr 1fr; }
+.t-account h2 { padding: 12px 20px; border-bottom: 2px solid var(--ink); }
+.t-account h2 + h2, .t-account dl + dl { border-left: 2px solid var(--ink); }
+.t-account h2 + h2 { text-align: right; }
+.t-account dl { padding: 10px 20px 14px; display: grid; grid-template-columns: auto 1fr; gap: 2px 16px; }
+.t-account dd, .facts dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.t-account dd { text-align: right; font-size: 18px; font-weight: 600; }
+.t-account dt { color: var(--ink-2); align-self: center; }
+.t-account .balance { grid-column: 1 / -1; padding: 12px 20px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
+.balance b { font-size: 18px; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 24px; padding: 16px 20px; }
+.facts dt { color: var(--ink-2); }
+.note { border: 1px solid var(--critical); border-radius: 8px; padding: 12px 20px; background: var(--surface); }
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); padding: 24px; max-width: min(420px, 92vw); }
+dialog::backdrop { background: rgb(0 0 0 / .5); }
+dialog form { display: grid; gap: 14px; }
+@media (max-width: 720px) {
+  header { padding: 12px 16px; }
+  #find { order: 1; margin: 0; width: 100%; }
+  #find input { flex: 1; width: auto; }
+  #health { margin-left: auto; }
+  main { padding: 16px; gap: 16px; }
+  .figures { grid-template-columns: 1fr 1fr; }
+  .figures div:nth-child(odd) { border-left: 0; }
+  .figures div:nth-child(n + 3) { border-top: 1px solid var(--line); }
+  .figures dd { font-size: 22px; }
+  .t-account dl { grid-template-columns: 1fr; gap: 0; }
+  .t-account dd { text-align: left; margin-bottom: 6px; overflow-wrap: anywhere; }
+  .t-account dl + dl, .t-account dl + dl dd { text-align: right; }
+}
+"##
+
+priv const SCRIPT: str = r##"// The dashboard. It only reads, through the same /v1 addresses that programs use. Whatever comes from
+// the ledger goes into the page as text, never as HTML.
+const page = document.getElementById('page')
+const health = document.getElementById('health')
+const TOKEN = 'tiger-blood-token'
+/** How often to ask how the servers are, and for how long to remember it. */
+const EVERY = 2000
+const REMEMBER = 10 * 60 * 1000
+
+// --- Asking ---
+
+class Refused extends Error {
+  constructor(status, message) {
+    super(message)
+    this.status = status
+  }
+}
+
+/** Asks for `path` and answers its JSON. `/v1/status` has a body for 503 too. */
+async function ask(path, accept = []) {
+  const token = sessionStorage.getItem(TOKEN)
+  let response
+  try {
+    response = await fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+  } catch {
+    throw new Refused(0, 'The web server does not answer. Is it still running?')
+  }
+  if (response.status === 401) {
+    await askToken(token)
+    return ask(path, accept)
+  }
+  const body = await response.json().catch(() => ({ error: `The answer makes no sense (${response.status}).` }))
+  if (!response.ok && !(accept.includes(response.status) && !body.error)) throw new Refused(response.status, sentence(body.error))
+  return body
+}
+
+const sentence = (text) => text.charAt(0).toUpperCase() + text.slice(1) + (/[.?]$/.test(text) ? '' : '.')
+
+let asking
+/** Waits until there is another token than the one that was refused. All who wait share one dialog. */
+function askToken(refused) {
+  if (sessionStorage.getItem(TOKEN) !== refused) return Promise.resolve()
+  asking ??= new Promise((resolve) => {
+    const dialog = document.getElementById('ask-token')
+    const form = dialog.querySelector('form')
+    if (refused) document.getElementById('token-why').textContent = 'That token is not the right one. It is the line in the file that was given as --token-file.'
+    dialog.oncancel = (event) => event.preventDefault()
+    form.onsubmit = (event) => {
+      event.preventDefault()
+      sessionStorage.setItem(TOKEN, form.token.value.trim())
+      form.reset()
+      dialog.close()
+      asking = undefined
+      resolve()
+    }
+    dialog.showModal()
+  })
+  return asking
+}
+
+// --- Building the page ---
+
+/** An element. Strings among the children become text. */
+function el(tag, attributes = {}, ...children) {
+  const made = document.createElement(tag)
+  for (const [name, value] of Object.entries(attributes)) {
+    if (name.startsWith('on')) made.addEventListener(name.slice(2), value)
+    else if (value !== undefined && value !== false) made.setAttribute(name, value === true ? '' : value)
+  }
+  made.append(...children.flat().filter((child) => child !== undefined))
+  return made
+}
+
+const SVG = 'http://www.w3.org/2000/svg'
+function shape(tag, attributes, text) {
+  const made = document.createElementNS(SVG, tag)
+  for (const [name, value] of Object.entries(attributes)) made.setAttribute(name, value)
+  if (text !== undefined) made.textContent = text
+  return made
+}
+
+/** 128-bit numbers arrive as text, and stay exact. */
+const number = (value) => BigInt(value).toLocaleString()
+const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
+const short = (value) => (Math.abs(value) < 10_000 ? Math.round(value).toLocaleString() : compact.format(value))
+const millis = (timestamp) => Number(BigInt(timestamp) / 1_000_000n)
+const clock = (ms, seconds = true) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: seconds ? '2-digit' : undefined })
+
+function time(timestamp) {
+  const date = new Date(millis(timestamp))
+  const text = `${date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}, ${clock(date)}`
+  return el('time', { datetime: date.toISOString(), title: `${timestamp} ns since 1970` }, text)
+}
+
+/** Ids have up to 39 digits. The middle says the least. */
+function link(kind, id, whole = false) {
+  const text = !whole && id.length > 16 ? `${id.slice(0, 7)}…${id.slice(-7)}` : id
+  return el('a', { href: `#/${kind}/${id}`, title: id }, text)
+}
+
+function table(columns, rows, caption) {
+  const cells = (row, tag) => row.map((cell, i) => el(tag, { class: columns[i].startsWith('>') ? 'number' : undefined, scope: tag === 'th' ? 'col' : undefined }, cell))
+  return el('div', { class: 'scroll' }, el('table', { 'aria-label': caption },
+    el('thead', {}, el('tr', {}, cells(columns.map((name) => name.replace('>', '')), 'th'))),
+    el('tbody', {}, rows.map((row) => el('tr', {}, cells(row, 'td'))))))
+}
+
+const top = (title, ...rest) => el('div', { class: 'top' }, el('h2', {}, title), ...rest)
+const facts = (pairs) => el('section', {}, el('dl', { class: 'facts' }, pairs.filter(Boolean).flatMap(([name, value]) => [el('dt', {}, name), el('dd', {}, value)])))
+
+// --- A line over time ---
+
+/** Round steps for an axis from `low` to `high`. */
+function ticks(low, high, whole) {
+  const span = high - low || 1
+  let step = 10 ** Math.floor(Math.log10(span / 3))
+  while (span / step > 4) step *= span / step > 8 ? 5 : 2
+  if (whole) step = Math.max(1, Math.round(step))
+  const all = []
+  for (let at = Math.floor(low / step) * step; at < high + step; at += step) all.push(at)
+  return all.length > 1 ? all : [...all, all[0] + step]
+}
+
+/**
+ * Draws `points` ({ at, value, text }) into the returned figure. With `steps` a value holds until the
+ * next one. `draw` can be called again with other points.
+ */
+function chart(label, steps) {
+  const svg = shape('svg', { role: 'img', tabindex: 0 })
+  const tip = el('div', { class: 'tip', hidden: true })
+  const figure = el('div', { class: 'chart' }, svg, tip)
+  let points = []
+  let places = []
+  let chosen = -1
+  const HEIGHT = 200
+  const FLOOR = HEIGHT - 24
+
+  function draw(next = points) {
+    // Whoever looks at one moment keeps looking at it while new ones come in.
+    const kept = points[chosen]?.at
+    points = next
+    chosen = kept === undefined ? -1 : points.findIndex((point) => point.at === kept)
+    const width = svg.clientWidth
+    if (!width) return
+    svg.replaceChildren()
+    svg.setAttribute('aria-label', points.length ? `${label}. Now ${points.at(-1).text}. Arrow keys move along the line.` : label)
+    if (points.length < 2) {
+      svg.append(shape('text', { class: 'axis', x: 0, y: 24 }, 'The line begins in a few seconds.'))
+      return
+    }
+    const values = points.map((point) => point.value)
+    const scale = ticks(Math.min(0, ...values), Math.max(1, ...values), true)
+    const [low, high] = [scale[0], scale.at(-1)]
+    const left = Math.max(...scale.map((tick) => short(tick).length)) * 7 + 12
+    const [first, last] = [points[0].at, points.at(-1).at]
+    const x = (at) => left + ((at - first) / (last - first || 1)) * (width - left - 6)
+    const y = (value) => FLOOR - ((value - low) / (high - low)) * (FLOOR - 10)
+    for (const tick of scale) {
+      svg.append(shape('line', { class: 'grid', x1: left, x2: width, y1: y(tick), y2: y(tick) }))
+      svg.append(shape('text', { class: 'axis', x: left - 8, y: y(tick) + 4, 'text-anchor': 'end' }, short(tick)))
+    }
+    const far = last - first > 20 * 3_600_000
+    const when = (at) => (far ? new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : clock(at, last - first < 600_000))
+    svg.append(shape('text', { class: 'axis', x: left, y: HEIGHT - 4 }, when(first)))
+    svg.append(shape('text', { class: 'axis', x: width, y: HEIGHT - 4, 'text-anchor': 'end' }, when(last)))
+    places = points.map((point) => [x(point.at), y(point.value)])
+    const path = places.map(([px, py], i) => (i === 0 ? `M${px},${py}` : steps ? `H${px}V${py}` : `L${px},${py}`)).join('')
+    svg.append(shape('path', { class: 'wash', d: `${path}V${y(0)}H${left}Z` }))
+    svg.append(shape('path', { class: 'line', d: path }))
+    svg.append(shape('line', { class: 'hair', y1: 10, y2: FLOOR, visibility: 'hidden' }))
+    svg.append(shape('circle', { class: 'dot', r: 5, cx: places.at(-1)[0], cy: places.at(-1)[1] }))
+    show(chosen)
+  }
+
+  function show(i) {
+    chosen = i
+    const hair = svg.querySelector('.hair')
+    const dot = svg.querySelector('.dot')
+    tip.hidden = i < 0
+    if (!hair) return
+    hair.setAttribute('visibility', i < 0 ? 'hidden' : 'visible')
+    const [px, py] = places.at(i)
+    dot.setAttribute('cx', px)
+    dot.setAttribute('cy', py)
+    if (i < 0) return
+    hair.setAttribute('x1', px)
+    hair.setAttribute('x2', px)
+    tip.replaceChildren(el('b', {}, points[i].text), el('span', { class: 'quiet' }, points[i].when ?? clock(points[i].at)))
+    const room = figure.clientWidth - tip.offsetWidth - 8
+    tip.style.left = `${Math.max(8, Math.min(room, px + 32 + tip.offsetWidth > figure.clientWidth ? px + 8 - tip.offsetWidth : px + 32))}px`
+  }
+
+  svg.addEventListener('pointermove', (event) => {
+    if (points.length < 2) return
+    const at = event.clientX - svg.getBoundingClientRect().left
+    let best = 0
+    places.forEach(([px], i) => { if (Math.abs(px - at) < Math.abs(places[best][0] - at)) best = i })
+    show(best)
+  })
+  svg.addEventListener('pointerleave', () => show(-1))
+  svg.addEventListener('blur', () => show(-1))
+  svg.addEventListener('keydown', (event) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key]
+    if (!step || points.length < 2) return
+    event.preventDefault()
+    show(Math.max(0, Math.min(points.length - 1, (chosen < 0 ? points.length : chosen) + step)))
+  })
+  new ResizeObserver(() => draw()).observe(svg)
+  return { figure, draw }
+}
+
+// --- How the servers are ---
+
+const speeds = []
+let before
+let status
+let troubled = false
+
+const leaderOf = (answer) => answer.servers.find((server) => server.role === 'leader')
+
+/** Remembers how many transfers were made since the last time. */
+function remember(answer) {
+  const now = leaderOf(answer)
+  if (!now) {
+    before = undefined
+    return
+  }
+  // The server's own clock says exactly how long it was between two answers.
+  const same = before?.server === now.server && now.uptime_ms >= before.uptime_ms
+  if (same && now.uptime_ms > before.uptime_ms) {
+    const span = now.uptime_ms - before.uptime_ms
+    const speed = ((now.transfers - before.transfers) * 1000) / span
+    speeds.push({ at: Date.now(), value: speed, text: `${short(speed)} a second`, load: Math.min(100, ((now.busy_ms - before.busy_ms) * 100) / span) })
+    while (speeds[0].at < Date.now() - REMEMBER) speeds.shift()
+  }
+  if (!same || now.uptime_ms > before.uptime_ms) before = now
+}
+
+function showHealth() {
+  const silent = status?.servers.filter((server) => !server.answers).length ?? 0
+  const [kind, text] = !status || troubled ? ['critical', 'Web server does not answer']
+    : !status.ok ? ['critical', status.servers.length > 1 ? 'No server leads' : 'Ledger does not answer']
+      : silent > 0 ? ['warning', `${silent} of ${status.servers.length} servers down`]
+        : ['good', status.servers.length > 1 ? `All ${status.servers.length} servers well` : 'Running']
+  health.className = `state ${kind}`
+  if (health.textContent !== text) health.textContent = text
+}
+
+async function watchStatus() {
+  if (!document.hidden) {
+    try {
+      status = await ask('/v1/status', [503])
+      troubled = false
+      remember(status)
+    } catch {
+      troubled = true
+    }
+    showHealth()
+    shown.refresh?.()
+  }
+  setTimeout(watchStatus, EVERY)
+}
+
+const ROLES = { leader: ['good', 'Leads'], follower: ['good', 'Follows'], candidate: ['warning', 'Asks for votes'], joining: ['warning', 'Catches up'], healing: ['warning', 'Heals'], removed: ['warning', 'Was removed'] }
+
+function serverRows(answer) {
+  const furthest = Math.max(...answer.servers.map((server) => server.log ?? 0))
+  return answer.servers.map((server) => {
+    const [kind, text] = server.answers ? (server.role === 'follower' && server.leader === null ? ['warning', 'Has no leader'] : ROLES[server.role]) : ['critical', 'Does not answer']
+    const seen = (value) => (server.answers ? value : '')
+    return [`${server.server ?? ''}`, server.address, el('span', { class: `state ${kind}` }, text), seen(short(furthest - server.log)), seen(number(server.transfers ?? 0)), seen(number(server.clients ?? 0)), seen(span(server.uptime_ms))]
+  })
+}
+
+function span(ms) {
+  const [minutes, hours, days] = [ms / 60_000, ms / 3_600_000, ms / 86_400_000].map(Math.floor)
+  return days > 1 ? `${days} days` : hours > 1 ? `${hours} hours` : minutes > 1 ? `${minutes} minutes` : `${Math.floor(ms / 1000)} seconds`
+}
+
+// --- Transfers and accounts in tables ---
+
+function kindOf(t) {
+  if (t.flags.includes('post_pending')) return el('span', {}, 'Posts ', link('transfer', t.pending_id))
+  if (t.flags.includes('void_pending')) return el('span', {}, 'Voids ', link('transfer', t.pending_id))
+  if (!t.flags.includes('pending')) return 'Transfer'
+  const [kind, text] = { Pending: ['open', 'On hold'], Posted: ['good', 'Hold, posted'], Voided: ['', 'Hold, voided'], Expired: ['', 'Hold, expired'] }[t.pending_status] ?? ['', 'Hold']
+  return el('span', { class: `state ${kind}` }, text)
+}
+
+const TRANSFERS = ['Time', 'Transfer', 'Debit account', 'Credit account', '>Amount', 'Ledger', 'Kind']
+const transferRow = (t) => [time(t.timestamp), link('transfer', t.id), link('account', t.debit_account_id), link('account', t.credit_account_id), number(t.amount), `${t.ledger}`, kindOf(t)]
+
+const ACCOUNTS = ['Account', 'Ledger', 'Code', '>Debits', '>Credits', '>Balance', 'Created']
+const accountRow = (a) => [link('account', a.id), `${a.ledger}`, `${a.code}`, number(a.debits_posted), number(a.credits_posted), balanceText(a), time(a.timestamp)]
+
+/** Which way round a balance is depends on the account, so this says the side that has more. */
+function balanceText(a) {
+  const balance = BigInt(a.credits_posted) - BigInt(a.debits_posted)
+  return balance === 0n ? '0' : balance > 0n ? `${balance.toLocaleString()} credit` : `${(-balance).toLocaleString()} debit`
+}
+
+/** A list that grows with a button, by following `next`. Answers the section and how many rows it has. */
+async function list(path, name, columns, row, title, none) {
+  const first = await ask(path)
+  const box = table(columns, first[name].map(row), title)
+  const section = el('section', {}, top(title), box)
+  const empty = el('p', { class: 'empty' }, none)
+  if (first[name].length === 0 && !first.next) {
+    box.remove()
+    section.append(empty)
+  }
+  let next = first.next
+  const button = el('button', { onclick: async () => {
+    button.disabled = true
+    try {
+      const more = await ask(next)
+      box.querySelector('tbody').append(...table(columns, more[name].map(row)).querySelectorAll('tbody tr'))
+      next = more.next
+      section.grown = true
+      button.parentElement.hidden = !next
+    } catch (error) {
+      button.parentElement.append(el('span', { class: 'quiet' }, ` ${error.message}`))
+    }
+    button.disabled = false
+  } }, first[name].length === 0 ? 'Search further' : 'Show more')
+  const more = el('div', { class: 'more' }, button)
+  more.hidden = !next
+  section.append(more)
+  return section
+}
+
+// --- The pages ---
+
+async function overview() {
+  const figures = {}
+  const tiles = el('dl', { class: 'figures' }, ['Accounts', 'Transfers', 'Transfers a second', 'Server load'].map((name) => el('div', {}, el('dt', {}, name), figures[name] = el('dd', {}, '–'))))
+  const line = chart('Transfers a second')
+  const rows = el('div')
+  const speed = el('section', {}, top('Transfers a second', el('span', { class: 'quiet' }, 'Since you opened this page, up to 10 minutes')), line.figure,
+    el('details', { ontoggle: () => refresh() }, el('summary', {}, 'Show as a table'), rows))
+  const servers = el('section')
+  const latest = el('section', {}, top('Latest transfers', el('a', { href: '#/transfers' }, 'All transfers')))
+  let busy = false
+
+  async function refresh() {
+    if (!status) return
+    const leader = leaderOf(status)
+    for (const part of [tiles, speed, latest]) part.classList.toggle('stale', troubled || !leader)
+    if (leader) {
+      figures.Accounts.textContent = number(leader.accounts)
+      figures.Transfers.textContent = number(leader.transfers)
+      const now = speeds.at(-1)
+      figures['Transfers a second'].textContent = now ? short(now.value) : '–'
+      figures['Server load'].textContent = now ? `${Math.round(now.load)}%` : '–'
+    }
+    line.draw([...speeds])
+    if (rows.parentElement.open) rows.replaceChildren(table(['Time', '>Transfers a second', '>Server load'], speeds.toReversed().map((point) => [clock(point.at), short(point.value), `${Math.round(point.load)}%`]), 'Transfers a second'))
+    servers.replaceChildren(top(status.servers.length > 1 ? 'Servers' : 'Server'), table(['Server', 'Address', 'State', '>Batches behind', '>Transfers', '>Clients', 'Up for'], serverRows(status), 'Servers'))
+    if (!leader || busy) return
+    busy = true
+    try {
+      const { transfers } = await ask('/v1/transfers?reversed=true&limit=15')
+      while (latest.childNodes.length > 1) latest.lastChild.remove()
+      latest.append(transfers.length ? table(TRANSFERS, transfers.map(transferRow), 'Latest transfers') : el('p', { class: 'empty' }, 'No money has moved yet.'))
+    } catch { /* The state at the top says what is wrong. */ }
+    busy = false
+  }
+  await refresh()
+  return { title: 'Overview', parts: [tiles, speed, servers, latest], refresh }
+}
+
+const FILTERS = [['ledger', 'Ledger'], ['code', 'Code'], ['user_data_128', 'user_data_128', 'wide'], ['user_data_64', 'user_data_64'], ['user_data_32', 'user_data_32']]
+
+/** Accounts or transfers, newest first, with what to look for in the address of the page. */
+async function search(name, query) {
+  const wanted = new URLSearchParams(query)
+  const form = el('form', { class: 'filters', onsubmit: (event) => {
+    event.preventDefault()
+    const chosen = [...new FormData(form)].filter(([, value]) => value.trim() !== '').map(([key, value]) => [key, value.trim()])
+    location.hash = `#/${name}?${new URLSearchParams(chosen)}`
+  } },
+  FILTERS.map(([key, text, size]) => el('label', {}, text, el('input', { name: key, class: size, inputmode: 'numeric', autocomplete: 'off', value: wanted.get(key) ?? '' }))),
+  el('label', {}, 'From day', el('input', { name: 'timestamp_min', placeholder: '2027-01-31', autocomplete: 'off', value: wanted.get('timestamp_min') ?? '' })),
+  el('label', {}, 'To day', el('input', { name: 'timestamp_max', placeholder: '2027-01-31', autocomplete: 'off', value: wanted.get('timestamp_max') ?? '' })),
+  el('button', {}, 'Search'), wanted.size > 0 ? el('a', { href: `#/${name}` }, 'Clear') : undefined)
+  const title = name === 'accounts' ? 'Accounts' : 'Transfers'
+  const asked = new URLSearchParams(wanted)
+  asked.set('reversed', 'true')
+  asked.set('limit', '50')
+  let found
+  try {
+    found = await list(`/v1/${name}?${asked}`, name, name === 'accounts' ? ACCOUNTS : TRANSFERS, name === 'accounts' ? accountRow : transferRow, `${title}, newest first`, wanted.size > 0 ? 'Nothing fits this search.' : `There are no ${name} yet.`)
+  } catch (error) {
+    if (error.status !== 400) throw error
+    found = el('p', { class: 'note', role: 'alert' }, error.message)
+  }
+  return { title, parts: [el('h1', {}, title), form, found] }
+}
+
+const userData = (row) => ['user_data_128', 'user_data_64', 'user_data_32'].filter((name) => `${row[name]}` !== '0').map((name) => [name, `${row[name]}`])
+const flagsOf = (row) => row.flags.length > 0 && ['Flags', row.flags.join(', ')]
+
+function side(a, name) {
+  return el('dl', {}, el('dt', {}, 'Posted'), el('dd', {}, number(a[`${name}_posted`])), el('dt', {}, 'On hold'), el('dd', {}, number(a[`${name}_pending`])))
+}
+
+async function account(id) {
+  const a = await ask(`/v1/accounts/${id}`)
+  const parts = [el('h1', {}, `Account ${a.id}`)]
+  const limited = a.flags.includes('debits_must_not_exceed_credits')
+  const left = BigInt(a.credits_posted) - BigInt(a.debits_posted) - BigInt(a.debits_pending)
+  parts.push(el('section', { class: 't-account' }, el('h2', {}, 'Debits'), el('h2', {}, 'Credits'), side(a, 'debits'), side(a, 'credits'),
+    el('div', { class: 'balance' }, el('span', {}, 'Balance ', el('b', {}, balanceText(a))), limited ? el('span', {}, 'Free to spend ', el('b', {}, left.toLocaleString())) : undefined)))
+
+  if (a.flags.includes('history')) {
+    const { balances } = await ask(`/v1/accounts/${id}/balances?reversed=true&limit=500`)
+    if (balances.length > 1) {
+      const credit = BigInt(a.credits_posted) >= BigInt(a.debits_posted)
+      const worth = (b) => (credit ? BigInt(b.credits_posted) - BigInt(b.debits_posted) : BigInt(b.debits_posted) - BigInt(b.credits_posted))
+      const line = chart('Balance over time', true)
+      line.draw(balances.toReversed().map((b) => ({ at: millis(b.timestamp), value: Number(worth(b)), text: worth(b).toLocaleString(), when: time(b.timestamp).textContent })))
+      parts.push(el('section', {}, top('Balance over time', el('span', { class: 'quiet' }, `${credit ? 'Credits minus debits' : 'Debits minus credits'}, after each of the last ${balances.length} changes`)), line.figure,
+        el('details', {}, el('summary', {}, 'Show as a table'), table(['Time', '>Debits', '>Credits', '>Debits on hold', '>Credits on hold'], balances.map((b) => [time(b.timestamp), number(b.debits_posted), number(b.credits_posted), number(b.debits_pending), number(b.credits_pending)]), 'Balance over time'))))
+    }
+  }
+  const row = (t) => {
+    const debit = t.debit_account_id === a.id
+    return [time(t.timestamp), link('transfer', t.id), link('account', debit ? t.credit_account_id : t.debit_account_id), debit ? number(t.amount) : '', debit ? '' : number(t.amount), kindOf(t)]
+  }
+  parts.push(await list(`/v1/accounts/${id}/transfers?limit=50`, 'transfers', ['Time', 'Transfer', 'Other account', '>Debit', '>Credit', 'Kind'], row, 'Its transfers, newest first', 'No money has moved here yet.'))
+  parts.push(facts([['Ledger', `${a.ledger}`], ['Code', `${a.code}`], flagsOf(a), ...userData(a), ['Created', time(a.timestamp)]]))
+  return { title: `Account ${id}`, parts }
+}
+
+async function transfer(id) {
+  const t = await ask(`/v1/transfers/${id}`)
+  return {
+    title: `Transfer ${id}`,
+    parts: [el('h1', {}, `Transfer ${t.id}`), facts([
+      ['Amount', number(t.amount)], ['Debit account', link('account', t.debit_account_id, true)], ['Credit account', link('account', t.credit_account_id, true)],
+      ['Kind', kindOf(t)], t.timeout > 0 && ['Expires after', `${t.timeout.toLocaleString()} seconds`],
+      ['Ledger', `${t.ledger}`], ['Code', `${t.code}`], flagsOf(t), ...userData(t), ['Created', time(t.timestamp)]])],
+  }
+}
+
+// --- Going from page to page ---
+
+let shown = {}
+let visit = 0
+
+async function go() {
+  const mine = ++visit
+  const [path, query] = location.hash.slice(1).split('?')
+  const [, name = '', id] = path.split('/')
+  for (const a of document.querySelectorAll('nav a')) {
+    const here = a.getAttribute('href') === `#/${{ account: 'accounts', transfer: 'transfers' }[name] ?? name}`
+    if (here) a.setAttribute('aria-current', 'page')
+    else a.removeAttribute('aria-current')
+  }
+  page.classList.add('stale')
+  let next
+  try {
+    if (name === '') next = await overview()
+    else if (name === 'accounts' || name === 'transfers') next = await search(name, query)
+    else if (name === 'account' && /^\d+$/.test(id)) next = await account(id)
+    else if (name === 'transfer' && /^\d+$/.test(id)) next = await transfer(id)
+    else throw new Refused(404, 'There is no such page.')
+  } catch (error) {
+    if (!(error instanceof Refused)) console.error(error)
+    next = { title: 'Not shown', parts: [el('p', { class: 'note', role: 'alert' }, error.message, ' ', el('button', { onclick: go }, 'Try again'))] }
+  }
+  // Another page was opened in the meantime.
+  if (mine !== visit) return
+  shown = next
+  page.classList.remove('stale')
+  page.replaceChildren(...next.parts)
+  document.title = name === '' ? 'tiger-blood' : `${next.title} · tiger-blood`
+  shown.refresh?.()
+}
+
+document.getElementById('find').addEventListener('submit', async (event) => {
+  event.preventDefault()
+  const input = event.target.elements.namedItem('id')
+  const id = input.value.replace(/[\s,.]/g, '')
+  if (!/^\d+$/.test(id)) {
+    input.setCustomValidity('An id has digits only.')
+    input.reportValidity()
+    return
+  }
+  // Accounts and transfers have ids of their own, so one number can be both. Accounts come first.
+  const there = await ask(`/v1/accounts/${id}`).then(() => true, () => false)
+  input.value = ''
+  location.hash = there ? `#/account/${id}` : `#/transfer/${id}`
+})
+document.getElementById('find').addEventListener('input', (event) => event.target.setCustomValidity(''))
+addEventListener('hashchange', () => {
+  scrollTo(0, 0)
+  go()
+})
+watchStatus()
+go()
+"##

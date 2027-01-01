@@ -9,7 +9,7 @@ repeats a movement it has confirmed.
 - **Replicated:** three servers keep the same ledger and go on when one of them is lost, with every transfer that was
   confirmed. Five survive the loss of two.
 - **Easy:** two kinds of records, accounts and transfers. Use it from the command line, as a server with clients for
-  Node.js, Python and Go, or as a library in a Blood program.
+  Node.js, Python and Go, over HTTP with JSON, or as a library in a Blood program. A dashboard shows it in the browser.
 
 > **Not for real money yet.** Blood is pre-alpha, and this ledger is new. It is built and tested to be ready when Blood
 > is. Until then, see [what to keep in mind](docs/operations.md#before-you-use-it-for-real-money).
@@ -37,8 +37,8 @@ ACCOUNT  LEDGER  CODE  DEBITS  CREDITS  PENDING DEBITS  PENDING CREDITS
 ```
 
 `bank` is a directory with the ledger in it. The other commands are `post`, `void`, `history`, `balances`,
-`search`, `changes`, `serve`, `format`, `join`, `remove`, `replace`, `status`, `audit` and `bench`; `--help` explains
-each.
+`search`, `changes`, `serve`, `web`, `format`, `join`, `remove`, `replace`, `status`, `audit` and `bench`; `--help`
+explains each.
 
 ## Use it from your programs
 
@@ -89,6 +89,25 @@ assert results[0].status == .Created
 ```
 
 The whole program is in [`ledger/example_tests.blood`](ledger/example_tests.blood).
+
+## See it in the browser, or use it over HTTP
+
+```sh
+./tiger-blood web 127.0.0.1:7171          # http://127.0.0.1:7180
+```
+
+![The dashboard: totals, transfers a second, the servers and the latest transfers](docs/dashboard.png)
+
+The same address is a web API, for any language:
+
+```sh
+curl http://127.0.0.1:7180/v1/transfers -H 'Content-Type: application/json' -d '
+  {"id": "101", "debit_account_id": "10", "credit_account_id": "11", "amount": "2500", "ledger": 840, "code": 1}'
+curl http://127.0.0.1:7180/v1/accounts/11
+```
+
+Only this computer can reach it, unless you give it a token. [The web API and the dashboard](docs/web.md) has every
+address, and what to do before others may use it.
 
 ## Run it as a cluster
 
@@ -143,6 +162,7 @@ Names and rules follow TigerBeetle, so what you know from there applies here.
 |---|---|
 | [Recipes](docs/recipes.md) | Fees, holds, refunds, currency exchange, statements, past balances, importing and more, ready to copy |
 | [Reference](docs/reference.md) | Every field, flag, call, result and limit |
+| [Web API and dashboard](docs/web.md) | Every address, how JSON looks, tokens and HTTPS |
 | [Running it](docs/operations.md) | Setup, security, backups, monitoring, and what to do when something is wrong |
 | [How it works](docs/architecture.md) | The files, the path of a batch, crash recovery and the tests |
 | [Protocol](docs/protocol.md) | For writing a client in another language |
@@ -180,7 +200,7 @@ server batches them for you.
 
 - **Its cluster follows Raft,** not TigerBeetle's own protocol. The guarantees are the same.
 - **No passwords or encryption.** Only let your own programs reach the server
-  ([more](docs/operations.md#security)).
+  ([more](docs/operations.md#security)). The web API can ask for a token, and leaves HTTPS to a proxy in front of it.
 - **Changes go to your program,** not to a message broker such as RabbitMQ, which TigerBeetle can do by itself. A
   [few lines](docs/recipes.md#follow-everything-that-happens) pass them on.
 - **Queries by `ledger`, `code` or time alone** read all rows of that time, because only `user_data` is indexed.

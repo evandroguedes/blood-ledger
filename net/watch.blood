@@ -1,0 +1,245 @@
+/// Keeps an eye on a server, or on every server of a cluster, without ever waiting for one: for a
+/// program that has other things to do, such as the web API.
+///
+///     let watch = ledger_net.watch_servers("10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171")?
+///     defer watch.close()
+///     ... watch.turn(wait_ns)? ... watch.seen()
+///
+/// It works in rounds. In each it connects to all servers at the same time, asks each for its totals,
+/// and hangs up. It asks the one that leads for the list of servers as well, and goes by that in the
+/// next round.
+namespace ledger_net
+
+/// From the start of one round to the start of the next.
+priv const ROUND_EVERY: u64 = 1_000_000_000
+/// How long a server may take to answer.
+priv const ROUND_PATIENCE: u64 = 1_000_000_000
+
+/// What is known about a server since the last round.
+pub struct Seen {
+    pub address: str
+    /// Its number, if it was ever told.
+    pub server: Option<u64>
+    /// What it answered, or `.None` when it did not.
+    pub stats: Option<Stats>
+}
+
+/// A question under way.
+priv struct Question {
+    token: u64
+    /// Which of `Watch.targets` it goes to.
+    target: u64
+    dialing: bool
+    request: std.bytes.Bytes
+    sent: u64
+    answer: std.bytes.Bytes
+    gone: bool
+}
+
+/// Someone to ask.
+@derive(Copy)
+priv struct Target {
+    address: std.sys.SocketAddr
+    server: Option<u64>
+}
+
+pub linear struct Watch {
+    /// The addresses that it was given, and the servers that it asks.
+    priv given: Vec<std.sys.SocketAddr>
+    priv targets: Vec<Target>
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// The sockets of the questions, at the same places.
+    priv sockets: Vec<Socket>
+    priv questions: Vec<Question>
+    priv next_token: u64
+    priv round_started: u64
+    priv asking: bool
+    /// What came out of this round so far: one for each target, and the list of servers.
+    priv coming: Vec<Seen>
+    priv roster: Option<Roster>
+    /// What came out of the last round that is over.
+    priv seen: Vec<Seen>
+    priv rounds: u64
+    /// For how many rounds in a row no server said that it leads.
+    priv leaderless: u64
+}
+
+/// Watches the server at `address`, or the cluster whose servers have these addresses.
+pub fn watch_servers(address: str) -> Watch needs { std.sys.Poll, std.sys.Dns } fails { Error, std.sys.IoError } {
+    let given = parse_addresses(address)?
+    Watch {
+        targets: given.map({ address => Target { address, server: .None } })
+        given
+        poll: std.sys.Poll.open()?
+        events: []
+        sockets: Vec.new_linear<Socket>()
+        questions: []
+        next_token: 0
+        round_started: 0
+        asking: false
+        coming: []
+        roster: .None
+        seen: []
+        rounds: 0
+        leaderless: 0
+    }
+}
+
+pub fn Watch.close(move w: Watch) needs { std.sys.Net, std.sys.Poll } {
+    let Watch { poll, sockets, .. } = move w
+    Vec.drain_with<Socket>(move sockets, |move socket: Socket| {
+        let Socket { fd } = move socket
+        std.sys.Net.close_quiet(move fd)
+    })
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// What each server answered in the last round.
+pub fn Watch.seen(w: Watch) -> Vec<Seen> { w.seen.clone() }
+
+/// How many rounds are over.
+pub fn Watch.rounds(w: Watch) -> u64 { w.rounds }
+
+/// For how many rounds in a row no server said that it leads. A server on its own leads itself.
+pub fn Watch.leaderless(w: Watch) -> u64 { w.leaderless }
+
+/// Whether it waits for answers, so that `turn` should come again soon.
+pub fn Watch.is_asking(w: Watch) -> bool { w.asking }
+
+/// Does what there is to do. With answers under way it waits for them, up to `wait_ns`.
+pub fn Watch.turn(mut w: Watch, wait_ns: u64 = 0) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if !w.asking {
+        if w.rounds > 0 && now < w.round_started + ROUND_EVERY { return }
+        begin_round(mut w, now)?
+    }
+    if w.questions.len() > 0 {
+        let _ = std.sys.Poll.wait(mut w.poll, mut w.events, .Some(wait_ns))?
+        for n in 0..w.events.len() {
+            let raw = w.events[n].token.raw
+            if w.questions.find_index({ q => q.token == raw }) is .Some(i) { go_on(mut w, i)? }
+        }
+    }
+    let late = std.sys.Clock.now() >= w.round_started + ROUND_PATIENCE
+    let i: u64 = 0
+    while i < w.questions.len() {
+        if !late && !w.questions[i].gone {
+            i += 1
+            continue
+        }
+        let _ = w.questions.swap_remove(i) catch { std.NotFound {} => return }
+        let Socket { fd } = w.sockets.swap_remove(i) catch { std.NotFound {} => return }
+        std.sys.Poll.deregister_fd(mut w.poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    if w.questions.len() == 0 { end_round(mut w) }
+}
+
+priv fn begin_round(mut w: Watch, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    w.asking = true
+    w.round_started = now
+    w.coming = w.targets.map({ target => Seen { address: target.address.text(), server: target.server, stats: .None } })
+    for target in 0..w.targets.len() {
+        let started = std.sys.Net.connect_start(w.targets[target].address) catch { std.sys.IoError { .. } => continue }
+        match move started {
+            .Connected { fd } => add_question(mut w, target, move fd, false)?
+            .InProgress { fd } => add_question(mut w, target, move fd, true)?
+        }
+    }
+}
+
+priv fn add_question(mut w: Watch, target: u64, move fd: std.os.Fd, dialing: bool) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    push_question(mut request, .Stats)
+    w.next_token += 1
+    std.sys.Poll.register_fd(mut w.poll, fd.borrow(), token(w.next_token), std.sys.Interest.of(.Writable)) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    w.sockets.push_linear(Socket { fd: move fd })
+    w.questions.push(Question { token: w.next_token, target, dialing, request, sent: 0, answer: std.bytes.Bytes.new(), gone: false })
+}
+
+priv fn push_question(mut request: std.bytes.Bytes, operation: Operation) {
+    let start = begin_frame(mut request, number_of(operation), .Ok, 1)
+    end_frame(mut request, start)
+}
+
+/// Takes the question at `i` as far as it goes now.
+priv fn go_on(mut w: Watch, i: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if w.questions[i].dialing {
+        std.sys.Net.connect_finish(w.sockets.view_linear()[i].fd) catch {
+            std.sys.IoError { .. } => {
+                w.questions[i].gone = true
+                return
+            }
+        }
+        w.questions[i].dialing = false
+    }
+    if w.questions[i].sent < w.questions[i].request.len() {
+        w.questions[i].sent += std.sys.Net.send_from(w.sockets.view_linear()[i].fd, w.questions[i].request, w.questions[i].sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                w.questions[i].gone = true
+                return
+            }
+        }
+        if w.questions[i].sent < w.questions[i].request.len() { return }
+        std.sys.Poll.modify_fd(mut w.poll, w.sockets.view_linear()[i].fd.borrow(), token(w.questions[i].token), std.sys.Interest.of(.Readable))?
+        return
+    }
+    let got = std.sys.Net.recv_upto(w.sockets.view_linear()[i].fd, mut w.questions[i].answer, 64 * 1024) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        std.sys.IoError { .. } => 0
+    }
+    if got == 0 { w.questions[i].gone = true }
+    let header = match next_frame(w.questions[i].answer.view_of()) {
+        .Partial => return
+        .Whole { header } => header
+        .Bad => {
+            w.questions[i].gone = true
+            return
+        }
+    }
+    let body = w.questions[i].answer.view_range(HEADER, HEADER + header.len)
+    let target = w.questions[i].target
+    if header.operation == .Some(.Stats) && header.status == .Ok && load_stats(body) is .Some(stats) {
+        w.coming[target].stats = .Some(stats)
+        w.coming[target].server = .Some(stats.server)
+        if stats.servers > 1 && stats.role == .Leader {
+            w.questions[i].answer.clear()
+            push_question(mut w.questions[i].request, .Servers)
+            std.sys.Poll.modify_fd(mut w.poll, w.sockets.view_linear()[i].fd.borrow(), token(w.questions[i].token), std.sys.Interest.of(.Writable))?
+            return
+        }
+    } else if header.operation == .Some(.Servers) && header.status == .Ok && body.len() >= 24 {
+        w.roster = load_seats(body[24..], std.bytes.load_u64_le(body, 8))
+    }
+    w.questions[i].gone = true
+}
+
+priv fn end_round(mut w: Watch) {
+    w.asking = false
+    w.rounds += 1
+    w.seen = std.mem.take(mut w.coming)
+    let leads = w.seen.any({ one => if one.stats is .Some(stats) { stats.role == .Leader } else { false } })
+    w.leaderless = if leads { 0 } else { w.leaderless + 1 }
+    for i in 0..w.targets.len() { w.targets[i].server = w.seen[i].server }
+    let .Some(roster) = std.mem.replace(mut w.roster, .None) else {
+        // Nobody knows the list. Those that were given at first may have come back.
+        if w.leaderless > 0 {
+            for address in w.given { if !w.targets.any({ target => target.address == address }) { w.targets.push(Target { address, server: .None }) } }
+        }
+        return
+    }
+    let targets: Vec<Target> = []
+    for seat in roster.seats {
+        // The leader of a cluster that never changed may not know where the others are.
+        let .Ok(address) = try std.sys.SocketAddr.parse(seat.address) else { return }
+        targets.push(Target { address, server: .Some(seat.id) })
+    }
+    w.targets = targets
+}

@@ -68,6 +68,39 @@ only takes a little longer to start. Clients connect again by themselves and rep
 `Restart=always` matters. When the disk fails in a way that leaves the server unsure, it exits instead of guessing, and
 the next start continues from what is safe on disk.
 
+### The web API as a service
+
+[The web API and the dashboard](web.md) are a program of their own, `tiger-blood web`. Read its
+[security](web.md#security) first. Make a token that only the service can read:
+
+```sh
+sudo mkdir -p /etc/tiger-blood
+openssl rand -hex 32 | sudo install -m 640 -g tiger-blood /dev/stdin /etc/tiger-blood/web.token
+```
+
+Save this as `/etc/systemd/system/tiger-blood-web.service`, with the addresses of all servers if there is a cluster:
+
+```ini
+[Unit]
+Description=tiger-blood web API
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/tiger-blood web 127.0.0.1:7171 --token-file /etc/tiger-blood/web.token
+Restart=always
+RestartSec=1
+User=tiger-blood
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+It starts without the ledger too, and waits for it.
+
 ## A cluster
 
 Three servers on three machines keep the same ledger. One of them leads and the others follow. A batch is confirmed
@@ -261,6 +294,8 @@ true for TigerBeetle, and the way to deal with it is the same: only let your own
   encryption, use a VPN such as WireGuard, or a TLS tunnel.
 - Never put it on the internet. Browsers and phones talk to your own program, which decides who may do what.
 
+The [web API](web.md#security) can ask for a token. It protects what goes through the web API, not the server behind it.
+
 The server doesn't know who your users are. Checking that Alice may only spend Alice's money is your program's job.
 
 ## Memory and disk
@@ -315,7 +350,8 @@ it works as a health check:
 events per batch     8137
 ```
 
-Programs get the same numbers with `stats()`. Worth an alarm:
+Programs get the same numbers with `stats()`, and over HTTP from [`/v1/status`](web.md#status-and-health). The
+[dashboard](web.md#the-dashboard) draws them. Worth an alarm:
 
 - **No answer** within a few seconds.
 - **Busy** stays above 80%: the server is near its limit. Send larger batches first: that helps more than a faster

@@ -1,0 +1,12 @@
+/// The web API and the dashboard: HTTP and JSON for browsers, scripts and languages that have no
+/// client, in front of a server or a cluster.
+Package {
+    name: "ledger_web"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "ledger", caps: [.Fs, .Clock, .Random] }
+        Dep { name: "ledger_net", caps: [.Fs, .Clock, .Net, .Random] }
+        Dep { name: "uint", source: .Blood }
+    ]
+    caps: [.Fs, .Clock, .Net, .Random]
+}

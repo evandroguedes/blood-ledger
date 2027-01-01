@@ -1,0 +1,241 @@
+/// What each address of the web API means. docs/web.md is the description for those who use it.
+namespace ledger_web
+
+/// How many rows an answer has when the request doesn't say, and at most.
+pub const ROWS: u64 = 100
+pub const MAX_ROWS: u64 = 1000
+
+/// What a request asks for.
+pub enum Ask {
+    CreateAccounts { accounts: Vec<ledger.Account> }
+    CreateTransfers { transfers: Vec<ledger.Transfer> }
+    Account { id: uint.U128 }
+    AccountTransfers { id: uint.U128, limit: u64, before: u64 }
+    AccountBalances { id: uint.U128, filter: ledger.BalanceFilter }
+    Transfer { id: uint.U128 }
+    QueryAccounts { filter: ledger.QueryFilter }
+    QueryTransfers { filter: ledger.QueryFilter }
+    Changes { after: u64, limit: u64 }
+    Status
+    File { file: File }
+}
+
+/// Who may ask, and for what.
+pub struct Guard {
+    /// What a request must bring as `Authorization: Bearer`. Without one, only programs on this
+    /// computer may ask.
+    pub token: Option<str> = .None
+    pub read_only: bool = false
+}
+
+/// Whether the request may be answered at all. Comes before its body is read.
+///
+/// Without a token, the danger is a web page that the person at this computer has open: a browser
+/// lets any page send requests to 127.0.0.1. Three things keep it out. A page can't send JSON to
+/// another address without asking first, which is never granted. Its requests say where it comes
+/// from. And a page whose own name was pointed at 127.0.0.1 still gives that name as the host.
+pub fn check(r: Request, guard: Guard) fails { Refusal } {
+    match guard.token {
+        .Some(token) => {
+            // The page itself has nothing to hide: it asks for the token.
+            if !r.path.starts_with("/v1/") { return }
+            let space = r.authorization.find(" ") ?? 0
+            let scheme = lower(r.authorization[..space].clone())
+            if scheme != "bearer" || !std.crypto.ct_eq(std.bytes.of_str(r.authorization[space..].trim()), std.bytes.of_str(token)) {
+                fail Refusal { status: 401, message: "this needs the header Authorization: Bearer, with the right token" }
+            }
+        }
+        .None => {
+            if !is_local_name(r.host) { fail Refusal { status: 403, message: "without a token, this answers only to an address in numbers or to localhost, not to the name in the Host header. To use a name, start it with --token-file" } }
+            if r.forwarded { fail Refusal { status: 403, message: "without a token, this does not answer through a proxy. Start it with --token-file" } }
+            if r.origin != "" && r.origin != "http://${r.host}" { fail Refusal { status: 403, message: "without a token, this does not answer other web pages" } }
+        }
+    }
+    if guard.read_only && r.method != "GET" && r.method != "HEAD" { fail Refusal { status: 403, message: "nothing can be changed here: this was started with --read-only" } }
+}
+
+/// Whether the host is `localhost` or an address in numbers, which nobody can point elsewhere.
+priv fn is_local_name(host: str) -> bool {
+    let colon = host.rfind(":") ?? host.len()
+    let end = if host.ends_with("]") || (colon < host.len() && !is_digits(host[colon + 1..])) { host.len() } else { colon }
+    let name = host[..end].clone()
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
+    lower(name) == "localhost" || (try std.sys.SocketAddr.parse_ip(name, 0)) is .Ok(_)
+}
+
+/// What the request asks for. Its path and its query have been checked by then.
+pub fn understand(r: Request, body: [u8]) -> Ask fails { Refusal } {
+    if file_at(r.path) is .Some(file) {
+        only(r, false)?
+        return .File { file }
+    }
+    let parts = r.path.split("/")
+    if parts.len() < 3 || parts[1] != "v1" { fail nowhere(r.path) }
+    let q = read_query(r.query)?
+    match parts[2] {
+        "accounts" | "transfers" => {
+            let accounts = parts[2] == "accounts"
+            if parts.len() == 3 {
+                if r.method == "POST" {
+                    q.finish()?
+                    if !is_json(r.content_type) { fail Refusal { status: 415, message: "send JSON, with the header Content-Type: application/json" } }
+                    return if accounts { .CreateAccounts { accounts: read_accounts(body)? } } else { .CreateTransfers { transfers: read_transfers(body)? } }
+                }
+                only(r, true)?
+                let filter = q.filter()?
+                q.finish()?
+                return if accounts { .QueryAccounts { filter } } else { .QueryTransfers { filter } }
+            }
+            let id = number_of(parts[3], "the id", 128)?
+            if parts.len() == 4 {
+                only(r, false)?
+                q.finish()?
+                return if accounts { .Account { id } } else { .Transfer { id } }
+            }
+            if parts.len() > 5 || !accounts { fail nowhere(r.path) }
+            match parts[4] {
+                "transfers" => {
+                    only(r, false)?
+                    let limit = q.limit()?
+                    let before = q.time("before", false)?
+                    q.finish()?
+                    .AccountTransfers { id, limit, before }
+                }
+                "balances" => {
+                    only(r, false)?
+                    let f = q.filter_times()?
+                    q.finish()?
+                    .AccountBalances { id, filter: f }
+                }
+                _ => fail nowhere(r.path)
+            }
+        }
+        "changes" if parts.len() == 3 => {
+            only(r, false)?
+            let limit = q.limit()?
+            let after = q.time("after", false)?
+            q.finish()?
+            .Changes { after, limit }
+        }
+        "status" if parts.len() == 3 => {
+            only(r, false)?
+            q.finish()?
+            .Status
+        }
+        _ => fail nowhere(r.path)
+    }
+}
+
+priv fn nowhere(path: str) -> Refusal { Refusal { status: 404, message: "there is nothing at $path" } }
+
+priv fn only(r: Request, posts: bool) fails { Refusal } {
+    if r.method != "GET" && r.method != "HEAD" { fail Refusal { status: 405, message: if posts { "only GET and POST work here" } else { "only GET works here" } } }
+}
+
+priv fn is_json(content_type: str) -> bool {
+    let end = content_type.find(";") ?? content_type.len()
+    lower(content_type[..end].trim()) == "application/json"
+}
+
+// --- Queries ---
+
+/// The parameters of a request that nobody has asked about yet.
+priv struct Query { params: Vec<std.url.Param> }
+
+priv fn read_query(text: str) -> Query fails { Refusal } {
+    let params: Vec<std.url.Param> = []
+    let at: u64 = 0
+    loop () {
+        let param = std.url.next_param(text, mut at) catch {
+            std.NotFound {} => return Query { params }
+            std.Malformed { .. } => fail bad("the query has a % that is not followed by two hex digits")
+        }
+        if params.any({ p => p.key == param.key }) { fail bad("\"${param.key}\" is there twice") }
+        params.push(param)
+        continue()
+    }
+}
+
+priv fn Query.take(mut q: Query, name: str) -> Option<str> {
+    let i = q.params.find_index({ p => p.key == name })?
+    let param = q.params.swap_remove(i) catch { std.NotFound {} => return .None }
+    .Some(param.value)
+}
+
+/// What nobody asked about has no meaning here, and is most likely mistyped.
+priv fn Query.finish(q: Query) fails { Refusal } {
+    if q.params.len() > 0 { fail bad("\"${q.params[0].key}\" means nothing here") }
+}
+
+/// A number to look for. Zero stands for none in a ledger, so it can't be found.
+priv fn Query.number(mut q: Query, name: str, bits: u64) -> uint.U128 fails { Refusal } {
+    let .Some(text) = q.take(name) else { return uint.U128.ZERO }
+    let n = number_of(text, "\"$name\"", bits)?
+    if n.is_zero() { fail bad("\"$name\" can't be 0: leave it out to find all") }
+    n
+}
+
+priv fn Query.time(mut q: Query, name: str, end: bool) -> u64 fails { Refusal } {
+    let .Some(text) = q.take(name) else { return 0 }
+    ledger.parse_time(text, end) ?? fail bad("\"$name\" must be nanoseconds since 1970, a day such as 2027-01-31, or a time such as 2027-01-31T12:00:00Z")
+}
+
+priv fn Query.limit(mut q: Query) -> u64 fails { Refusal } {
+    let .Some(text) = q.take("limit") else { return ROWS }
+    let n = number_of(text, "\"limit\"", 64)?.low_u64()
+    if n == 0 || n > MAX_ROWS { fail bad("\"limit\" must be from 1 to $MAX_ROWS. The answer says where the next ones are") }
+    n
+}
+
+priv fn Query.filter_times(mut q: Query) -> ledger.BalanceFilter fails { Refusal } {
+    let reversed = match q.take("reversed") {
+        .None => false
+        .Some(text) => match text {
+            "true" => true
+            "false" => false
+            _ => fail bad("\"reversed\" must be true or false")
+        }
+    }
+    ledger.BalanceFilter { timestamp_min: q.time("timestamp_min", false)?, timestamp_max: q.time("timestamp_max", true)?, limit: q.limit()?, reversed }
+}
+
+priv fn Query.filter(mut q: Query) -> ledger.QueryFilter fails { Refusal } {
+    let times = q.filter_times()?
+    ledger.QueryFilter {
+        user_data_128: q.number("user_data_128", 128)?
+        user_data_64: q.number("user_data_64", 64)?.low_u64()
+        user_data_32: q.number("user_data_32", 32)?.low_u64().to_u32()
+        ledger: q.number("ledger", 32)?.low_u64().to_u32()
+        code: q.number("code", 16)?.low_u64().to_u16()
+        timestamp_min: times.timestamp_min
+        timestamp_max: times.timestamp_max
+        limit: times.limit
+        reversed: times.reversed
+    }
+}
+
+// --- Where the next rows are ---
+
+/// The address of the rest of a query: the same one from another time on.
+priv fn query_link(what: str, f: ledger.QueryFilter, next: u64) -> str {
+    let link = times_link("/v1/$what", ledger.BalanceFilter { timestamp_min: f.timestamp_min, timestamp_max: f.timestamp_max, limit: f.limit, reversed: f.reversed }, next)
+    if !f.user_data_128.is_zero() { link.push("&user_data_128=${f.user_data_128}") }
+    if f.user_data_64 != 0 { link.push("&user_data_64=${f.user_data_64}") }
+    if f.user_data_32 != 0 { link.push("&user_data_32=${f.user_data_32}") }
+    if f.ledger != 0 { link.push("&ledger=${f.ledger}") }
+    if f.code != 0 { link.push("&code=${f.code}") }
+    link
+}
+
+priv fn times_link(path: str, f: ledger.BalanceFilter, next: u64) -> str {
+    let first = if f.reversed { f.timestamp_min } else { next }
+    let last = if f.reversed { next } else { f.timestamp_max }
+    let link = "$path?limit=${f.limit}"
+    if first != 0 { link.push("&timestamp_min=$first") }
+    if last != 0 { link.push("&timestamp_max=$last") }
+    if f.reversed { link.push("&reversed=true") }
+    link
+}
+
+/// The time from which to go on after the row of time `last`, when there may be more.
+priv fn after_row(reversed: bool, last: u64) -> u64 { if reversed { last - 1 } else { last + 1 } }

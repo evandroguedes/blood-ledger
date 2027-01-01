@@ -1,0 +1,266 @@
+/// Accounts, transfers and the rest as JSON, and back.
+///
+/// Numbers of 64 and 128 bits are text, because JavaScript and many others would round them.
+/// Smaller ones are numbers. Flags are a list of the names of those that are set.
+namespace ledger_web
+
+/// The largest whole number that JavaScript, and so most of what writes JSON, keeps exact.
+priv const MAX_EXACT: u64 = 9_007_199_254_740_991
+
+// --- Writing ---
+
+priv fn put_big(mut w: std.json.Writer, name: str, n: uint.U128) { w.field_str(name, "$n") }
+
+priv fn put_64(mut w: std.json.Writer, name: str, n: u64) { w.field_str(name, "$n") }
+
+priv fn put_flags(mut w: std.json.Writer, flags: Vec<(str, bool)>) {
+    w.key("flags")
+    w.begin_array()
+    for flag in flags { if flag.1 { w.str(flag.0) } }
+    w.end_array()
+}
+
+priv fn put_user_data(mut w: std.json.Writer, wide: uint.U128, middle: u64, narrow: u32) {
+    put_big(mut w, "user_data_128", wide)
+    put_64(mut w, "user_data_64", middle)
+    w.field_u64("user_data_32", narrow.to_u64())
+}
+
+pub fn put_account(mut w: std.json.Writer, a: ledger.Account) {
+    w.begin_object()
+    put_big(mut w, "id", a.id)
+    put_big(mut w, "debits_pending", a.debits_pending)
+    put_big(mut w, "debits_posted", a.debits_posted)
+    put_big(mut w, "credits_pending", a.credits_pending)
+    put_big(mut w, "credits_posted", a.credits_posted)
+    put_user_data(mut w, a.user_data_128, a.user_data_64, a.user_data_32)
+    w.field_u64("ledger", a.ledger.to_u64())
+    w.field_u64("code", a.code.to_u64())
+    let f = a.flags
+    put_flags(mut w, [
+        ("linked", f.linked), ("debits_must_not_exceed_credits", f.debits_must_not_exceed_credits), ("credits_must_not_exceed_debits", f.credits_must_not_exceed_debits),
+        ("history", f.history), ("imported", f.imported), ("closed", f.closed),
+    ])
+    put_64(mut w, "timestamp", a.timestamp)
+    w.end_object()
+}
+
+/// `status` says what became of a pending transfer.
+pub fn put_transfer(mut w: std.json.Writer, t: ledger.Transfer, status: Option<ledger.PendingStatus>) {
+    w.begin_object()
+    put_big(mut w, "id", t.id)
+    put_big(mut w, "debit_account_id", t.debit_account_id)
+    put_big(mut w, "credit_account_id", t.credit_account_id)
+    put_big(mut w, "amount", t.amount)
+    put_big(mut w, "pending_id", t.pending_id)
+    put_user_data(mut w, t.user_data_128, t.user_data_64, t.user_data_32)
+    w.field_u64("timeout", t.timeout.to_u64())
+    w.field_u64("ledger", t.ledger.to_u64())
+    w.field_u64("code", t.code.to_u64())
+    let f = t.flags
+    put_flags(mut w, [
+        ("linked", f.linked), ("pending", f.pending), ("post_pending", f.post_pending), ("void_pending", f.void_pending), ("balancing_debit", f.balancing_debit),
+        ("balancing_credit", f.balancing_credit), ("closing_debit", f.closing_debit), ("closing_credit", f.closing_credit), ("imported", f.imported),
+    ])
+    put_64(mut w, "timestamp", t.timestamp)
+    if status is .Some(known) { w.field_str("pending_status", short("$known")) }
+    w.end_object()
+}
+
+priv fn put_totals(mut w: std.json.Writer, b: ledger.AccountBalance) {
+    put_big(mut w, "debits_pending", b.debits_pending)
+    put_big(mut w, "debits_posted", b.debits_posted)
+    put_big(mut w, "credits_pending", b.credits_pending)
+    put_big(mut w, "credits_posted", b.credits_posted)
+}
+
+pub fn put_balance(mut w: std.json.Writer, b: ledger.AccountBalance) {
+    w.begin_object()
+    put_64(mut w, "timestamp", b.timestamp)
+    put_totals(mut w, b)
+    w.end_object()
+}
+
+pub fn put_change(mut w: std.json.Writer, c: ledger.Change) {
+    w.begin_object()
+    put_64(mut w, "timestamp", c.timestamp)
+    w.field_str("kind", short("${c.kind}"))
+    w.key("transfer")
+    put_transfer(mut w, c.transfer, .None)
+    for side in [("debit_account", c.debit_account), ("credit_account", c.credit_account)] {
+        let p = side.1
+        w.key(side.0)
+        w.begin_object()
+        put_big(mut w, "id", p.id)
+        put_user_data(mut w, p.user_data_128, p.user_data_64, p.user_data_32)
+        w.field_u64("code", p.code.to_u64())
+        put_64(mut w, "timestamp", p.timestamp)
+        if p.balance is .Some(b) {
+            w.key("balance")
+            w.begin_object()
+            put_totals(mut w, b)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// `Created` rather than `TransferStatus.Created`.
+priv fn short(shown: str) -> str {
+    let dot = shown.rfind(".") ?? return shown.clone()
+    shown[dot + 1..].clone()
+}
+
+// --- Reading ---
+
+/// The events in the body of a request: one object, or a list of them.
+priv fn read_events(body: [u8]) -> Vec<std.json.Value> fails { Refusal } {
+    let value = std.json.Value.parse_bytes(body) catch { wrong => fail bad("the body is not JSON: ${wrong.format()}") }
+    match move value {
+        .Object { keys, values } => [std.json.Value.Object { keys, values }]
+        .List { items } => {
+            if items.len() > ledger.MAX_BATCH { fail Refusal { status: 413, message: "at most ${ledger.MAX_BATCH} at a time" } }
+            Vec.from_fn(items.len()) { i => items[i].clone() }
+        }
+        _ => fail bad("the body must be an object or a list of objects")
+    }
+}
+
+pub fn read_accounts(body: [u8]) -> Vec<ledger.Account> fails { Refusal } {
+    let accounts: Vec<ledger.Account> = []
+    for event in read_events(body)? { accounts.push(read_account(event, "account ${accounts.len()}")?) }
+    accounts
+}
+
+pub fn read_transfers(body: [u8]) -> Vec<ledger.Transfer> fails { Refusal } {
+    let transfers: Vec<ledger.Transfer> = []
+    for event in read_events(body)? { transfers.push(read_transfer(event, "transfer ${transfers.len()}")?) }
+    transfers
+}
+
+/// A field that is not known is refused: a mistyped `amount` must not move nothing and look fine.
+priv fn unknown(where: str, name: str) -> Refusal { bad("$where: there is no field \"$name\" to set") }
+
+priv fn check_repeats(keys: buf<str>, i: u64, where: str) fails { Refusal } {
+    for k in 0..i { if keys[k] == keys[i] { fail bad("$where: \"${keys[i]}\" is there twice") } }
+}
+
+priv fn read_account(event: std.json.Value, where: str) -> ledger.Account fails { Refusal } {
+    let .Object { keys, values } = event else { fail bad("$where is not an object") }
+    let a = ledger.Account { id: uint.U128.ZERO, ledger: 0, code: 0 }
+    let has_id = false
+    for i in 0..keys.len() {
+        check_repeats(keys, i, where)?
+        let name = "$where: \"${keys[i]}\""
+        match keys[i] {
+            "id" => {
+                a.id = read_number(values[i], name, 128)?
+                has_id = true
+            }
+            "user_data_128" => a.user_data_128 = read_number(values[i], name, 128)?
+            "user_data_64" => a.user_data_64 = read_number(values[i], name, 64)?.low_u64()
+            "user_data_32" => a.user_data_32 = read_number(values[i], name, 32)?.low_u64().to_u32()
+            "ledger" => a.ledger = read_number(values[i], name, 32)?.low_u64().to_u32()
+            "code" => a.code = read_number(values[i], name, 16)?.low_u64().to_u16()
+            "timestamp" => a.timestamp = read_number(values[i], name, 64)?.low_u64()
+            "flags" => for flag in read_flags(values[i], name)? {
+                match flag {
+                    "linked" => a.flags.linked = true
+                    "debits_must_not_exceed_credits" => a.flags.debits_must_not_exceed_credits = true
+                    "credits_must_not_exceed_debits" => a.flags.credits_must_not_exceed_debits = true
+                    "history" => a.flags.history = true
+                    "imported" => a.flags.imported = true
+                    "closed" => a.flags.closed = true
+                    _ => fail bad("$name: accounts have no flag \"$flag\"")
+                }
+            }
+            _ => fail unknown(where, keys[i])
+        }
+    }
+    if !has_id { fail bad("$where has no \"id\": choose one, so that you can send it again") }
+    a
+}
+
+priv fn read_transfer(event: std.json.Value, where: str) -> ledger.Transfer fails { Refusal } {
+    let .Object { keys, values } = event else { fail bad("$where is not an object") }
+    let t = ledger.Transfer { id: uint.U128.ZERO }
+    let (has_id, has_amount): (bool, bool) = (false, false)
+    for i in 0..keys.len() {
+        check_repeats(keys, i, where)?
+        let name = "$where: \"${keys[i]}\""
+        match keys[i] {
+            "id" => {
+                t.id = read_number(values[i], name, 128)?
+                has_id = true
+            }
+            "debit_account_id" => t.debit_account_id = read_number(values[i], name, 128)?
+            "credit_account_id" => t.credit_account_id = read_number(values[i], name, 128)?
+            "amount" => {
+                t.amount = read_number(values[i], name, 128)?
+                has_amount = true
+            }
+            "pending_id" => t.pending_id = read_number(values[i], name, 128)?
+            "user_data_128" => t.user_data_128 = read_number(values[i], name, 128)?
+            "user_data_64" => t.user_data_64 = read_number(values[i], name, 64)?.low_u64()
+            "user_data_32" => t.user_data_32 = read_number(values[i], name, 32)?.low_u64().to_u32()
+            "timeout" => t.timeout = read_number(values[i], name, 32)?.low_u64().to_u32()
+            "ledger" => t.ledger = read_number(values[i], name, 32)?.low_u64().to_u32()
+            "code" => t.code = read_number(values[i], name, 16)?.low_u64().to_u16()
+            "timestamp" => t.timestamp = read_number(values[i], name, 64)?.low_u64()
+            "flags" => for flag in read_flags(values[i], name)? {
+                match flag {
+                    "linked" => t.flags.linked = true
+                    "pending" => t.flags.pending = true
+                    "post_pending" => t.flags.post_pending = true
+                    "void_pending" => t.flags.void_pending = true
+                    "balancing_debit" => t.flags.balancing_debit = true
+                    "balancing_credit" => t.flags.balancing_credit = true
+                    "closing_debit" => t.flags.closing_debit = true
+                    "closing_credit" => t.flags.closing_credit = true
+                    "imported" => t.flags.imported = true
+                    _ => fail bad("$name: transfers have no flag \"$flag\"")
+                }
+            }
+            _ => fail unknown(where, keys[i])
+        }
+    }
+    if !has_id { fail bad("$where has no \"id\": choose one and keep it, so that sending it again can't pay twice") }
+    if !has_amount && !t.flags.void_pending {
+        if !t.flags.post_pending { fail bad("$where has no \"amount\"") }
+        // As on the command line: all that was reserved.
+        t.amount = ledger.POST_ALL
+    }
+    t
+}
+
+/// A whole number of up to `bits` bits, as a number or as text.
+priv fn read_number(value: std.json.Value, name: str, bits: u64) -> uint.U128 fails { Refusal } {
+    match value {
+        .Str { value: text } => number_of(text, name, bits)?
+        .Number { value: number } => {
+            let n = number_of(number.text, name, bits)?
+            if n.gt(uint.U128.from_u64(MAX_EXACT)) { fail bad("$name is too large for a JSON number, which many programs round: write it as text, in quotes") }
+            n
+        }
+        _ => fail bad("$name must be a whole number")
+    }
+}
+
+/// The number in `text`, which may have digits only.
+priv fn number_of(text: str, name: str, bits: u64) -> uint.U128 fails { Refusal } {
+    if !is_digits(text) { fail bad("$name must be a whole number, not negative and with digits only") }
+    let n = uint.U128.parse_dec(text) catch { _ => fail bad("$name is too large") }
+    if (bits == 64 && n.gt(uint.U128.from_u64(std.u64.MAX))) || (bits < 64 && n.gt(uint.U128.from_u64((1 << bits) - 1))) { fail bad("$name is too large: it has room for $bits bits") }
+    n
+}
+
+priv fn read_flags(value: std.json.Value, name: str) -> Vec<str> fails { Refusal } {
+    let .List { items } = value else { fail bad("$name must be a list of names, such as [\"linked\"]") }
+    let flags: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value: flag } = items[i] else { fail bad("$name must be a list of names, such as [\"linked\"]") }
+        flags.push(flag.clone())
+    }
+    flags
+}

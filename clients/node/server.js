@@ -112,3 +112,20 @@ export async function withServer(run) {
     await rm(join(directory, '..'), { recursive: true })
   }
 }
+
+/** Starts the web API for the ledger at `address`, and answers once it listens. */
+export async function serveWeb(address, options = []) {
+  const all = options.includes('--listen') ? options : ['--listen', '127.0.0.1:0', ...options]
+  const web = spawn(PROGRAM, ['web', address, ...all], { stdio: ['ignore', 'ignore', 'pipe'] })
+  const gone = new Promise((resolve) => web.on('exit', (code, signal) => resolve(signal ?? code)))
+  let said = ''
+  const port = await new Promise((resolve, reject) => {
+    web.stderr.on('data', (chunk) => {
+      said += chunk
+      const match = said.match(/are at http:\/\/[^/]*:(\d+)\//)
+      if (match) resolve(Number(match[1]))
+    })
+    web.stderr.on('end', () => reject(new Error(`the web API did not start: ${said}`)))
+  })
+  return { port, url: `http://127.0.0.1:${port}`, said: () => said, stop: (signal) => (web.kill(signal), gone) }
+}

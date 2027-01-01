@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "ledger", caps: [.Fs, .Clock, .Random] }
         Dep { name: "ledger_net", caps: [.Fs, .Clock, .Net, .Random] }
+        Dep { name: "ledger_web", caps: [.Fs, .Clock, .Net, .Random] }
         Dep { name: "uint", source: .Blood }
     ]
 }

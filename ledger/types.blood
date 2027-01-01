@@ -237,3 +237,16 @@ pub fn TransferStatus.is_transient(status: TransferStatus) -> bool {
         _ => false
     }
 }
+
+/// Nanoseconds since 1970 from a text for people: that number, a time such as `2027-01-31T12:00:00Z`,
+/// or a day such as `2027-01-31`, which stands for its first nanosecond, or with `end` for its last.
+pub fn parse_time(text: str, end: bool) -> Option<u64> {
+    if text.len() > 0 && std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) {
+        let n = uint.U128.parse_dec(text) catch { _ => return .None }
+        return .Some(if n.gt(u128(std.i64.MAX.to_u64())) { std.i64.MAX.to_u64() } else { n.low_u64() })
+    }
+    let is_day = text.len() == 10
+    let time = std.time.parse_rfc3339(if is_day { "${text}T00:00:00Z" } else { text.clone() }) catch { _ => return .None }
+    let first = std.num.max<i64>(time.ns, 1).to_u64()
+    .Some(if is_day && end { first + 86_400_000_000_000 - 1 } else { first })
+}

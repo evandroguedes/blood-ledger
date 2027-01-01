@@ -2,12 +2,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
+import { execFileSync } from 'node:child_process'
 import { access, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { POST_ALL, id } from './index.js'
-import { withServer } from './server.js'
+import { serveWeb, withServer } from './server.js'
 
-const PAGES = ['README.md', 'clients/node/README.md', 'clients/python/README.md', 'clients/go/README.md', 'docs/architecture.md', 'docs/operations.md', 'docs/protocol.md', 'docs/recipes.md', 'docs/reference.md']
+const PAGES = ['README.md', 'clients/node/README.md', 'clients/python/README.md', 'clients/go/README.md', 'docs/architecture.md', 'docs/operations.md', 'docs/protocol.md', 'docs/recipes.md', 'docs/reference.md', 'docs/web.md']
 const read = (path) => readFile(new URL(`../../${path}`, import.meta.url), 'utf8')
 const examples = (text) => [...text.matchAll(/^```js\n(.*?)^```/gms)].map((match) => match[1])
 
@@ -78,6 +79,31 @@ test('the example frame of the protocol works', async () => {
     assert.equal(answer.length, 24 + 128)
     assert.equal(answer.readBigUInt64LE(8), 7n)
     assert.equal(answer.readUInt16LE(6), 0)
+  })
+})
+
+test('the examples of the web API work', async () => {
+  const shells = (text) => [...text.matchAll(/^```sh\n(.*?)^```/gms)].map((match) => match[1]).filter((text) => text.startsWith('curl'))
+  await withServer(async (client, server) => {
+    const web = await serveWeb(`127.0.0.1:${server.port}`)
+    try {
+      const curl = (example) => execFileSync('sh', ['-c', example.replaceAll('curl ', `curl -sS --noproxy 127.0.0.1 -w '\\n' `).replaceAll(':7180', `:${web.port}`)], { encoding: 'utf8' }).trim().split('\n').map((line) => JSON.parse(line))
+      const page = await read('docs/web.md')
+      const [first, query] = shells(page)
+      const [accounts, transfers, two] = curl(first)
+      assert.deepEqual([...accounts.results, ...transfers.results].map((r) => r.status), ['Created', 'Created', 'Created'])
+      const shown = JSON.parse(page.match(/^```json\n(.*?)^```/ms)[1])
+      assert.deepEqual({ ...two, timestamp: shown.timestamp }, shown)
+      assert.deepEqual(curl(query), [{ transfers: [], next: null }])
+      await client.createAccounts([{ id: 10, ledger: 840, code: 1 }, { id: 11, ledger: 840, code: 2 }])
+      const [paid, alice] = curl(shells(await read('README.md'))[0])
+      assert.deepEqual([paid.results[0].status, alice.credits_posted], ['Created', '2500'])
+      const status = JSON.parse([...page.matchAll(/^```json\n(.*?)^```/gms)].at(-1)[1])
+      const real = await (await fetch(`${web.url}/v1/status`)).json()
+      assert.deepEqual(Object.keys(status.servers[0]), Object.keys(real.servers[0]))
+    } finally {
+      await web.stop('SIGKILL')
+    }
   })
 })
 
