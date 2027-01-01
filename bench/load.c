@@ -2,7 +2,10 @@
 // from the same number of clients, timed in the same way. Only the way to send them differs:
 // tiger-blood's protocol over a socket, or TigerBeetle's own C client library.
 //
-//   load blood|tb ADDRESSES CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random
+//   load blood|tb ADDRESSES CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random [plain|tags|history|both]
+//
+// With `tags`, every transfer has all three user_data fields, and with `history`, every account keeps
+// its past balances.
 //
 // Each client keeps INFLIGHT requests of BATCH transfers under way. TigerBeetle's library packs
 // small requests that are waiting into one message, and tiger-blood's server does the same.
@@ -26,7 +29,7 @@
 
 _Static_assert(sizeof(tb_transfer_t) == 128 && sizeof(tb_account_t) == 128, "both use 128 bytes");
 
-static int blood, random_ids, clients, batch, inflight;
+static int blood, random_ids, tags, history, clients, batch, inflight;
 static const char *addresses;
 static uint64_t accounts, transfers, next_transfer;
 static pthread_barrier_t barrier;
@@ -204,6 +207,11 @@ static int fill(client *c, slot *s) {
         t[i].amount = 1 + (q >> 40) % 10000;
         t[i].ledger = 1;
         t[i].code = 1;
+        if (tags) { // an order with four transfers, one of 100,000 customers, and one of 1000 shops
+            t[i].user_data_128 = (tb_uint128_t)mix(n / 4 + 1) << 64 | 1;
+            t[i].user_data_64 = 1 + (q >> 20) % 100000;
+            t[i].user_data_32 = 1 + (r >> 40) % 1000;
+        }
         c->amount += (uint64_t)t[i].amount;
     }
     return 1;
@@ -250,11 +258,15 @@ static void *run(void *arg) {
 static int by_size(const void *a, const void *b) { uint64_t x = *(uint64_t *)a, y = *(uint64_t *)b; return x < y ? -1 : x > y; }
 
 int main(int argc, char **argv) {
-    if (argc != 9) { fprintf(stderr, "usage: load blood|tb ADDRESSES CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random\n"); return 2; }
+    if (argc != 9 && argc != 10) { fprintf(stderr, "usage: load blood|tb ADDRESSES CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random [plain|tags|history|both]\n"); return 2; }
     blood = !strcmp(argv[1], "blood");
     addresses = argv[2];
     clients = atoi(argv[3]); accounts = strtoull(argv[4], 0, 10); transfers = strtoull(argv[5], 0, 10);
     batch = atoi(argv[6]); inflight = atoi(argv[7]); random_ids = !strcmp(argv[8], "random");
+    const char *extra = argc == 10 ? argv[9] : "plain";
+    tags = !strcmp(extra, "tags") || !strcmp(extra, "both");
+    history = !strcmp(extra, "history") || !strcmp(extra, "both");
+    if (!tags && !history && strcmp(extra, "plain")) die("bad argument");
     if (batch < 1 || batch > MAX_BATCH || accounts < 2 || clients < 1 || inflight < 1) die("bad argument");
 
     client *all = calloc(clients, sizeof *all);
@@ -265,7 +277,7 @@ int main(int argc, char **argv) {
         s->count = accounts - made < MAX_BATCH ? accounts - made : MAX_BATCH;
         tb_account_t *a = (void *)(s->frame + HEADER);
         memset(a, 0, s->count * sizeof *a);
-        for (uint32_t i = 0; i < s->count; i++) { a[i].id = make_id(made + i + 1); a[i].ledger = 1; a[i].code = 1; }
+        for (uint32_t i = 0; i < s->count; i++) { a[i].id = make_id(made + i + 1); a[i].ledger = 1; a[i].code = 1; a[i].flags = history ? TB_ACCOUNT_HISTORY : 0; }
         submit(&all[0], s, 1, TB_OPERATION_CREATE_ACCOUNTS, s->count * 128);
         check(wait_done(&all[0]));
         made += s->count;

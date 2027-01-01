@@ -2,7 +2,7 @@
 
 How programs talk to the server. You only need this to write a client in another language: there are clients for
 [Blood](../net/client.blood) and [Node.js](../clients/node/index.js) already, and the second one is a good example of
-300 lines.
+500 lines.
 
 A client opens a TCP connection and sends requests. The server answers each one, in the order they were sent. There is
 no greeting, and a client doesn't need to wait for an answer before it sends the next request. All numbers are
@@ -36,8 +36,19 @@ Requests and answers look the same: a header of 24 bytes, then a body.
 | 9 | Servers of the cluster | Nothing | The [servers](#servers) |
 | 10 | Add a server | Its address as text | The [servers](#servers), once the change is committed |
 | 11 | Remove a server | Its number (8) | The [servers](#servers), once the change is committed |
+| 12 | Query accounts | A [filter](#filter) | [Where to go on](#answers-in-parts) (8), then accounts |
+| 13 | Query transfers | A [filter](#filter) | [Where to go on](#answers-in-parts) (8), then transfers |
+| 14 | Past balances of an account | Account id (16), first timestamp or 0 (8), last timestamp or 0 (8), limit (8), 1 for newest first (8) | [Where to go on](#answers-in-parts) (8), then [balances](#balance) |
+| 15 | Changes | `after` (8), limit (8) | [Changes](#change) after that timestamp, oldest first, at most 2620 |
 
-A limit above 8190 counts as 8190.
+A limit above 8190 counts as 8190, except in operations 12 to 14, which answer in parts. The events of one create request
+are all [imported](reference.md#importing), or none is.
+
+### Answers in parts
+
+The server does a limited amount of work for one request, so the answer to a query may be only the first part, and may
+even be empty. The first 8 bytes say so: 0 means that this is all. Otherwise ask again with this number as the first
+timestamp (the last one, for newest first), and with the limit lowered by what you have got.
 
 ## Status
 
@@ -94,7 +105,7 @@ Accounts and transfers take 128 bytes and have the same layout as TigerBeetle's.
 | 108 | 4 | Zero |
 | 112 | 4 | `ledger` |
 | 116 | 2 | `code` |
-| 118 | 2 | Flags: 1 `linked`, 2 `debits_must_not_exceed_credits`, 4 `credits_must_not_exceed_debits`, 32 `closed` |
+| 118 | 2 | Flags: 1 `linked`, 2 `debits_must_not_exceed_credits`, 4 `credits_must_not_exceed_debits`, 8 `history`, 16 `imported`, 32 `closed` |
 | 120 | 8 | `timestamp` |
 
 ### Transfer
@@ -112,7 +123,7 @@ Accounts and transfers take 128 bytes and have the same layout as TigerBeetle's.
 | 108 | 4 | `timeout` |
 | 112 | 4 | `ledger` |
 | 116 | 2 | `code` |
-| 118 | 2 | Flags: 1 `linked`, 2 `pending`, 4 `post_pending`, 8 `void_pending`, 16 `balancing_debit`, 32 `balancing_credit`, 64 `closing_debit`, 128 `closing_credit` |
+| 118 | 2 | Flags: 1 `linked`, 2 `pending`, 4 `post_pending`, 8 `void_pending`, 16 `balancing_debit`, 32 `balancing_credit`, 64 `closing_debit`, 128 `closing_credit`, 256 `imported` |
 | 120 | 8 | `timestamp` |
 
 ### Result
@@ -122,6 +133,48 @@ Accounts and transfers take 128 bytes and have the same layout as TigerBeetle's.
 | 0 | 8 | `timestamp` |
 | 8 | 4 | Status, see [transfers](reference.md#results-for-transfers) and [accounts](reference.md#results-for-accounts) |
 | 12 | 4 | Zero |
+
+### Filter
+
+64 bytes. What is zero doesn't matter.
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 16 | `user_data_128` |
+| 16 | 8 | `user_data_64` |
+| 24 | 4 | `user_data_32` |
+| 28 | 4 | `ledger` |
+| 32 | 2 | `code` |
+| 34 | 2 | 1 for newest first |
+| 36 | 4 | Zero |
+| 40 | 8 | First timestamp |
+| 48 | 8 | Last timestamp |
+| 56 | 8 | Limit |
+
+### Balance
+
+72 bytes.
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 8 | `timestamp` |
+| 8 | 16 | `debits_pending` |
+| 24 | 16 | `debits_posted` |
+| 40 | 16 | `credits_pending` |
+| 56 | 16 | `credits_posted` |
+
+### Change
+
+400 bytes.
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 8 | `timestamp` |
+| 8 | 4 | 0 single phase, 1 pending, 2 posted, 3 voided, 4 expired |
+| 12 | 4 | 1: the debit account's balances are known. 2: the credit account's are. 3: both |
+| 16 | 128 | The [transfer](#transfer) |
+| 144 | 128 | The debit [account](#account) right after the change. Its flags are zero, and so are its balances when they are not known |
+| 272 | 128 | The credit account, in the same way |
 
 ### Totals
 
@@ -160,23 +213,26 @@ A request with id 7 to look up account 1, and nothing else:
 
 ## Between the servers of a cluster
 
-Servers use the same port and the same frames, with operations from 20 on. Each server connects to every other and
+Servers use the same port and the same frames, with operations from 21 on. Each server connects to every other and
 sends only on the connection that it made, so answers come back on another connection. A body is a row of numbers of
 8 bytes, and may be up to 1,024 bytes longer than a client's. The request id is 0.
 
 | Number | Message | Body |
 |---:|---|---|
-| 20 | Hello, first on a connection | Cluster number, sender, number of servers or 0 once they have changed, then the sender's address as text. A server that does not fit gets status 2 and is hung up on |
+| 32 | Hello, first on a connection | Cluster number, sender, number of servers or 0 once they have changed, then the sender's address as text. A server that does not fit gets status 2 and is hung up on |
 | 21 | Vote for me | Term, sender, term of its last frame, length of its log, 1 when it only asks whether it would win |
 | 22 | Answer to 21 | Term, sender, the term that was asked about, 1 for yes, the 1 of the question |
 | 23 | Append | Term, sender, sequence of the first frame, a checksum, how far the log is committed, round, flags, then frames as they are in the log. With flag 1 there are no frames, and the receiver checks that its log has that checksum just before that sequence. With flag 2 the log does not go back to where the receiver is |
 | 24 | Answer to 23 | Term, sender, 1 when the log is the leader's up to `end` (2: it can't be; else: send from `end` on), `end`, the round of the question |
 | 25 | Where is the cluster? From a newcomer | Term, sender, a number that marks the answers, the version of its list of servers, 1 when it knows already from which term on it may vote |
 | 26 | Answer to 25 | Term, sender, the number, length of its log, 1 when it leads |
-| 27 | Who has this page? | Term, sender, page (1 in the upper half for `transfers`), first and last sequence between which it should be as on the sender's disk |
+| 27 | Who has this page? | Term, sender, page (in the upper half 1 for `transfers` and 2 for `balances`), first and last sequence between which it should be as on the sender's disk |
 | 28 | Answer to 27 | Term, sender, page, first and last sequence between which this copy did not change, then the page |
 | 29 | Give me a piece of your ledger | Term, sender, a number for the whole attempt, a number for the question, kind, and three numbers and a list that depend on it: see [heal.blood](../net/heal.blood) |
 | 30 | Answer to 29 | Term, sender, the two numbers, 1 when there is such a piece (0: begin again), then the piece |
 | 31 | You were removed from the cluster | Term, sender |
+
+Number 20 was the hello of servers from before version 3 of the files. They run some batches in another way, so the two
+kinds refuse each other.
 
 The rules are in [replica.blood](../net/replica.blood), and [how it works](architecture.md#the-cluster) has an overview.

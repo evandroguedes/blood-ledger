@@ -201,7 +201,7 @@ priv fn scan_rows(s: State, table: u64, f: QueryFilter, first: u64, end: u64, mu
 /// Takes the rows in `first..end` that have all of the marks, and fit.
 priv fn follow_tags(mut s: State, table: u64, f: QueryFilter, marks: Vec<u64>, first: u64, end: u64, mut out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let trails: Vec<Trail> = []
-    for mark in marks { trails.push(trail_new(s.tags, mark, f.reversed)) }
+    for mark in marks { trails.push(trail_new(mut s.tags, mark, f.reversed)) }
     let at = if f.reversed { end - 1 } else { first }
     let steps: u64 = 0
     let more = true
@@ -304,7 +304,7 @@ pub fn Db.account_balances(mut db: Db, id: uint.U128, filter: BalanceFilter = .{
     if owner == NOT_FOUND || filter.limit == 0 || !read_account(mut db.state, owner)?.account.flags.history { return found }
     let (first, end) = rows_between(mut db.state, BALANCES_FILE, filter.timestamp_min, filter.timestamp_max)?
     if first >= end { return found }
-    let trail = trail_new(db.state.tags, history_mark(owner), filter.reversed)
+    let trail = trail_new(mut db.state.tags, history_mark(owner), filter.reversed)
     let at = if filter.reversed { end - 1 } else { first }
     while found.len() < filter.limit {
         let .Some(row) = trail_next(mut db.state.pager, db.state.tags.runs, mut trail, at)? else { break }

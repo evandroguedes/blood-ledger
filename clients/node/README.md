@@ -35,6 +35,10 @@ client.close()
 | `lookupAccounts(ids)`, `lookupTransfers(ids)` | Those that exist |
 | `accountTransfers(id, { limit, before })` | An account's transfers, newest first |
 | `pendingStatuses(ids)` | `'Pending'`, `'Posted'`, `'Voided'`, `'Expired'`, `'None'`, or `undefined` for each |
+| `queryTransfers({ userData64, ... })`, `queryAccounts({...})` | Those with the same values, oldest first. See [queries](../../docs/reference.md#queries) |
+| `accountBalances(id, { timestampMin, timestampMax, limit, reversed })` | What an account with the flag `history` had after each transfer |
+| `changes({ after, limit })` | What happened after a timestamp, oldest first |
+| `for await (const change of client.followChanges({ after, interval }))` | The same, and then everything that happens, until you leave the loop or close the client. It asks every 500 ms when nothing is new |
 | `listAccounts({ limit, skip })` | Accounts, oldest first |
 | `stats()` | The server's totals |
 | `id()` | A new id |
@@ -45,7 +49,7 @@ show how to do common things.
 ## Good to know
 
 - **Ids, amounts and timestamps are `BigInt`** (`5000n`), because they can be larger than a JavaScript number holds. You
-  can pass ordinary whole numbers up to 2^53. `JSON.stringify` can't write a `BigInt`: use `String(amount)`.
+  can pass ordinary whole numbers up to 2^53, and a `Date` for a time. `JSON.stringify` can't write a `BigInt`: use `String(amount)`.
 - **One client per process is enough.** It uses one connection, and calls can overlap: `Promise.all` over many calls is
   fast, because the server puts them into one batch.
 - **When the connection breaks**, the client connects again and repeats what was not answered. A payment that went

@@ -23,6 +23,9 @@ async function run(example, client) {
     createTransfers: async (transfers) => strict(await client.createTransfers(transfers)),
     lookupAccounts: (ids) => client.lookupAccounts(ids),
     accountTransfers: (account, options) => client.accountTransfers(account, options),
+    accountBalances: (account, options) => client.accountBalances(account, options),
+    queryTransfers: (filter) => client.queryTransfers(filter),
+    followChanges: (options) => client.followChanges(options),
     close: () => {},
   }
   const Async = (async () => {}).constructor
@@ -35,7 +38,7 @@ test('the recipes work', async () => {
   const recipes = examples(await read('docs/recipes.md'))
   assert.ok(recipes.length >= 14)
   await withServer(async (client) => {
-    for (const recipe of recipes) {
+    for (const recipe of recipes.filter((text) => !text.includes('imported'))) {
       const logged = await run(recipe, client)
       const [alice] = await client.lookupAccounts([10])
       assert.equal(alice.debitsPending, 0n, 'nothing stays on hold')
@@ -43,7 +46,16 @@ test('the recipes work', async () => {
       const total = logged.reduce((sum, [, amount]) => sum + amount, 0n)
       assert.equal(total, alice.creditsPosted - alice.debitsPosted, 'the statement adds up to the balance')
     }
-    assert.equal((await client.stats()).transfers, 17)
+    assert.equal((await client.stats()).transfers, 21)
+    assert.equal((await client.accountBalances(12)).length, 2)
+    assert.equal((await client.queryTransfers({ userData64: 20270042 })).length, 2)
+  })
+  const importing = recipes.filter((text) => text.includes('imported'))
+  assert.equal(importing.length, 1)
+  await withServer(async (client) => {
+    await run(importing[0], client)
+    assert.deepEqual((await client.accountBalances(10)).map((b) => b.creditsPosted - b.debitsPosted), [50_000n, 48_000n, 49_000n])
+    assert.equal((await client.changes())[0].timestamp, 1584176700000000000n)
   })
 })
 

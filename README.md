@@ -36,8 +36,9 @@ ACCOUNT  LEDGER  CODE  DEBITS  CREDITS  PENDING DEBITS  PENDING CREDITS
       2       1     1       0     5000               0                0
 ```
 
-`bank` is a directory with the ledger in it. The other commands are `post`, `void`, `history`, `serve`, `format`,
-`replace`, `status`, `audit` and `bench`; `--help` explains each.
+`bank` is a directory with the ledger in it. The other commands are `post`, `void`, `history`, `balances`,
+`search`, `changes`, `serve`, `format`, `join`, `remove`, `replace`, `status`, `audit` and `bench`; `--help` explains
+each.
 
 ## Use it from your programs
 
@@ -128,6 +129,10 @@ repair each other: one whose disk returns damaged data, or that was away for lon
 - **Holds:** a `pending` transfer reserves an amount. Another one posts it, all or part, or voids it. With a `timeout`
   it expires by itself.
 - **Linked transfers** succeed or fail together.
+- **Your own numbers,** such as an order or a customer, go in the `user_data` fields, and find the transfers again.
+- **Past balances:** an account with the flag `history` knows what it had at any time.
+- **Changes:** your program can follow everything that happens, in order, and miss nothing.
+- **Importing:** accounts and transfers from another system keep their own dates.
 
 Names and rules follow TigerBeetle, so what you know from there applies here.
 
@@ -135,7 +140,7 @@ Names and rules follow TigerBeetle, so what you know from there applies here.
 
 | | |
 |---|---|
-| [Recipes](docs/recipes.md) | Fees, holds, refunds, currency exchange, statements and more, ready to copy |
+| [Recipes](docs/recipes.md) | Fees, holds, refunds, currency exchange, statements, past balances, importing and more, ready to copy |
 | [Reference](docs/reference.md) | Every field, flag, call, result and limit |
 | [Running it](docs/operations.md) | Setup, security, backups, monitoring, and what to do when something is wrong |
 | [How it works](docs/architecture.md) | The files, the path of a batch, crash recovery and the tests |
@@ -175,7 +180,9 @@ server batches them for you.
 - **Its cluster follows Raft,** not TigerBeetle's own protocol. The guarantees are the same.
 - **No passwords or encryption.** Only let your own programs reach the server
   ([more](docs/operations.md#security)).
-- **Not included from TigerBeetle:** the `history` and `imported` flags, balance history, and queries by `user_data`.
+- **Changes go to your program,** not to a message broker such as RabbitMQ, which TigerBeetle can do by itself. A
+  [few lines](docs/recipes.md#follow-everything-that-happens) pass them on.
+- **Queries by `ledger`, `code` or time alone** read all rows of that time, because only `user_data` is indexed.
 
 ## Tests
 

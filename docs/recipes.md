@@ -155,9 +155,96 @@ for (;;) {
 The amounts add up to the balance. A transfer that was held first is listed when it was posted, with the amount that
 really moved.
 
+## Find a transfer by your own number
+
+Put what you know it by into `userData128`, `userData64` or `userData32`: an order, a customer, a shop.
+
+```js
+const invoice = 20270042
+await client.createTransfers([
+  { id: id(), debitAccountId: 10, creditAccountId: 11, amount: 900, ledger: 840, code: 3, userData64: invoice },
+  { id: id(), debitAccountId: 10, creditAccountId: 11, amount: 250, ledger: 840, code: 3, userData64: invoice },
+])
+
+const parts = await client.queryTransfers({ userData64: invoice })
+parts.map((t) => t.amount) // [ 900n, 250n ]
+```
+
+Accounts have the same fields, and `queryAccounts` finds them: with the customer's id from your database in
+`userData128`, you don't have to store which accounts are theirs.
+
+## Know a balance at any time
+
+An account with the flag `history` keeps what it had after every transfer. Set it when you create the
+account: it can't be turned on later.
+
+```js
+await client.createAccounts([{ id: 12, ledger: 840, code: 10, flags: { history: true } }])
+const [salary] = await client.createTransfers([
+  { id: id(), debitAccountId: 1, creditAccountId: 12, amount: 200_000, ledger: 840, code: 1 },
+])
+await client.createTransfers([
+  { id: id(), debitAccountId: 12, creditAccountId: 1, amount: 50_000, ledger: 840, code: 2 },
+])
+
+async function balanceAt(account, time) {
+  const [then] = await client.accountBalances(account, { timestampMax: time, limit: 1, reversed: true })
+  return then ? then.creditsPosted - then.debitsPosted : 0n
+}
+
+await balanceAt(12, salary.timestamp) // 200000n: right after the salary
+await balanceAt(12, new Date('2026-12-31T23:59:59Z')) // 0n
+```
+
+## Follow everything that happens
+
+Send a receipt for every payment, keep a search index up to date, or feed a data warehouse. `followChanges` gives you
+every change once, in order, and waits for new ones. Store the last `timestamp` together with what you did, and go on
+from there when your program starts again.
+
+```js
+let last = 0n // from your database
+
+for await (const change of client.followChanges({ after: last })) {
+  if (change.kind === 'SinglePhase' || change.kind === 'TwoPhasePosted') {
+    console.log(`account ${change.creditAccount.id} got ${change.transfer.amount}`)
+  }
+  last = change.timestamp // into your database
+  if (last > BigInt(Date.now() - 60_000) * 1_000_000n) break // only to end this example
+}
+```
+
+To pass them on to RabbitMQ, Kafka or the like, publish each one and store `last` once the broker has confirmed it.
+Without a program, `tiger-blood changes 127.0.0.1:7171 --follow` prints them as JSON.
+
+## Import the past
+
+Accounts and transfers from another system keep their own dates. In a new ledger, import the accounts first, then the
+transfers, oldest first. This one starts with a ledger that is empty:
+
+```js
+const imported = true
+await client.createAccounts([
+  { id: 1, ledger: 840, code: 1, flags: { imported }, timestamp: new Date('2020-01-01T00:00:00Z') },
+  { id: 10, ledger: 840, code: 10, flags: { imported, history: true }, timestamp: new Date('2020-03-14T09:00:00Z') },
+])
+await client.createTransfers([
+  { id: id(), debitAccountId: 1, creditAccountId: 10, amount: 50_000, ledger: 840, code: 1, flags: { imported }, timestamp: new Date('2020-03-14T09:05:00Z') },
+  { id: id(), debitAccountId: 10, creditAccountId: 1, amount: 2_000, ledger: 840, code: 2, flags: { imported }, timestamp: new Date('2021-07-01T12:00:00Z') },
+])
+
+// From now on, transfers are made as always.
+await client.createTransfers([
+  { id: id(), debitAccountId: 1, creditAccountId: 10, amount: 1_000, ledger: 840, code: 1 },
+])
+```
+
+No two may have the same timestamp, and [the other rules](reference.md#importing) are few. For repeatable imports, make the
+ids from those of the old system: then what was imported before answers `Exists`.
+
 ## Bring in existing balances
 
-Accounts start at zero, so give each one its balance with a transfer from an account made for this:
+When only the balances matter and not how they came about: accounts start at zero, so give each one its balance with a transfer from an account made for this:
 
 ```js
 await client.createAccounts([{ id: 5, ledger: 840, code: 9 }])

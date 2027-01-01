@@ -2,7 +2,7 @@
 # Runs one workload on both ledgers in turn, on this machine, and prints one line per run.
 #
 #   BLOOD=path/to/tiger-blood TB=path/to/tigerbeetle LOAD=path/to/load \
-#       ./run.sh NEW_DIRECTORY REPEATS SERVERS CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random
+#       ./run.sh NEW_DIRECTORY REPEATS SERVERS CLIENTS ACCOUNTS TRANSFERS BATCH INFLIGHT growing|random [plain|tags|history|both]
 #
 # Each run starts from an empty ledger. With MEMORY_CGROUP set to a memory cgroup (v1), the servers run in it, so
 # that its limit covers what they allocate and the file cache of the operating system.

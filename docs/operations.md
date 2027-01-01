@@ -247,7 +247,7 @@ Then compare with your own records, and send again what is missing: with the sam
 - **Backups still matter.** A cluster protects against a lost machine, not against a mistake in your program or a
   bug in this one: both reach every server. Stop a follower, copy its directory, and start it again.
 - **Upgrading.** Stop all servers, replace the program on each, and start them. Servers of different versions may not
-  understand each other. A server that has run this version can't go back to one from before `join`.
+  understand each other, and [the new one may change the files](#upgrading) so that the old one can't read them.
 - **Commands that open the directory** (`audit`, and the others when given a directory) work on a server that is
   stopped. `audit` shows the batches that this server had run when it stopped.
 
@@ -274,7 +274,8 @@ grows. With random ids, such as UUIDs of version 4, every batch has to search al
 grows. `tiger-blood bench new-directory --random-ids` measures how much. The [README](../README.md#speed) has numbers
 for ids that grow.
 
-**Disk:** about 190 bytes per transfer and 165 per account, and up to 1 GB more for the log, checkpoints and merges.
+**Disk:** about 190 bytes per transfer and 165 per account, about 28 more for each `user_data` field that is not 0, and
+110 for each past balance of an account with `history`, and up to 1 GB more for the log, checkpoints and merges.
 While large runs are merged, up to 30 bytes more per transfer. A server of a cluster keeps up to `--keep-log` MiB of
 old log on top, 1 GiB by default.
 
@@ -330,8 +331,8 @@ Messages go to standard error, which systemd keeps for `journalctl -u tiger-bloo
 tiger-blood audit /var/lib/tiger-blood/main
 ```
 
-reads everything, and checks that every page is undamaged, every balance is the sum of its transfers, every account's
-list of transfers is complete, and every row can be found by its id. The server must be stopped, or use a copy. It
+reads everything, and checks that every page is undamaged, every balance, now and in the past, is the sum of its
+transfers, every account's list of transfers is complete, and every row can be found by its id and its `user_data`. The server must be stopped, or use a copy. It
 checks about 300,000 transfers a second.
 
 ## Upgrading
@@ -339,7 +340,15 @@ checks about 300,000 transfers a second.
 Stop the server, replace the program, start it. Take a backup first.
 
 The files carry a version number. A program that finds another version refuses to open the ledger and leaves it as it
-is. This is version 2. Ledgers of version 1 were single files, which this program can't read.
+is. This is version 3.
+
+**From version 2,** which was the version until 2027-01-01, a ledger is brought up to date when it is opened for the first
+time. That reads every row once to index its `user_data`. **There is no way back:** the program from
+before can't open it any more, so keep the backup. In a cluster, stop all servers before you start the first new one: old
+and new ones refuse each other. The [changes](reference.md#changes) of such a ledger go back to its beginning, but don't
+contain the holds that had expired by then.
+
+Ledgers of version 1 were single files, which this program can't read.
 
 ### Coming from blood-ledger
 

@@ -225,6 +225,7 @@ test "the newest tags are taken back in any number" (seed: u64, mut random: std.
         let mark = (random.pick(40) * 0x0123_4567_0000_0000).wrapping_add(random.pick(3))
         marks_add(mut marks, mark, row)
         list.push((mark, row))
+        if random.pick(30) == 0 { marks_index(mut marks) }
         if random.pick(50) == 0 {
             list.truncate(list.len() - random.pick(std.num.min(list.len(), 100)))
             marks_truncate(mut marks, list.len())
@@ -234,7 +235,7 @@ test "the newest tags are taken back in any number" (seed: u64, mut random: std.
         for lo in 0..3u64 {
             let mark = (hi * 0x0123_4567_0000_0000).wrapping_add(lo)
             let rows: Vec<u64> = []
-            marks_rows(marks, mark, mut rows)
+            marks_rows(mut marks, mark, mut rows)
             rows.reverse()
             assert rows == list.filter { e => e.0 == mark }.map { e => e.1 }
         }
