@@ -138,3 +138,71 @@ pub fn Bank.pending_status(mut bank: Bank, id: uint.U128) -> Option<ledger.Pendi
         }
     }
 }
+
+pub fn Bank.account_balances(mut bank: Bank, id: uint.U128, filter: ledger.BalanceFilter) -> Vec<ledger.AccountBalance>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.account_balances(id, filter)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.account_balances(id, filter)?
+        }
+    }
+}
+
+pub fn Bank.query_accounts(mut bank: Bank, filter: ledger.QueryFilter) -> Vec<ledger.Account>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.query_accounts(filter)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.query_accounts(filter)?
+        }
+    }
+}
+
+pub fn Bank.query_transfers(mut bank: Bank, filter: ledger.QueryFilter) -> Vec<ledger.Transfer>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.query_transfers(filter)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.query_transfers(filter)?
+        }
+    }
+}
+
+pub fn Bank.changes(mut bank: Bank, after: u64, limit: u64) -> Vec<ledger.Change>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    match move bank {
+        .Here { db } => {
+            let db = move db
+            defer bank = .Here { db: move db }
+            db.changes(after, limit)?
+        }
+        .There { client } => {
+            let client = move client
+            defer bank = .There { client: move client }
+            client.changes(after, limit)?
+        }
+    }
+}

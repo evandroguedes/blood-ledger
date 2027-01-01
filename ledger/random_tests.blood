@@ -252,7 +252,7 @@ priv fn check_queries(mut db: Db, mut random: std.Tape) needs { std.sys.Fs } fai
     // Balances, by what the changes say.
     let id = u128(random.pick(ACCOUNTS) + 1)
     let kept: Vec<AccountBalance> = []
-    for c in made {
+    for c in changes {
         for p in [c.debit_account, c.credit_account] { if p.id == id && p.balance is .Some(b) && fits(QueryFilter { timestamp_min: f.timestamp_min, timestamp_max: f.timestamp_max }, id, 0, 0, 0, 0, b.timestamp) { kept.push(b) } }
     }
     if f.reversed { kept.reverse() }

@@ -11,7 +11,7 @@ export const MAX_BATCH = 8190
 /** As the amount of a post: everything that was reserved. */
 export const POST_ALL = (1n << 128n) - 1n
 
-const OPERATIONS = { createAccounts: 1, createTransfers: 2, lookupAccounts: 3, lookupTransfers: 4, accountTransfers: 5, pendingStatuses: 6, listAccounts: 7, stats: 8, servers: 9, addServer: 10, removeServer: 11 }
+const OPERATIONS = { createAccounts: 1, createTransfers: 2, lookupAccounts: 3, lookupTransfers: 4, accountTransfers: 5, pendingStatuses: 6, listAccounts: 7, stats: 8, servers: 9, addServer: 10, removeServer: 11, queryAccounts: 12, queryTransfers: 13, accountBalances: 14, changes: 15 }
 const STATUSES = ['Ok', 'BadFrame', 'BadRequest', 'TooManyClients', 'Full', 'DiskFailed', 'Damaged', 'NotLeader', 'NotPossible']
 const ROLES = ['follower', 'candidate', 'leader', 'joining', 'healing', 'removed']
 /** How long a client of a cluster waits for one server before it tries another, in milliseconds. */
@@ -27,6 +27,8 @@ const ACCOUNT_STATUS = {
   11: 'CreditsPendingMustBeZero', 12: 'CreditsPostedMustBeZero', 13: 'LedgerMustNotBeZero', 14: 'CodeMustNotBeZero',
   15: 'ExistsWithDifferentFlags', 16: 'ExistsWithDifferentUserData128', 17: 'ExistsWithDifferentUserData64',
   18: 'ExistsWithDifferentUserData32', 19: 'ExistsWithDifferentLedger', 20: 'ExistsWithDifferentCode', 21: 'Exists',
+  22: 'ImportedEventExpected', 23: 'ImportedEventNotExpected', 24: 'ImportedEventTimestampOutOfRange',
+  25: 'ImportedEventTimestampMustNotAdvance', 26: 'ImportedEventTimestampMustNotRegress',
 }
 const TRANSFER_STATUS = {
   0xffffffff: 'Created', 1: 'LinkedEventFailed', 2: 'LinkedEventChainOpen', 3: 'TimestampMustBeZero', 5: 'IdMustNotBeZero',
@@ -43,12 +45,19 @@ const TRANSFER_STATUS = {
   41: 'ExistsWithDifferentUserData128', 42: 'ExistsWithDifferentUserData64', 43: 'ExistsWithDifferentUserData32',
   44: 'ExistsWithDifferentTimeout', 45: 'ExistsWithDifferentCode', 46: 'Exists', 47: 'OverflowsDebitsPending',
   48: 'OverflowsCreditsPending', 49: 'OverflowsDebitsPosted', 50: 'OverflowsCreditsPosted', 51: 'OverflowsDebits',
-  52: 'OverflowsCredits', 53: 'OverflowsTimeout', 54: 'ExceedsCredits', 55: 'ExceedsDebits', 64: 'ClosingTransferMustBePending',
+  52: 'OverflowsCredits', 53: 'OverflowsTimeout', 54: 'ExceedsCredits', 55: 'ExceedsDebits', 56: 'ImportedEventExpected',
+  57: 'ImportedEventNotExpected', 58: 'ImportedEventTimestampOutOfRange', 59: 'ImportedEventTimestampMustNotAdvance',
+  60: 'ImportedEventTimestampMustNotRegress', 61: 'ImportedEventTimestampMustPostdateDebitAccount',
+  62: 'ImportedEventTimestampMustPostdateCreditAccount', 63: 'ImportedEventTimeoutMustBeZero', 64: 'ClosingTransferMustBePending',
   65: 'DebitAccountAlreadyClosed', 66: 'CreditAccountAlreadyClosed', 67: 'ExistsWithDifferentLedger', 68: 'IdAlreadyFailed',
 }
 
-const ACCOUNT_FLAGS = { linked: 1, debitsMustNotExceedCredits: 2, creditsMustNotExceedDebits: 4, closed: 32 }
-const TRANSFER_FLAGS = { linked: 1, pending: 2, postPending: 4, voidPending: 8, balancingDebit: 16, balancingCredit: 32, closingDebit: 64, closingCredit: 128 }
+const ACCOUNT_FLAGS = { linked: 1, debitsMustNotExceedCredits: 2, creditsMustNotExceedDebits: 4, history: 8, imported: 16, closed: 32 }
+const TRANSFER_FLAGS = { linked: 1, pending: 2, postPending: 4, voidPending: 8, balancingDebit: 16, balancingCredit: 32, closingDebit: 64, closingCredit: 128, imported: 256 }
+const CHANGE = 16 + 3 * RECORD
+const CHANGE_KINDS = ['SinglePhase', 'TwoPhasePending', 'TwoPhasePosted', 'TwoPhaseVoided', 'TwoPhaseExpired']
+const QUERY_FIELDS = ['userData128', 'userData64', 'userData32', 'ledger', 'code', 'timestampMin', 'timestampMax', 'limit', 'reversed']
+const BALANCE_FIELDS = ['timestampMin', 'timestampMax', 'limit', 'reversed']
 
 /** The request failed. `status` is `NoAnswer`, `Closed`, `BadAnswer`, or what the server said. */
 export class LedgerError extends Error {
@@ -146,6 +155,81 @@ export class Client {
     body.writeBigUInt64LE(BigInt(skip), 0)
     body.writeBigUInt64LE(BigInt(limit), 8)
     return items(await this.#ask('listAccounts', body), RECORD, readAccount)
+  }
+
+  async queryAccounts(filter = {}) {
+    return this.#query('queryAccounts', filter, readAccount)
+  }
+
+  async queryTransfers(filter = {}) {
+    return this.#query('queryTransfers', filter, readTransfer)
+  }
+
+  #query(operation, filter, read) {
+    return this.#inParts(operation, filter, QUERY_FIELDS, RECORD, read, (f, min, max, limit) => {
+      const body = Buffer.alloc(64)
+      writeU128(body, 0, f.userData128 ?? 0n)
+      body.writeBigUInt64LE(BigInt(f.userData64 ?? 0n), 16)
+      body.writeUInt32LE(f.userData32 ?? 0, 24)
+      body.writeUInt32LE(f.ledger ?? 0, 28)
+      body.writeUInt16LE(f.code ?? 0, 32)
+      body.writeUInt16LE(f.reversed ? 1 : 0, 34)
+      body.writeBigUInt64LE(min, 40)
+      body.writeBigUInt64LE(max, 48)
+      body.writeBigUInt64LE(BigInt(limit), 56)
+      return body
+    })
+  }
+
+  async accountBalances(accountId, options = {}) {
+    return this.#inParts('accountBalances', options, BALANCE_FIELDS, 72, readBalance, (f, min, max, limit) => {
+      const body = Buffer.alloc(48)
+      writeU128(body, 0, accountId)
+      body.writeBigUInt64LE(min, 16)
+      body.writeBigUInt64LE(max, 24)
+      body.writeBigUInt64LE(BigInt(limit), 32)
+      body.writeBigUInt64LE(f.reversed ? 1n : 0n, 40)
+      return body
+    })
+  }
+
+  /** The server looks at so much for one request and then says where to go on. */
+  async #inParts(operation, filter, fields, size, read, write) {
+    for (const name in filter) if (!fields.includes(name)) throw new TypeError(`no such field: ${name}`)
+    const limit = filter.limit ?? 100
+    let min = nanoseconds(filter.timestampMin ?? 0n)
+    let max = nanoseconds(filter.timestampMax ?? 0n)
+    const found = []
+    while (found.length < limit) {
+      const body = await this.#ask(operation, write(filter, min, max, limit - found.length))
+      for (const item of items(body.subarray(8), size, read)) found.push(item)
+      const next = body.readBigUInt64LE(0)
+      if (next === 0n) break
+      if (filter.reversed) max = next
+      else min = next
+    }
+    return found
+  }
+
+  async changes({ after = 0n, limit = 1000 } = {}) {
+    const body = Buffer.alloc(16)
+    body.writeBigUInt64LE(nanoseconds(after), 0)
+    body.writeBigUInt64LE(BigInt(limit), 8)
+    return items(await this.#ask('changes', body), CHANGE, readChange)
+  }
+
+  async *followChanges({ after = 0n, interval = 500 } = {}) {
+    while (!this.#closed) {
+      const changes = await this.changes({ after }).catch((error) => {
+        if (this.#closed) return []
+        throw error
+      })
+      for (const change of changes) {
+        yield change
+        after = change.timestamp
+      }
+      if (changes.length === 0 && !this.#closed) await new Promise((resolve) => setTimeout(resolve, interval))
+    }
   }
 
   async stats() {
@@ -373,6 +457,11 @@ function writeU128(body, at, value) {
   body.writeBigUInt64LE(n >> 64n, at + 8)
 }
 
+/** Timestamps are in nanoseconds since 1970. A `Date` will do too. */
+function nanoseconds(time) {
+  return time instanceof Date ? BigInt(time.getTime()) * 1_000_000n : BigInt(time)
+}
+
 function readU128(body, at) {
   return (body.readBigUInt64LE(at + 8) << 64n) | body.readBigUInt64LE(at)
 }
@@ -398,6 +487,8 @@ function writeTail(body, at, item, flags) {
   body.writeUInt32LE(item.ledger ?? 0, at + 112)
   body.writeUInt16LE(item.code ?? 0, at + 116)
   body.writeUInt16LE(flagBits(item.flags, flags), at + 118)
+  // The ledger gives every other event its timestamp.
+  if (item.flags?.imported) body.writeBigUInt64LE(nanoseconds(item.timestamp ?? 0n), at + 120)
 }
 
 function readTail(body, at, flags) {
@@ -412,7 +503,7 @@ function readTail(body, at, flags) {
   }
 }
 
-// Balances and timestamps are the ledger's, so there is nothing to send for them.
+// Balances are the ledger's, so there is nothing to send for them.
 function writeAccount(body, at, a) {
   writeU128(body, at, a.id)
   writeTail(body, at, a, ACCOUNT_FLAGS)
@@ -448,5 +539,31 @@ function readTransfer(body, at) {
     pendingId: readU128(body, at + 64),
     timeout: body.readUInt32LE(at + 108),
     ...readTail(body, at, TRANSFER_FLAGS),
+  }
+}
+
+function readBalance(body, at) {
+  return {
+    timestamp: body.readBigUInt64LE(at),
+    debitsPending: readU128(body, at + 8),
+    debitsPosted: readU128(body, at + 24),
+    creditsPending: readU128(body, at + 40),
+    creditsPosted: readU128(body, at + 56),
+  }
+}
+
+function readChange(body, at) {
+  const known = body.readUInt32LE(at + 12)
+  const party = (from, bit) => {
+    const { id, debitsPending, debitsPosted, creditsPending, creditsPosted, userData128, userData64, userData32, code, timestamp } = readAccount(body, from)
+    const balance = known & bit ? { debitsPending, debitsPosted, creditsPending, creditsPosted } : undefined
+    return { id, userData128, userData64, userData32, code, timestamp, balance }
+  }
+  return {
+    kind: CHANGE_KINDS[body.readUInt32LE(at + 8)] ?? 'Unknown',
+    timestamp: body.readBigUInt64LE(at),
+    transfer: readTransfer(body, at + 16),
+    debitAccount: party(at + 16 + RECORD, 1),
+    creditAccount: party(at + 16 + 2 * RECORD, 2),
   }
 }

@@ -1,3 +1,6 @@
+/** Nanoseconds since 1970, or a `Date`. */
+export type Time = Big | Date
+
 /** Ids and amounts have 128 bits. Plain numbers are fine up to 2^53. */
 export type Big = bigint | number
 
@@ -15,6 +18,10 @@ export interface AccountFlags {
   debitsMustNotExceedCredits?: boolean
   /** Refuse transfers that would take the account's credits past its debits. */
   creditsMustNotExceedDebits?: boolean
+  /** Keep the balances after every transfer, for `accountBalances`. Can't be turned on later. */
+  history?: boolean
+  /** Bring in an account that exists elsewhere, with its own `timestamp`. */
+  imported?: boolean
   /** Refuse all transfers, except voiding what is pending. */
   closed?: boolean
 }
@@ -29,9 +36,11 @@ export interface NewAccount {
   userData128?: Big
   userData64?: Big
   userData32?: number
+  /** Only for an account with the flag `imported`. */
+  timestamp?: Time
 }
 
-export interface Account extends Required<Omit<NewAccount, 'flags' | 'id' | 'userData128' | 'userData64'>> {
+export interface Account extends Required<Omit<NewAccount, 'flags' | 'id' | 'userData128' | 'userData64' | 'timestamp'>> {
   id: bigint
   debitsPending: bigint
   debitsPosted: bigint
@@ -61,6 +70,8 @@ export interface TransferFlags {
   closingDebit?: boolean
   /** Close the credit account. Needs `pending`. */
   closingCredit?: boolean
+  /** Bring in a transfer that happened elsewhere, with its own `timestamp`. */
+  imported?: boolean
 }
 
 export interface NewTransfer {
@@ -79,6 +90,8 @@ export interface NewTransfer {
   userData128?: Big
   userData64?: Big
   userData32?: number
+  /** Only for a transfer with the flag `imported`. */
+  timestamp?: Time
 }
 
 export interface Transfer {
@@ -136,6 +149,60 @@ export interface Stats {
   lag: number
 }
 
+export interface BalanceFilter {
+  /** The first and the last time that count. */
+  timestampMin?: Time
+  timestampMax?: Time
+  /** The most to answer. 100 when left out. */
+  limit?: number
+  /** Newest first, instead of oldest first. */
+  reversed?: boolean
+}
+
+/** What to look for. What is zero or left out doesn't matter, and all the rest must be the same. */
+export interface QueryFilter extends BalanceFilter {
+  userData128?: Big
+  userData64?: Big
+  userData32?: number
+  ledger?: number
+  code?: number
+}
+
+export interface Balances {
+  debitsPending: bigint
+  debitsPosted: bigint
+  creditsPending: bigint
+  creditsPosted: bigint
+}
+
+/** What an account had after one of its transfers was made or expired, and when that was. */
+export interface AccountBalance extends Balances {
+  timestamp: bigint
+}
+
+export interface ChangedAccount {
+  id: bigint
+  userData128: bigint
+  userData64: bigint
+  userData32: number
+  code: number
+  /** When it was created. */
+  timestamp: bigint
+  /** What it had right after the change. Only accounts with the flag `history` have this. */
+  balance?: Balances
+}
+
+/** Something that happened in the ledger. */
+export interface Change {
+  /** What the transfer did. `TwoPhaseExpired` is a pending transfer whose time was up. */
+  kind: 'SinglePhase' | 'TwoPhasePending' | 'TwoPhasePosted' | 'TwoPhaseVoided' | 'TwoPhaseExpired'
+  /** When. Every change has another one, and later changes have larger ones. */
+  timestamp: bigint
+  transfer: Transfer
+  debitAccount: ChangedAccount
+  creditAccount: ChangedAccount
+}
+
 export class LedgerError extends Error {
   /** `NoAnswer`, `Closed`, `BadAnswer`, or what the server said, such as `DiskFailed`. */
   status: string
@@ -170,6 +237,29 @@ export class Client {
   accountTransfers(accountId: Big, options?: { limit?: number; before?: Big }): Promise<Transfer[]>
   /** Oldest first. */
   listAccounts(options?: { limit?: number; skip?: number }): Promise<Account[]>
+  /**
+   * The accounts that fit, oldest first. For the next page, pass the last `timestamp` you got, plus
+   * one, as `timestampMin`. Fast with any of the `userData` fields. With none of them, the server
+   * reads everything between the two timestamps.
+   */
+  queryAccounts(filter?: QueryFilter): Promise<Account[]>
+  /** The transfers that fit, oldest first. See `queryAccounts`. */
+  queryTransfers(filter?: QueryFilter): Promise<Transfer[]>
+  /**
+   * What an account with the flag `history` had after each of its transfers was made or expired,
+   * oldest first. For what it had at some time: `{ timestampMax: time, limit: 1, reversed: true }`.
+   */
+  accountBalances(accountId: Big, options?: BalanceFilter): Promise<AccountBalance[]>
+  /**
+   * What happened after the change at `after`, oldest first, and up to 2620 at a time. For the next
+   * ones, pass the last `timestamp` you got. None means that nothing else has happened yet.
+   */
+  changes(options?: { after?: Time; limit?: number }): Promise<Change[]>
+  /**
+   * Everything that happened after `after`, and then everything that happens, until you leave the
+   * loop or close the client. When there is nothing new, it asks again after `interval` milliseconds.
+   */
+  followChanges(options?: { after?: Time; interval?: number }): AsyncGenerator<Change, void, void>
   stats(): Promise<Stats>
   /** The servers of the cluster. */
   servers(): Promise<Server[]>

@@ -816,7 +816,7 @@ priv fn add_transfer(mut s: State, t: Transfer, debit_row: u64, debit: AccountRo
     needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let row = s.transfers
-    let balances: u64 = if debit.account.flags.history || credit.account.flags.history { keep_balances(mut s, debit_row, debit.account, credit_row, credit.account, t.timestamp, true)? } else { 0 }
+    let balances: u64 = if debit.account.flags.history || credit.account.flags.history { keep_balances(mut s, debit_row, debit.account, credit_row, credit.account, t.timestamp)? } else { 0 }
     recent_add(mut s.transfer_index.recent, key_of(t.id), row)
     push_transfer(mut s, TransferRow { transfer: t, debit_row, credit_row, debit_older: debit.newest, credit_older: credit.newest, status, balances })?
     add_tags(mut s.tags, TRANSFER_MARK, row, t.user_data_128, t.user_data_64, t.user_data_32)
@@ -832,14 +832,13 @@ priv fn add_tags(mut tags: Tags, kind: u64, row: u64, data_128: uint.U128, data_
     if data_32 != 0 { tags_add(mut tags, mark_32(kind, data_32), row) }
 }
 
-/// Notes what both accounts have now, if they keep that. With `listed`, `account_balances` finds it.
-/// Answers `TransferRow.balances`.
-priv fn keep_balances(mut s: State, debit_row: u64, debit: Account, credit_row: u64, credit: Account, timestamp: u64, listed: bool) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+/// Notes what both accounts have now, if they keep that. Answers `TransferRow.balances`.
+priv fn keep_balances(mut s: State, debit_row: u64, debit: Account, credit_row: u64, credit: Account, timestamp: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if !debit.flags.history && !credit.flags.history { return 0 }
     let first = s.balances
-    if listed && debit.flags.history { tags_add(mut s.tags, history_mark(debit_row), s.balances) }
+    if debit.flags.history { tags_add(mut s.tags, history_mark(debit_row), s.balances) }
     push_balance(mut s, debit_row, debit, timestamp)?
-    if listed && credit.flags.history { tags_add(mut s.tags, history_mark(credit_row), s.balances) }
+    if credit.flags.history { tags_add(mut s.tags, history_mark(credit_row), s.balances) }
     push_balance(mut s, credit_row, credit, timestamp)?
     first + 1
 }
@@ -928,7 +927,7 @@ priv fn expire(mut s: State, rows: Vec<u64>, done: Key, timestamp: u64, noted: b
         save_status(mut s, row, .Expired)?
         if noted {
             let now = timestamp + i + 1 - rows.len()
-            let balances = keep_balances(mut s, old.debit_row, debit.account, old.credit_row, credit.account, now, false)?
+            let balances = keep_balances(mut s, old.debit_row, debit.account, old.credit_row, credit.account, now)?
             s.expired.recent.push(Entry { key: Key { hi: now, lo: row }, value: balances })
         }
     }

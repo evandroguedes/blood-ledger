@@ -41,7 +41,7 @@ pub fn Db.audit(mut db: Db) -> Audit needs { std.sys.Fs } fails { Error, std.sys
     if db.broken { fail Error.Broken }
     let found = Audit { accounts: db.state.accounts, transfers: db.state.transfers, problems: [] }
     // The sums of the tags that there should be, and of those that there are. Their order differs.
-    let wanted = tags_of_accounts(db.state)?
+    let wanted = tags_of_accounts(db.state)?.wrapping_add(tags_of_expired(mut db.state)?)
     let first: u64 = 0
     while first == 0 || first < db.state.accounts {
         audit_accounts(mut db.state, first, std.num.min(first + AUDIT_ACCOUNTS, db.state.accounts), mut wanted, mut found)?
@@ -166,6 +166,26 @@ priv fn tags_of_accounts(s: State) -> u64 needs { std.sys.Fs } fails { Error, st
         row = stop
     }
     sum
+}
+
+/// The sum of the tags for the balances after transfers expired.
+priv fn tags_of_expired(mut s: State) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let sum: u64 = 0
+    let from: u64 = 0
+    loop () {
+        let entries = expired_after(mut s.pager, s.expired, from, 1000)?
+        for entry in entries {
+            if entry.value == 0 { continue }
+            // One account keeps its balances, or both do.
+            for row in entry.value - 1..std.num.min(entry.value + 1, s.balances) {
+                let kept = read_balance(mut s, row)?
+                if kept.balance.timestamp == entry.key.hi { sum = sum.wrapping_add(sum_of_tag(history_mark(kept.owner), row)) }
+            }
+        }
+        if entries.len() == 0 { return sum }
+        from = entries[entries.len() - 1].key.hi
+        continue()
+    }
 }
 
 /// The sum of the tags that there are.

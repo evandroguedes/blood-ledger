@@ -226,7 +226,7 @@ priv fn book_remembers(b: Book, mut db: ledger.Db, some: u64) -> bool needs { st
                 continue
             }
             if !keeps_balances(small(party.id)) || !same_balance(balance, account) { return false }
-            if small(party.id) == keeper && !mine.expired { kept.push(balance) }
+            if small(party.id) == keeper { kept.push(balance) }
         }
     }
     if db.account_balances(ledger.u128(keeper), .{ limit: kept.len() + 1 })? != kept { return false }

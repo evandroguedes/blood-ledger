@@ -13,6 +13,10 @@ pub enum Command {
         @cli.Command(help: "Currency or asset number", default: "1") ledger: u32
         @cli.Command(help: "Your account type number", default: "1") code: u16
         @cli.Command(help: "Refuse transfers that take debits past credits") no_overdraft: bool
+        @cli.Command(help: "Keep the balances after every transfer, for the command balances") history: bool
+        @cli.Command(help: "Your own number to find it by, up to 128 bits", default: "0") user_data_128: str
+        @cli.Command(help: "The same with up to 64 bits", default: "0") user_data_64: u64
+        @cli.Command(help: "The same with up to 32 bits", default: "0") user_data_32: u32
     }
     /// Move an amount from the debit account to the credit account
     Transfer {
@@ -24,6 +28,9 @@ pub enum Command {
         @cli.Command(help: "Your transfer type number", default: "1") code: u16
         @cli.Command(help: "Only reserve the amount; finish with post or void") pending: bool
         @cli.Command(help: "Seconds until a pending transfer expires (0: never)", default: "0") timeout: u32
+        @cli.Command(help: "Your own number to find it by, up to 128 bits", default: "0") user_data_128: str
+        @cli.Command(help: "The same with up to 64 bits", default: "0") user_data_64: u64
+        @cli.Command(help: "The same with up to 32 bits", default: "0") user_data_32: u32
     }
     /// Post a pending transfer, in full or in part
     Post {
@@ -49,6 +56,33 @@ pub enum Command {
         @cli.Command(positional: true, value_name: "LEDGER") path: str
         @cli.Command(positional: true, value_name: "ACCOUNT") account: str
         @cli.Command(help: "Most transfers to show", default: "20") limit: u64
+    }
+    /// List what an account had after each transfer, newest first, if it was created with --history
+    Balances {
+        @cli.Command(positional: true, value_name: "LEDGER") path: str
+        @cli.Command(positional: true, value_name: "ACCOUNT") account: str
+        @cli.Command(help: "Only what it had at this time: a day such as 2027-01-31 (its end, UTC), 2027-01-31T12:00:00Z, or nanoseconds since 1970") at: Option<str>
+        @cli.Command(help: "Most balances to show", default: "20") limit: u64
+    }
+    /// Find transfers, or accounts, by what you put in them, oldest first
+    Search {
+        @cli.Command(positional: true, value_name: "LEDGER") path: str
+        @cli.Command(help: "Find accounts instead of transfers") accounts: bool
+        @cli.Command(help: "Those with this user_data_128") user_data_128: Option<str>
+        @cli.Command(help: "Those with this user_data_64") user_data_64: Option<u64>
+        @cli.Command(help: "Those with this user_data_32") user_data_32: Option<u32>
+        @cli.Command(help: "Those of this currency or asset") ledger: Option<u32>
+        @cli.Command(help: "Those of this type") code: Option<u16>
+        @cli.Command(help: "From this time on: a day such as 2027-01-31 (UTC), 2027-01-31T12:00:00Z, or nanoseconds since 1970") from: Option<str>
+        @cli.Command(help: "Until this time, or the end of this day") until: Option<str>
+        @cli.Command(help: "Newest first") reversed: bool
+        @cli.Command(help: "Most to show", default: "100") limit: u64
+    }
+    /// Print everything that happened, one JSON object per line, in the form of TigerBeetle's change events
+    Changes {
+        @cli.Command(positional: true, value_name: "LEDGER") path: str
+        @cli.Command(help: "Begin after this timestamp, the last one you have seen", default: "0") after: u64
+        @cli.Command(help: "Go on with what happens from now on, until you stop it. Needs a server") follow: bool
     }
     /// Serve a ledger to other programs over TCP
     Serve {
@@ -144,22 +178,25 @@ pub fn run(command: Command)
     fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
 {
     match command {
-        .Account { path, id, ledger: number, code, no_overdraft } => {
-            let flags = ledger.AccountFlags { debits_must_not_exceed_credits: no_overdraft }
-            let account = ledger.Account { id: parse_number("ID", id)?, ledger: number, code, flags }
+        .Account { path, id, ledger: number, code, no_overdraft, history, user_data_128, user_data_64, user_data_32 } => {
+            let flags = ledger.AccountFlags { debits_must_not_exceed_credits: no_overdraft, history }
+            let account = ledger.Account { id: parse_number("ID", id)?, ledger: number, code, flags, user_data_128: parse_number("--user-data-128", user_data_128)?, user_data_64, user_data_32 }
             let bank = bank_open(path, true)?
             defer bank_close(move bank)?
             let status = bank.create_accounts([account])?[0].status
             if status != .Created && status != .Exists { fail Failure { message: "account $id: ${short("$status")}" } }
             std.sys.Stdio.write_out("account $id: ${short("$status")}\n")?
         }
-        .Transfer { path, id, debit, credit, amount, code, pending, timeout } => {
+        .Transfer { path, id, debit, credit, amount, code, pending, timeout, user_data_128, user_data_64, user_data_32 } => {
             let transfer = ledger.Transfer {
                 id: parse_number("ID", id)?
                 debit_account_id: parse_number("--debit", debit)?
                 credit_account_id: parse_number("--credit", credit)?
                 amount: parse_number("--amount", amount)?
                 timeout
+                user_data_128: parse_number("--user-data-128", user_data_128)?
+                user_data_64
+                user_data_32
                 code
                 flags: ledger.TransferFlags { pending }
             }
@@ -194,6 +231,33 @@ pub fn run(command: Command)
             defer bank_close(move bank)?
             if bank.account(id)? is .None { fail Failure { message: "no account $account" } }
             std.sys.Stdio.write_out(history_table(mut bank, id, limit)?)?
+        }
+        .Balances { path, account, at, limit } => {
+            let id = parse_number("ACCOUNT", account)?
+            let filter: ledger.BalanceFilter = match at {
+                .Some(text) => ledger.BalanceFilter { timestamp_max: parse_time("--at", text, true)?, limit: 1, reversed: true }
+                .None => ledger.BalanceFilter { limit, reversed: true }
+            }
+            let bank = bank_open(path, false)?
+            defer bank_close(move bank)?
+            let .Some(a) = bank.account(id)? else { fail Failure { message: "no account $account" } }
+            if !a.flags.history { fail Failure { message: "account $account does not keep its past balances: it was created without --history" } }
+            std.sys.Stdio.write_out(balances_table(bank.account_balances(id, filter)?))?
+        }
+        .Search { path, accounts, user_data_128, user_data_64, user_data_32, ledger: number, code, from, until, reversed, limit } => {
+            let f = ledger.QueryFilter { user_data_64: user_data_64 ?? 0, user_data_32: user_data_32 ?? 0, ledger: number ?? 0, code: code ?? 0, limit, reversed }
+            if user_data_128 is .Some(text) { f.user_data_128 = parse_number("--user-data-128", text)? }
+            if from is .Some(text) { f.timestamp_min = parse_time("--from", text, false)? }
+            if until is .Some(text) { f.timestamp_max = parse_time("--until", text, true)? }
+            let bank = bank_open(path, false)?
+            defer bank_close(move bank)?
+            std.sys.Stdio.write_out(if accounts { accounts_table(bank.query_accounts(f)?) } else { transfers_table(mut bank, bank.query_transfers(f)?)? })?
+        }
+        .Changes { path, after, follow } => {
+            if follow && !is_address(path) { fail Failure { message: "--follow needs the address of a server: while this command has the ledger open, nobody else can change it" } }
+            let bank = bank_open(path, false)?
+            defer bank_close(move bank)?
+            print_changes(mut bank, after, follow)?
         }
         .Serve { path, listen, cache, max_clients, cluster, election_timeout, keep_log } => {
             let servers = match cluster {
@@ -347,6 +411,19 @@ priv fn parse_number(name: str, text: str) -> uint.U128 fails { Failure } {
     uint.U128.parse_dec(text) catch { _ => fail Failure { message: "$name must be a whole number, not '$text'" } }
 }
 
+/// Nanoseconds since 1970. A day stands for its first one, or with `end` for its last.
+priv fn parse_time(name: str, text: str, end: bool) -> u64 fails { Failure } {
+    if text.len() > 0 && std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) {
+        return std.num.min(parse_number(name, text)?.low_u64(), std.i64.MAX.to_u64())
+    }
+    let is_day = text.len() == 10
+    let time = std.time.parse_rfc3339(if is_day { "${text}T00:00:00Z" } else { text.clone() }) catch { _ => fail Failure { message: "$name must be a day such as 2027-01-31, a time such as 2027-01-31T12:00:00Z, or nanoseconds since 1970, not '$text'" } }
+    let first = std.num.max<i64>(time.ns, 1).to_u64()
+    if is_day && end { first + 86_400_000_000_000 - 1 } else { first }
+}
+
+priv fn time_text(timestamp: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: timestamp.to_i64() }) }
+
 /// Columns padded to their widest cell, numbers to the right.
 priv fn table(rows: Vec<Vec<str>>) -> str {
     let widths = Vec.filled<u64>(rows[0].len(), 0)
@@ -373,19 +450,30 @@ priv fn accounts_table(accounts: Vec<ledger.Account>) -> str {
     table(rows)
 }
 
+priv fn balances_table(balances: Vec<ledger.AccountBalance>) -> str {
+    let rows: Vec<Vec<str>> = [["TIME", "DEBITS", "CREDITS", "PENDING DEBITS", "PENDING CREDITS"]]
+    for b in balances { rows.push([time_text(b.timestamp), "${b.debits_posted}", "${b.credits_posted}", "${b.debits_pending}", "${b.credits_pending}"]) }
+    table(rows)
+}
+
 priv fn history_table(mut bank: Bank, account: uint.U128, limit: u64) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
 {
+    transfers_table(mut bank, bank.account_transfers(account, limit)?)?
+}
+
+priv fn transfers_table(mut bank: Bank, transfers: Vec<ledger.Transfer>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
     let rows: Vec<Vec<str>> = [["TRANSFER", "DEBIT", "CREDIT", "AMOUNT", "KIND", "TIME"]]
-    for t in bank.account_transfers(account, limit)? {
+    for t in transfers {
         let kind = if t.flags.post_pending { "post ${t.pending_id}" } else if t.flags.void_pending { "void ${t.pending_id}" } else {
             match bank.pending_status(t.id)? {
                 .Some(status) if status != .None => short("$status")
                 _ => "Transfer"
             }
         }
-        let time = std.time.format_rfc3339(std.time.Timestamp { ns: t.timestamp.to_i64() })
-        rows.push(["${t.id}", "${t.debit_account_id}", "${t.credit_account_id}", "${t.amount}", kind, time])
+        rows.push(["${t.id}", "${t.debit_account_id}", "${t.credit_account_id}", "${t.amount}", kind, time_text(t.timestamp)])
     }
     table(rows)
 }

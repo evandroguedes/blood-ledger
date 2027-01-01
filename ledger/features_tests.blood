@@ -212,8 +212,8 @@ test "the changes are everything that happened, in order" {
         // From anywhere on, and a few at a time.
         assert db.changes(all[3].timestamp, 2)? == [all[4], all[5]]
         assert db.changes(all[6].timestamp, 9)?.len() == 0
-        // Expiring is not in Alice's own list, as in TigerBeetle.
-        assert db.account_balances(ALICE)?.len() == 4
+        // Her own list says the same, also when something expired. TigerBeetle leaves that out.
+        assert db.account_balances(ALICE)? == alice
     }
 }
 

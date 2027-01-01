@@ -34,7 +34,7 @@ pub struct BalanceFilter {
     pub reversed: bool = false
 }
 
-/// What an account had after one of its transfers, whose timestamp this is.
+/// What an account had after one of its transfers was made or expired, and when that was.
 @derive(Copy, Eq, Show)
 pub struct AccountBalance {
     pub timestamp: u64
@@ -290,8 +290,8 @@ pub fn Db.query_some(mut db: Db, accounts: bool, filter: QueryFilter, mut out: s
 
 // --- Balances as they were ---
 
-/// What the account had after each of its transfers, oldest first. Only accounts with the flag
-/// `history` keep this.
+/// What the account had after each of its transfers was made or expired, oldest first. Only accounts
+/// with the flag `history` keep this.
 ///
 /// For what an account had at some time, ask for that time as `timestamp_max`, with `limit: 1` and
 /// `reversed: true`.

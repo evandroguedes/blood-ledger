@@ -1,0 +1,77 @@
+/// The list of changes as JSON, one object per line, in the form of the messages that TigerBeetle
+/// sends to a message broker.
+namespace tiger_blood
+
+/// How many changes to ask for at a time.
+priv const CHANGES_AT_A_TIME: u64 = 1000
+priv const FOLLOW_EVERY_NS: u64 = 500_000_000
+
+priv fn print_changes(mut bank: Bank, after: u64, follow: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger.Error, ledger_net.Error, std.sys.IoError }
+{
+    let last = after
+    loop () {
+        let changes = bank.changes(last, CHANGES_AT_A_TIME) catch {
+            // Whoever follows a server wants to go on when it is back.
+            ledger_net.Error.NoAnswer => {
+                if !follow { fail ledger_net.Error.NoAnswer }
+                std.sys.Stdio.eprintln("the server does not answer, asking again")
+                []
+            }
+            e => fail e
+        }
+        if changes.len() == 0 {
+            if !follow { return }
+            std.sys.Clock.sleep(std.time.nanos(FOLLOW_EVERY_NS))
+            continue()
+        }
+        let out = ""
+        for c in changes {
+            push_change(mut out, c)
+            out.push("\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        last = changes[changes.len() - 1].timestamp
+        continue()
+    }
+}
+
+priv fn kind_text(kind: ledger.ChangeKind) -> str {
+    match kind {
+        .SinglePhase => "single_phase"
+        .TwoPhasePending => "two_phase_pending"
+        .TwoPhasePosted => "two_phase_posted"
+        .TwoPhaseVoided => "two_phase_voided"
+        .TwoPhaseExpired => "two_phase_expired"
+    }
+}
+
+/// A number that is too large for the numbers of JavaScript is written as text, as TigerBeetle does.
+priv fn big(n: uint.U128) -> str { if n.gt(uint.U128.from_u64(9_007_199_254_740_991)) { "\"$n\"" } else { "$n" } }
+
+priv fn big_64(n: u64) -> str { big(uint.U128.from_u64(n)) }
+
+priv fn push_change(mut out: str, c: ledger.Change) {
+    let t = c.transfer
+    // The flags have the same numbers in records.
+    let record = std.bytes.Bytes.new()
+    record.resize(ledger.RECORD, 0)
+    ledger.put_transfer(mut record, 0, t)
+    let flags = std.bytes.load_u16_le(record.view_of(), 118)
+    out.push("{\"timestamp\":${big_64(c.timestamp)},\"type\":\"${kind_text(c.kind)}\",\"ledger\":${t.ledger},\"transfer\":{\"id\":${big(t.id)},\"amount\":${big(t.amount)},\"pending_id\":${big(t.pending_id)},")
+    out.push("\"user_data_128\":${big(t.user_data_128)},\"user_data_64\":${big_64(t.user_data_64)},\"user_data_32\":${t.user_data_32},")
+    out.push("\"timeout\":${t.timeout},\"code\":${t.code},\"flags\":$flags,\"timestamp\":${big_64(t.timestamp)}},\"debit_account\":")
+    push_party(mut out, c.debit_account)
+    out.push(",\"credit_account\":")
+    push_party(mut out, c.credit_account)
+    out.push("}")
+}
+
+/// Only an account with a history has balances here.
+priv fn push_party(mut out: str, p: ledger.Party) {
+    out.push("{\"id\":${big(p.id)},")
+    if p.balance is .Some(b) {
+        out.push("\"debits_pending\":${big(b.debits_pending)},\"debits_posted\":${big(b.debits_posted)},\"credits_pending\":${big(b.credits_pending)},\"credits_posted\":${big(b.credits_posted)},")
+    }
+    out.push("\"user_data_128\":${big(p.user_data_128)},\"user_data_64\":${big_64(p.user_data_64)},\"user_data_32\":${p.user_data_32},\"code\":${p.code},\"timestamp\":${big_64(p.timestamp)}}")
+}

@@ -269,8 +269,8 @@ priv fn query(mut c: Client, operation: Operation, filter: ledger.QueryFilter) -
     }
 }
 
-/// What the account had after each of its transfers, oldest first. Only accounts with the flag
-/// `history` keep this.
+/// What the account had after each of its transfers was made or expired, oldest first. Only accounts
+/// with the flag `history` keep this.
 ///
 /// For what an account had at some time, ask for that time as `timestamp_max`, with `limit: 1` and
 /// `reversed: true`.
