@@ -2,6 +2,7 @@
   "name": "tiger-blood-client",
   "version": "0.2.0",
   "description": "Client for a tiger-blood server. No dependencies.",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "index.js",
   "types": "index.d.ts",

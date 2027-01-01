@@ -200,3 +200,7 @@ simpler ledger that does none of that. They run whole clusters on a network that
 their servers, split them, cut their power, damage their disks or take them away, and add and remove servers all the
 while. GitHub runs these around the clock with new cases ([Nonstop](https://github.com/evandroguedes/blood-ledger/actions/workflows/nonstop.yml)).
 [More about the tests](docs/architecture.md#tests).
+
+## License
+
+[Apache 2.0](LICENSE), the same as TigerBeetle's.
