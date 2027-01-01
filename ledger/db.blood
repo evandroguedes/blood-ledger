@@ -73,6 +73,7 @@ priv struct Staged {
     sum: u64
     term: u64
     timestamp: u64
+    servers: bool
 }
 
 /// A log before the present one.
@@ -134,6 +135,8 @@ pub linear struct Db {
     priv applied_term: u64
     priv staged: Vec<Staged>
     priv head: u64
+    /// Which of the staged frames say what servers the cluster has.
+    priv servers_at: Vec<u64>
     /// Whether the log holds frames that were not synced.
     priv unsynced: bool
     /// The last frame written or read, kept to reuse its memory, and its sequence.
@@ -264,6 +267,30 @@ pub enum Expiry {
     Staged
 }
 
+/// Stages a list of the cluster's servers: one or more records of `RECORD` bytes, in a form that
+/// only the replicas know.
+pub fn Db.stage_servers(mut db: Db, records: [u8], term: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let count = records.len() / RECORD
+    if db.broken { fail Error.Broken }
+    if count == 0 || count > MAX_BATCH || records.len() % RECORD != 0 { fail Error.BatchTooLarge }
+    db.frame.clear()
+    db.frame.resize(RECORD, 0)
+    db.frame.push_bytes(records)
+    write_frame(mut db, .Servers, count, next_timestamp(db, 1), ZERO_KEY, term)?
+}
+
+/// Which staged frames hold a list of servers, oldest first.
+pub fn Db.staged_servers(db: Db) -> Vec<u64> { db.servers_at.clone() }
+
+/// The list that frame `sequence` holds.
+pub fn Db.read_servers(mut db: Db, sequence: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    let count = db.read_frames(sequence, 0, mut frame)? ?? 0
+    if count == 0 { fail Error.Corrupt { file: "log-${db.log_number}", offset: 0 } }
+    frame.consume(RECORD)
+    frame
+}
+
 /// Writes a batch of accounts to the end of the log, without syncing or running it.
 pub fn Db.stage_accounts(mut db: Db, accounts: [Account], term: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
     let count = accounts.len()
@@ -325,7 +352,7 @@ pub fn Db.stage_frames(mut db: Db, frames: [u8]) -> bool needs { std.sys.Fs } fa
         let len = RECORD + body_len(header.kind, header.count)
         if frames.len() - at < len || std.hash.xxh64(frames[at + RECORD..at + len], seed) != header.body_checksum { return false }
         if header.timestamp > MAX_TIMESTAMP || header.timestamp < timestamp + steps_of(header.kind, header.count) { return false }
-        found.push(Staged { offset: db.end + at, len, sum: header.sum, term: header.term, timestamp: header.timestamp })
+        found.push(Staged { offset: db.end + at, len, sum: header.sum, term: header.term, timestamp: header.timestamp, servers: header.kind == .Servers })
         seed = header.sum
         timestamp = header.timestamp
         at += len
@@ -405,6 +432,11 @@ priv fn run_frame(mut db: Db, bytes: [u8], live: bool) -> Committed needs { std.
             db.state.last_timestamp = header.timestamp
             .Other
         }
+        .Servers => {
+            db.state.last_timestamp = header.timestamp
+            db.servers_at.retain({ at => at > header.sequence })
+            .Other
+        }
     }
     db.broken = true
     db.applied += 1
@@ -431,6 +463,7 @@ pub fn Db.drop_staged(mut db: Db, sequence: u64) needs { std.sys.Fs } fails { Er
     std.sys.Fs.truncate(db.log, cut) catch { e => fail named(e, log_path(db.dir, db.log_number)) }
     sync_log(db)?
     db.staged.truncate(kept)
+    db.servers_at.retain({ at => at < sequence })
     db.end = cut
     db.sequence = sequence
     if kept > db.head {
@@ -616,7 +649,7 @@ priv fn begin_stage(mut db: Db, kind: FrameKind, count: u64) needs { std.sys.Fs 
 priv fn write_frame(mut db: Db, kind: FrameKind, count: u64, timestamp: u64, done: Key, term: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let sum = seal_frame(mut db.frame, db.checksum, db.sequence, timestamp, kind, count, done, term)
     let frame = std.mem.take(mut db.frame)
-    let staged = Staged { offset: db.end, len: frame.len(), sum, term, timestamp }
+    let staged = Staged { offset: db.end, len: frame.len(), sum, term, timestamp, servers: kind == .Servers }
     let written = try write_log(mut db, frame.view_of())
     db.frame = move frame
     written?
@@ -636,6 +669,7 @@ priv fn write_log(mut db: Db, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.
 }
 
 priv fn note_staged(mut db: Db, staged: Staged) {
+    if staged.servers { db.servers_at.push(db.sequence) }
     db.staged.push(staged)
     db.end = staged.offset + staged.len
     db.sequence += 1
@@ -877,6 +911,7 @@ priv fn open_checkpoint(path: str, sync: Sync, tuning: Tuning) -> Db needs { std
         applied_term: 0
         staged: []
         head: 0
+        servers_at: []
         unsynced: false
         frame: std.bytes.Bytes.new()
         frame_at: NO_FRAME_HELD
@@ -946,6 +981,7 @@ pub fn Db.reload(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError
     db.applied_term = 0
     db.staged = []
     db.head = 0
+    db.servers_at = []
     db.unsynced = false
     db.frame_at = NO_FRAME_HELD
     db.cursor = Cursor { log: 0, sequence: 0, offset: 0, sum: 0 }
@@ -1141,7 +1177,7 @@ priv fn replay_log(mut db: Db, file: [u8], first: bool, is_last: bool, limit: u6
         if header.timestamp > MAX_TIMESTAMP || header.timestamp < db.last_timestamp + steps_of(header.kind, header.count) {
             fail Error.Corrupt { file: name, offset: at }
         }
-        note_staged(mut db, Staged { offset: at, len, sum: header.sum, term: header.term, timestamp: header.timestamp })
+        note_staged(mut db, Staged { offset: at, len, sum: header.sum, term: header.term, timestamp: header.timestamp, servers: header.kind == .Servers })
         if !is_last || !db.tuning.replica { let _ = run_frame(mut db, tail[0..len], false)? }
     }
     if db.sequence <= db.applied && db.head == db.staged.len() {
