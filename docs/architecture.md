@@ -164,7 +164,9 @@ depend on when each took its checkpoints.
 
 One case looks like something else: when power fails, the last frame of the log may be half written, and is dropped
 because nobody was told that it was saved. Damage that turns a whole sector of a confirmed last frame into zeros can't
-be told from that.
+be told from that. A server that catches up writes many frames at once. It writes the header of the first one last,
+after a sync of all the rest, so that power loss cannot leave a hole with whole frames behind it, which would look like
+damage.
 
 ### Changing the servers
 
@@ -183,7 +185,7 @@ of Raft's authors, with one server at a time:
 
 ## Tests
 
-`blood test` runs everything here except the last two, in less than a minute.
+`blood test` runs everything here except the last three, in less than a minute.
 
 - **The rules**, one by one ([rules_tests.blood](../ledger/rules_tests.blood)).
 - **Random batches** on two ledgers: one with as little memory as possible, frequent checkpoints and reopening, one that
@@ -199,21 +201,36 @@ of Raft's authors, with one server at a time:
 - **Repair** on one ledger and its giver, with the power cut at every write
   ([repair_tests.blood](../ledger/repair_tests.blood)).
 - **A cluster** of three to six replicas, on a network that the test owns: it delays, loses, repeats and reorders
-  messages, cuts servers off, stops their clocks, crashes them, damages their disks or takes them away, and in half of the tests
-  adds and removes servers. Whatever happens, no two
-  servers may run different batches at the same place, no term may have two leaders, nothing confirmed may be lost,
-  every read must see all that was confirmed before it, and in the end all servers must hold the same ledger. Other
-  tests check the rules one by one, with messages made by hand
+  messages, and cuts servers off. Servers crash, lose their power in the middle of a write, one at a time or all
+  together, and come back. Their disks fill up, fail, are damaged or taken away. Their clocks are wrong or stand still.
+  In half of the tests servers are added and removed as well. Whatever happens, no two servers may run different batches
+  at the same place, no term may have two leaders, nothing confirmed may be lost, every read must see all that was
+  confirmed before it, and in the end all servers must hold the same ledger
+  ([world_tests.blood](../net/world_tests.blood)). Other tests check the rules one by one, with messages made by hand
   ([replica_tests.blood](../net/replica_tests.blood)).
+- **The book:** the clients of these clusters send every kind of transfer, and each answer and balance must be what
+  a second, much simpler program says, which has only the form of the records in common with the ledger
+  ([book_tests.blood](../net/book_tests.blood)).
+- **Whole servers** in a cluster, with their connections, queues and clients, on a simulated network and with
+  simulated power cuts ([fleet_tests.blood](../net/fleet_tests.blood)).
 - **The real thing:** the Node.js tests kill a running server again and again while clients pay. Every payment must
   arrive exactly once ([client.test.js](../clients/node/client.test.js)). The same with a cluster of three, whose
   leader is killed each time, with servers that are replaced by new ones, and with files that are damaged between runs
   ([cluster.test.js](../clients/node/cluster.test.js)).
 - **The documentation:** every example in [the recipes](recipes.md) runs
   ([docs.test.js](../clients/node/docs.test.js)).
+- **Nonstop:** GitHub runs the random tests around the clock, always with new cases
+  ([nonstop.yml](../.github/workflows/nonstop.yml)). A case that fails opens an issue with the command that repeats it.
+  GitHub stops this when nothing was committed for 60 days. The Actions page starts it again.
 
 The random tests run a few cases each time. For more, choose how many: `blood test ledger/power_tests.blood --seeds
-0:1000`. A failure prints the command that repeats it.
+0:1000`. Or do what GitHub does, here for an hour on all processors: `sh tests/nonstop.sh 60`. A failure prints the
+command that repeats it. With the same seed, the same things happen again, to the byte. For a cluster, this tells them as
+a story, of who led, what broke, and what the servers said about it:
+
+```sh
+sh tests/story.sh net/world_tests.blood 'whatever fails' 40255
+```
 
 To know that these tests find mistakes, 28 bugs were planted one at a time, such as a missing sync or a page written
 too early. The tests found 27. The last one, a sync of the directory that some file systems need, makes no difference
@@ -222,3 +239,8 @@ on the simulated disk.
 The same was done for the cluster: 39 bugs in its rules, such as a vote that is not written down, a leader that counts
 answers from an earlier term, or a newcomer that votes too early. The tests found 38. The last one changes nothing,
 because a leader takes one batch at a time.
+
+And for the tests of whole servers and with power cuts: 26 bugs, such as an answer that overtakes the one before, or a
+payment that takes more than was reserved. 24 were found within minutes, and one only among thousands of cases, which is
+what the nonstop run is for. Not found was a server that keeps the old connection of another one that has connected
+again.

@@ -31,7 +31,8 @@ jobs:
           blood test net/server_tests.blood --seeds ${{ github.run_number }}0000:100
           blood test ledger/replica_tests.blood --seeds ${{ github.run_number }}0000:30
           blood test ledger/repair_tests.blood --seeds ${{ github.run_number }}0000:30
-          blood test net/replica_tests.blood --seeds ${{ github.run_number }}0000:30
+          blood test net/world_tests.blood --seeds ${{ github.run_number }}0000:60
+          blood test net/fleet_tests.blood --seeds ${{ github.run_number }}0000:60
       - name: Test real servers, a real cluster and the documentation
         run: |
           blood build tiger_blood.main -o tiger-blood
