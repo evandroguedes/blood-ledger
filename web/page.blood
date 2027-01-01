@@ -186,6 +186,7 @@ dialog form { display: grid; gap: 14px; }
   details .cards tr { padding-inline: 0; }
   details :is(th, td) { padding-inline: 6px; }
   details th { white-space: normal; }
+  details :is(th, td):last-child { padding-right: 0; }
 
   :is(.transfers, .own) td:nth-child(2), .accounts td:nth-child(1), .servers td:nth-child(-n + 3) { grid-row: 1; }
   .transfers td:nth-child(5), .own td:is(:nth-child(4), :nth-child(5)), .accounts td:nth-child(6) { grid-area: 1 / 4; font-weight: 600; text-align: right; justify-self: end; max-width: calc(100vw - 232px); }
