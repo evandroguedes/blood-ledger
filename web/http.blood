@@ -1,0 +1,172 @@
+/// As much of HTTP/1.1 as an API needs, and no more: requests with a `Content-Length` or without a
+/// body, one after the other on a connection. Whatever is unusual is refused rather than guessed at,
+/// because programs that read a request in different ways are how requests get smuggled past a proxy.
+namespace ledger_web
+
+/// The longest head of a request: its first line and its headers.
+pub const MAX_HEAD: u64 = 16 * 1024
+/// The longest body: a full batch of transfers with every field takes about 4 MB.
+pub const MAX_REQUEST: u64 = 6 << 20
+
+/// The head of a request, with the headers that matter here.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str
+    /// Without the query.
+    pub path: str
+    /// What follows the `?`, as it came.
+    pub query: str
+    pub host: str
+    pub origin: str
+    pub authorization: str
+    pub content_type: str
+    /// A proxy says that it passes this on for someone else.
+    pub forwarded: bool
+    /// The client waits for a go-ahead before it sends the body.
+    pub expects_continue: bool
+    /// The connection stays open for another request.
+    pub keep: bool
+    pub body_len: u64
+}
+
+/// Why a request is not answered as asked.
+@derive(Eq, Show)
+pub struct Refusal {
+    pub status: u16
+    pub message: str
+}
+
+pub enum Head {
+    /// More bytes must arrive first.
+    Partial
+    /// The head, and how many bytes it takes.
+    Whole { request: Request, len: u64 }
+}
+
+priv fn bad(move message: str) -> Refusal { Refusal { status: 400, message } }
+
+/// Looks at the request that `bytes` starts with.
+pub fn read_head(bytes: [u8]) -> Head fails { Refusal } {
+    let end = find_end(bytes) ?? {
+        if bytes.len() > MAX_HEAD { fail Refusal { status: 431, message: "the headers are too long" } }
+        return .Partial
+    }
+    if end > MAX_HEAD { fail Refusal { status: 431, message: "the headers are too long" } }
+    for i in 0..end {
+        // Anything else has no place in a head, and a bare line feed or return hides a second line.
+        let b = bytes[i]
+        let paired = (b == '\r' && bytes[i + 1] == '\n') || (b == '\n' && i > 0 && bytes[i - 1] == '\r')
+        if (b < ' ' && b != '\t' && !paired) || b >= 127 { fail bad("the head of the request has a character that does not belong there") }
+    }
+    let text = std.text.from_utf8_lossy(bytes[0..end - 4])
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0] == "" || !first[1].starts_with("/") { fail bad("this is not an HTTP request") }
+    let http10 = first[2] == "HTTP/1.0"
+    if !http10 && first[2] != "HTTP/1.1" { fail Refusal { status: 505, message: "only HTTP/1.1 is spoken here" } }
+    let mark = first[1].find("?") ?? first[1].len()
+    let r = Request {
+        method: first[0].clone()
+        path: first[1][..mark].clone()
+        query: if mark < first[1].len() { first[1][mark + 1..].clone() } else { "" }
+        host: "", origin: "", authorization: "", content_type: ""
+        forwarded: false
+        expects_continue: false
+        keep: !http10
+        body_len: 0
+    }
+    let (hosts, lengths): (u64, u64) = (0, 0)
+    for line in lines[1..] {
+        let colon = line.find(":") ?? fail bad("a header has no colon")
+        let name = lower(line[..colon].clone())
+        // A space before the colon, or a line that goes on with the one before it.
+        if name == "" || name.contains(" ") || name.contains("\t") { fail bad("a header has a space in its name") }
+        let value = line[colon + 1..].trim().clone()
+        match name {
+            "host" => {
+                hosts += 1
+                r.host = value
+            }
+            "origin" => r.origin = value
+            "authorization" => r.authorization = value
+            "content-type" => r.content_type = value
+            "content-length" => {
+                lengths += 1
+                if lengths > 1 || !is_digits(value) || value.len() > 15 { fail bad("Content-Length makes no sense") }
+                r.body_len = std.num.parse_u64(value) catch { _ => fail bad("Content-Length makes no sense") }
+            }
+            "transfer-encoding" => fail Refusal { status: 411, message: "send the body with a Content-Length, not in chunks" }
+            "connection" => {
+                for word in lower(value).split(",") {
+                    if word.trim() == "close" { r.keep = false }
+                    if word.trim() == "keep-alive" && http10 { r.keep = true }
+                }
+            }
+            "expect" => {
+                if lower(value) != "100-continue" { fail Refusal { status: 417, message: "nothing else than 100-continue can be expected here" } }
+                r.expects_continue = !http10
+            }
+            "forwarded" | "via" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto" | "x-real-ip" => r.forwarded = true
+            _ => {}
+        }
+    }
+    if hosts > 1 || (hosts == 0 && !http10) { fail bad("a request needs one Host header") }
+    if r.body_len > MAX_REQUEST { fail Refusal { status: 413, message: "the body is too long: send fewer at a time" } }
+    .Whole { request: r, len: end }
+}
+
+/// Where the empty line that ends the head is over.
+priv fn find_end(bytes: [u8]) -> Option<u64> {
+    let i: u64 = 3
+    while i < bytes.len() && i <= MAX_HEAD {
+        if bytes[i] == '\n' && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' && bytes[i - 3] == '\r' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_digits(text: str) -> bool { text.len() > 0 && std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) }
+
+/// An answer, before it is written.
+pub struct Response {
+    pub status: u16
+    pub content_type: str
+    /// More header lines, each with its end.
+    pub headers: str = ""
+    pub body: str
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        411 => "Length Required"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        417 => "Expectation Failed"
+        422 => "Unprocessable Content"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => "Unknown"
+    }
+}
+
+/// Writes the answer to `out`. To a `HEAD` request it has everything but the body.
+pub fn push_response(mut out: std.bytes.Bytes, r: Response, keep: bool, head_only: bool) {
+    out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${r.body.len()}\r\n")
+    // What a ledger holds is not for caches, and not for guessing what type it has.
+    out.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
+    out.push_str(r.headers)
+    out.push_str(if keep { "\r\n" } else { "Connection: close\r\n\r\n" })
+    if !head_only { out.push_str(r.body) }
+}
+
+priv fn lower(text: str) -> str { std.text.ascii_lower_str(text) }

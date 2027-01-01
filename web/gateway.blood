@@ -1,0 +1,710 @@
+/// The gateway: one thread between browsers and programs that speak HTTP, and a ledger's server or
+/// cluster. It keeps nothing itself, so it can be stopped and started at any time, and there can be
+/// several.
+///
+/// It works in turns, like the server. In each it reads what came, and answers every request that is
+/// whole. Transfers of all requests that came in the meantime go to the ledger as one batch, so the
+/// more are waiting, the more each trip to the ledger does.
+///
+/// While the ledger works, the gateway waits for it. A question that can take long, such as a search
+/// without an index, is cut into parts, and the answer says where to go on.
+namespace ledger_web
+
+pub const DEFAULT_PORT: u16 = 7180
+
+pub struct Options {
+    pub listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(DEFAULT_PORT)
+    pub guard: Guard = Guard {}
+    pub max_clients: u64 = 256
+}
+
+/// How long the ledger may take for a request, which includes finding a new leader. Everybody waits that
+/// long with it, and sees only then that no server leads.
+priv const LEDGER_MS: u64 = 5_000
+/// With so many rounds in a row in which no server led, requests are refused at once. An election
+/// takes one or two.
+priv const LEADERLESS: u64 = 5
+/// How long a request may take to arrive, and its answer to be read.
+priv const SLOW: u64 = 30_000_000_000
+/// How long a connection may stay without a request.
+priv const IDLE: u64 = 90_000_000_000
+/// How long the client has to hang up after the last answer, so that it can still read it.
+priv const LINGER: u64 = 2_000_000_000
+priv const REST: u64 = 200_000_000
+/// How often to look for answers of the servers that are being watched.
+priv const WATCH_WAIT: u64 = 10_000_000
+/// How many parts of a search go into one answer. Each is up to 50,000 rows that are looked at.
+priv const PARTS: u64 = 8
+
+priv const LISTENER: u64 = 0
+priv const SIGNALS: u64 = 1
+priv const FIRST_CONN: u64 = 2
+
+priv linear struct Socket { fd: std.os.Fd }
+
+priv struct Conn {
+    /// Names the connection in poll events. Never used twice.
+    token: u64
+    inbox: std.bytes.Bytes
+    /// The request that is arriving, once its head is there and accepted, and the length of the head.
+    head: Option<Request>
+    head_len: u64
+    outbox: std.bytes.Bytes
+    sent: u64
+    /// When it last got something done: it began a request, or its last answer was all sent.
+    since: u64
+    reads: bool
+    writes: bool
+    /// It will send no more.
+    ended: bool
+    /// No more requests are taken. Once the outbox is empty, the client is told, and `lingers`.
+    leaving: bool
+    lingers: bool
+    gone: bool
+}
+
+/// A whole request that waits for its answer.
+priv struct Job {
+    token: u64
+    ask: Ask
+    keep: bool
+    head_only: bool
+}
+
+pub linear struct Gateway {
+    priv client: ledger_net.Client
+    priv watch: ledger_net.Watch
+    /// The ledger did not answer in time, so nobody else waits for it until a round of `watch` that
+    /// began later finds it well.
+    priv down_since: Option<u64>
+    priv guard: Guard
+    priv poll: std.sys.Poller
+    priv listener: std.os.Fd
+    priv sockets: Vec<Socket>
+    priv conns: Vec<Conn>
+    priv max_clients: u64
+    priv next_token: u64
+    priv ready: Vec<std.sys.PollEvent>
+    priv work_left: bool
+    priv stopping: bool
+}
+
+/// Starts to listen, for the ledger at `address`. Refuses to be reachable from other computers
+/// without a token.
+pub fn start(address: str, options: Options = .{}) -> Gateway
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } fails { ledger_net.Error, std.sys.IoError }
+{
+    let client = ledger_net.connect(address, LEDGER_MS)?
+    errdefer client.close()
+    let watch = ledger_net.watch_servers(address)?
+    errdefer watch.close()
+    let listener = std.sys.Net.listen(options.listen, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), token(LISTENER), std.sys.Interest.of(.Readable))?
+    // The first who asks how the servers are gets an answer.
+    while watch.rounds() == 0 { watch.turn(WATCH_WAIT)? }
+    Gateway {
+        client: move client
+        watch: move watch
+        down_since: .None
+        guard: Guard { token: options.guard.token.clone(), read_only: options.guard.read_only }
+        poll
+        listener: move listener
+        sockets: Vec.new_linear<Socket>()
+        conns: []
+        max_clients: options.max_clients
+        next_token: FIRST_CONN
+        ready: Vec.with_capacity(std.sys.POLL_BATCH)
+        work_left: false
+        stopping: false
+    }
+}
+
+/// Whether others than this computer can reach the address.
+pub fn is_exposed(address: std.sys.SocketAddr) -> bool {
+    let text = address.text()
+    !(text.starts_with("127.") || text.starts_with("[::1]"))
+}
+
+/// Serves until the process is told to stop (SIGINT or SIGTERM).
+pub fn serve(address: str, options: Options = .{})
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Stdio } fails { ledger_net.Error, std.sys.IoError }
+{
+    let g = start(address, options)?
+    defer g.stop()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut g.poll, fd, token(SIGNALS), std.sys.Interest.of(.Readable))?
+    }
+    let here = options.listen.with_port(g.port()?)
+    let limits = if options.guard.read_only { ", for reading only" } else { "" }
+    std.sys.Stdio.eprintln("the dashboard and the web API are at http://${here.text()}/$limits")
+    if g.watch.leaderless() > 0 { std.sys.Stdio.eprintln("the ledger at $address does not answer yet") }
+    while !g.stopping { g.turn(REST)? }
+    std.sys.Stdio.eprintln("stopping")
+    // Everything that was whole has its answer. Give the clients a moment to read it.
+    let end = std.sys.Clock.now() + LINGER
+    while g.conns.any({ conn => conn.outbox.len() > 0 }) && std.sys.Clock.now() < end { g.turn(WATCH_WAIT)? }
+}
+
+pub fn Gateway.stop(move g: Gateway) needs { std.sys.Net, std.sys.Poll } {
+    let Gateway { client, watch, poll, listener, sockets, .. } = move g
+    client.close()
+    watch.close()
+    Vec.drain_with<Socket>(move sockets, |move socket: Socket| {
+        let Socket { fd } = move socket
+        std.sys.Net.close_quiet(move fd)
+    })
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// The port it listens on, for when `Options.listen` left it to the system.
+pub fn Gateway.port(g: Gateway) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(g.listener)? }
+
+/// Waits up to `wait_ns` for clients and does all there is to do.
+pub fn Gateway.turn(mut g: Gateway, wait_ns: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let pause = if g.work_left { 0 } else if g.watch.is_asking() { std.num.min(wait_ns, WATCH_WAIT) } else { wait_ns }
+    let _ = std.sys.Poll.wait(mut g.poll, mut g.ready, .Some(pause))?
+    g.work_left = false
+    g.watch.turn()?
+    let now = std.sys.Clock.now()
+    let accepting = false
+    for n in 0..g.ready.len() {
+        let event = g.ready[n]
+        match event.token.raw {
+            LISTENER => accepting = true
+            SIGNALS => g.stopping = true
+            _ => if g.conns.find_index({ conn => conn.token == event.token.raw }) is .Some(i) {
+                if event.writable { send(mut g.conns[i], g.sockets.view_linear()[i].fd, now) }
+                if event.readable || event.hangup || event.error { receive(mut g.conns[i], g.sockets.view_linear()[i].fd, now) }
+            }
+        }
+    }
+    let jobs: Vec<Job> = []
+    for conn in mut g.conns { if next_job(mut conn, g.guard, now) is .Some(job) { jobs.push(job) } }
+    answer_all(mut g, jobs)
+    let after = std.sys.Clock.now()
+    for i in 0..g.conns.len() {
+        send(mut g.conns[i], g.sockets.view_linear()[i].fd, after)
+        part_with(mut g.conns[i], g.sockets.view_linear()[i].fd, after)
+        // The next request may be here already.
+        if g.conns[i].inbox.len() > 0 && g.conns[i].outbox.is_empty() && g.conns[i].head is .None && !g.conns[i].leaving && jobs.any({ job => job.token == g.conns[i].token }) { g.work_left = true }
+        watch(mut g.poll, mut g.conns[i], g.sockets.view_linear()[i].fd)?
+    }
+    hang_up(mut g)
+    if accepting && !g.stopping { accept(mut g, after)? }
+}
+
+// --- Sockets ---
+
+priv fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
+
+priv fn accept(mut g: Gateway, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    loop () {
+        let fd = std.sys.Net.accept_nonblocking(g.listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { kind, .. } => {
+                // Most likely there are no descriptors left. Those who are here go on.
+                std.sys.Stdio.eprintln("cannot accept a client: $kind")
+                std.sys.Clock.sleep(std.time.millis(10))
+                return
+            }
+        }
+        if g.conns.len() >= g.max_clients { make_way(mut g) }
+        if g.conns.len() >= g.max_clients {
+            let out = std.bytes.Bytes.new()
+            push_response(mut out, refusal(Refusal { status: 503, message: "too many connections" }), false, false)
+            let _ = try std.sys.Net.send_from(fd, out, 0)
+            std.sys.Net.close_quiet(move fd)
+            continue()
+        }
+        let conn = Conn {
+            token: g.next_token
+            inbox: std.bytes.Bytes.new()
+            head: .None
+            head_len: 0
+            outbox: std.bytes.Bytes.new()
+            sent: 0
+            since: now
+            reads: true
+            writes: false
+            ended: false
+            leaving: false
+            lingers: false
+            gone: false
+        }
+        g.next_token += 1
+        std.sys.Poll.register_fd(mut g.poll, fd.borrow(), token(conn.token), std.sys.Interest.of(.Readable)) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+        g.sockets.push_linear(Socket { fd: move fd })
+        g.conns.push(conn)
+        continue()
+    }
+}
+
+/// Hangs up on the connection that has been without a request for longest, if there is one.
+priv fn make_way(mut g: Gateway) needs { std.sys.Net, std.sys.Poll } {
+    let idle = g.conns.len()
+    for i in 0..g.conns.len() {
+        let conn = g.conns[i].inbox.is_empty() && g.conns[i].outbox.is_empty()
+        if conn && (idle == g.conns.len() || g.conns[i].since < g.conns[idle].since) { idle = i }
+    }
+    if idle < g.conns.len() {
+        g.conns[idle].gone = true
+        hang_up(mut g)
+    }
+}
+
+priv fn hang_up(mut g: Gateway) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < g.conns.len() {
+        if !g.conns[i].gone {
+            i += 1
+            continue
+        }
+        let _ = g.conns.swap_remove(i) catch { std.NotFound {} => return }
+        let Socket { fd } = g.sockets.swap_remove(i) catch { std.NotFound {} => return }
+        std.sys.Poll.deregister_fd(mut g.poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// How much of the client's next request there is room for.
+priv fn room(conn: Conn) -> u64 {
+    let most = if conn.head is .Some(head) { conn.head_len + head.body_len } else { MAX_HEAD + 4 }
+    most.saturating_sub(conn.inbox.len())
+}
+
+priv fn receive(mut conn: Conn, fd: std.os.Fd, now: u64) needs { std.sys.Net } {
+    loop () {
+        if conn.leaving { conn.inbox.clear() }
+        let space = room(conn)
+        if conn.ended || conn.gone || space == 0 { return }
+        let before = conn.inbox.len()
+        let got = std.sys.Net.recv_upto(fd, mut conn.inbox, std.num.min<u64>(space, 256 * 1024)) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                conn.gone = true
+                return
+            }
+        }
+        if got == 0 { conn.ended = true }
+        if before == 0 && !conn.leaving { conn.since = now }
+        // One who never stops sending after the last answer must not keep everybody waiting.
+        if conn.leaving { return }
+        continue()
+    }
+}
+
+priv fn send(mut conn: Conn, fd: std.os.Fd, now: u64) needs { std.sys.Net } {
+    if conn.outbox.is_empty() { return }
+    while !conn.gone && conn.sent < conn.outbox.len() {
+        conn.sent += std.sys.Net.send_from(fd, conn.outbox, conn.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                conn.gone = true
+                return
+            }
+        }
+    }
+    // Lets go of the room that a large answer took.
+    conn.outbox = std.bytes.Bytes.new()
+    conn.sent = 0
+    conn.since = now
+}
+
+/// Ends the connection when it is time to. A client whose request was refused halfway may still be
+/// sending it. Hanging up on it right away would make its computer forget the answer, unread.
+priv fn part_with(mut conn: Conn, fd: std.os.Fd, now: u64) needs { std.sys.Net } {
+    let quiet = now.saturating_sub(conn.since)
+    if conn.leaving && conn.outbox.is_empty() {
+        if !conn.lingers {
+            std.sys.Net.shutdown_write(fd) catch { std.sys.IoError { .. } => conn.gone = true }
+            conn.lingers = true
+        }
+        if conn.ended || quiet >= LINGER { conn.gone = true }
+        return
+    }
+    if !conn.outbox.is_empty() {
+        if quiet >= SLOW { conn.gone = true }
+    } else if conn.ended {
+        conn.gone = true
+    } else if quiet >= IDLE {
+        conn.gone = true
+    } else if (conn.inbox.len() > 0 || conn.head is .Some(_)) && quiet >= SLOW {
+        refuse(mut conn, Refusal { status: 408, message: "the request took too long to arrive" }, false)
+    }
+}
+
+priv fn watch(mut poll: std.sys.Poller, mut conn: Conn, fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if conn.gone { return }
+    let writes = conn.outbox.len() > 0
+    let reads = !conn.ended && (conn.leaving || (!writes && room(conn) > 0))
+    if reads == conn.reads && writes == conn.writes { return }
+    let interest = std.sys.Interest.empty()
+    if reads { interest = interest.with(.Readable) }
+    if writes { interest = interest.with(.Writable) }
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), token(conn.token), interest)?
+    conn.reads = reads
+    conn.writes = writes
+}
+
+// --- Requests ---
+
+priv const JSON: str = "application/json"
+
+priv fn refusal(r: Refusal) -> Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", r.message)
+    w.end_object()
+    let headers = match r.status {
+        401 => "WWW-Authenticate: Bearer\r\n"
+        405 => "Allow: GET, HEAD, POST\r\n"
+        503 => "Retry-After: 1\r\n"
+        _ => ""
+    }
+    Response { status: r.status, content_type: JSON, headers, body: w.finish() }
+}
+
+/// Answers with a refusal and takes no more from the client, because where its next request begins
+/// is not known, or not worth the wait.
+priv fn refuse(mut conn: Conn, r: Refusal, head_only: bool) {
+    push_response(mut conn.outbox, refusal(r), false, head_only)
+    conn.leaving = true
+    conn.head = .None
+    conn.inbox.clear()
+}
+
+/// Takes the client's next request, if it is whole and makes sense.
+priv fn next_job(mut conn: Conn, guard: Guard, now: u64) -> Option<Job> {
+    if conn.leaving || conn.gone || conn.outbox.len() > 0 || conn.inbox.is_empty() { return .None }
+    if conn.head is .None {
+        // Some send an empty line after a body.
+        while conn.inbox.len() >= 2 && conn.inbox.view_of()[0] == '\r' && conn.inbox.view_of()[1] == '\n' { conn.inbox.consume(2) }
+        try {
+            match read_head(conn.inbox.view_of())? {
+                .Partial => return .None
+                .Whole { request, len } => {
+                    check(request, guard)?
+                    if request.expects_continue && request.body_len > 0 && conn.inbox.len() == len { conn.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+                    conn.head_len = len
+                    conn.head = .Some(request)
+                    conn.since = now
+                }
+            }
+        } catch {
+            Refusal { status, message } => {
+                refuse(mut conn, Refusal { status, message }, conn.inbox.view_of().starts_with("HEAD "))
+                return .None
+            }
+        }
+    }
+    let .Some(request) = conn.head.clone() else { return .None }
+    let end = conn.head_len + request.body_len
+    if conn.inbox.len() < end { return .None }
+    let head_only = request.method == "HEAD"
+    let result: Result<Ask, Refusal> = try understand(request, conn.inbox.view_range(conn.head_len, end))
+    conn.inbox.consume(end)
+    if conn.inbox.is_empty() { conn.inbox = std.bytes.Bytes.new() }
+    conn.head = .None
+    match move result {
+        .Ok(ask) => .Some(Job { token: conn.token, ask, keep: request.keep, head_only })
+        .Err(r) => {
+            push_response(mut conn.outbox, refusal(r), request.keep, head_only)
+            if !request.keep { conn.leaving = true }
+            .None
+        }
+    }
+}
+
+priv fn reply(mut g: Gateway, job: Job, r: Response) {
+    let .Some(i) = g.conns.find_index({ conn => conn.token == job.token }) else { return }
+    push_response(mut g.conns[i].outbox, r, job.keep, job.head_only)
+    if !job.keep { g.conns[i].leaving = true }
+}
+
+/// Answers the requests. What creates something comes first, all together.
+priv fn answer_all(mut g: Gateway, jobs: Vec<Job>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    create_all(mut g, jobs, true)
+    create_all(mut g, jobs, false)
+    for job in jobs {
+        let response = match job.ask {
+            .CreateAccounts { .. } | .CreateTransfers { .. } => continue
+            .File { file } => file_response(file)
+            .Status => status_response(g.watch)
+            _ => if is_down(mut g) { refusal(no_ledger()) } else {
+                try { look_up(mut g, job.ask)? } catch {
+                    Refusal { status, message } => refusal(Refusal { status, message })
+                    e => refusal(trouble(mut g, e, false))
+                }
+            }
+        }
+        reply(mut g, job, response)
+    }
+}
+
+/// Whether there is no point in asking the ledger now.
+priv fn is_down(mut g: Gateway) -> bool {
+    if g.watch.leaderless() >= LEADERLESS { return true }
+    let .Some(rounds) = g.down_since else { return false }
+    // The round that was under way then may have begun before.
+    if g.watch.rounds() > rounds + 1 && g.watch.leaderless() == 0 { g.down_since = .None }
+    g.down_since is .Some(_)
+}
+
+priv fn no_ledger() -> Refusal { Refusal { status: 503, message: "the ledger does not answer. Nothing was done" } }
+
+/// What to tell the client when the ledger failed.
+priv fn trouble(mut g: Gateway, e: ledger_net.Error, creates: bool) -> Refusal {
+    match e {
+        .NoAnswer => {
+            g.down_since = .Some(g.watch.rounds())
+            Refusal { status: 503, message: if creates { "the ledger did not answer in time, so it is not known whether this was done. Send it again, with the same ids: what was done is not done twice" } else { "the ledger did not answer in time" } }
+        }
+        .Refused { status: .Full } => Refusal { status: 503, message: "the ledger is full. Nothing was created" }
+        .Refused { status: .DiskFailed } => Refusal { status: 503, message: if creates { "the ledger's disk failed, most likely because it is full. Nothing was created" } else { "the ledger's disk failed" } }
+        .Refused { status: .TooManyClients } => Refusal { status: 503, message: "the ledger has too many clients. Nothing was done" }
+        .Refused { status: .Damaged } => Refusal { status: 500, message: "the ledger's data for this is damaged on disk" }
+        _ => Refusal { status: 502, message: "the ledger did not understand, or its answer makes no sense: is it of another version?" }
+    }
+}
+
+// --- Creating ---
+
+/// One request's part of a batch.
+@derive(Copy)
+priv struct Part { job: u64, count: u64 }
+
+/// Sends everything that requests want to create to the ledger, in as few batches as will do.
+priv fn create_all(mut g: Gateway, jobs: Vec<Job>, accounts: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let batch = Batch { accounts: [], transfers: [], parts: [] }
+    let (imported, open): (bool, bool) = (false, false)
+    for j in 0..jobs.len() {
+        // The count, whether it is imported, and whether its last chain is open.
+        let (count, imports, ends_open): (u64, bool, bool) = match jobs[j].ask {
+            .CreateAccounts { accounts: list } if accounts => if list.len() == 0 { (0, false, false) } else { (list.len(), list[0].flags.imported, list[list.len() - 1].flags.linked) }
+            .CreateTransfers { transfers: list } if !accounts => if list.len() == 0 { (0, false, false) } else { (list.len(), list[0].flags.imported, list[list.len() - 1].flags.linked) }
+            _ => continue
+        }
+        let size = batch.accounts.len() + batch.transfers.len()
+        // Imported events and others don't share a batch, and a chain that was left open must not go
+        // on in the events of someone else.
+        if size > 0 && (open || imports != imported || size + count > ledger.MAX_BATCH) { create(mut g, jobs, mut batch, accounts) }
+        match jobs[j].ask {
+            .CreateAccounts { accounts: list } => for a in list { batch.accounts.push(a) }
+            .CreateTransfers { transfers: list } => for t in list { batch.transfers.push(t) }
+            _ => {}
+        }
+        batch.parts.push(Part { job: j, count })
+        imported = imports
+        open = ends_open
+    }
+    create(mut g, jobs, mut batch, accounts)
+}
+
+priv struct Batch {
+    accounts: Vec<ledger.Account>
+    transfers: Vec<ledger.Transfer>
+    parts: Vec<Part>
+}
+
+/// What became of an event, in words.
+priv struct Outcome { id: uint.U128, status: str, there: bool, timestamp: u64 }
+
+/// Creates the batch, answers everyone who sent some of it, and empties it.
+priv fn create(mut g: Gateway, jobs: Vec<Job>, mut batch: Batch, accounts: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let parts = std.mem.take(mut batch.parts)
+    if parts.len() == 0 { return }
+    let all_accounts = std.mem.take(mut batch.accounts)
+    let all_transfers = std.mem.take(mut batch.transfers)
+    let outcomes: Vec<Outcome> = []
+    let failed: Option<Refusal> = .None
+    if is_down(mut g) { failed = .Some(no_ledger()) } else {
+        try {
+            if accounts {
+                let results = g.client.create_accounts(all_accounts)?
+                for i in 0..results.len() { outcomes.push(Outcome { id: all_accounts[i].id, status: short("${results[i].status}"), there: results[i].status == .Created || results[i].status == .Exists, timestamp: results[i].timestamp }) }
+            } else {
+                let results = g.client.create_transfers(all_transfers)?
+                for i in 0..results.len() { outcomes.push(Outcome { id: all_transfers[i].id, status: short("${results[i].status}"), there: results[i].status == .Created || results[i].status == .Exists, timestamp: results[i].timestamp }) }
+            }
+        } catch {
+            e => failed = .Some(trouble(mut g, e, true))
+        }
+    }
+    let at: u64 = 0
+    for part in parts {
+        if failed is .Some(r) {
+            reply(mut g, jobs[part.job], refusal(r))
+            continue
+        }
+        reply(mut g, jobs[part.job], results_response(outcomes, at, part.count))
+        at += part.count
+    }
+}
+
+/// 200 only when everything is there now. A program that looks no further than that must not take a
+/// payment for made that was refused.
+priv fn results_response(outcomes: Vec<Outcome>, first: u64, count: u64) -> Response {
+    let all = true
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("results")
+    w.begin_array()
+    for i in first..first + count {
+        if !outcomes[i].there { all = false }
+        w.begin_object()
+        put_big(mut w, "id", outcomes[i].id)
+        w.field_str("status", outcomes[i].status)
+        put_64(mut w, "timestamp", outcomes[i].timestamp)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    Response { status: if all { 200 } else { 422 }, content_type: JSON, body: w.finish() }
+}
+
+// --- Looking up ---
+
+priv fn no_account(id: uint.U128) -> Refusal { Refusal { status: 404, message: "there is no account $id" } }
+
+priv fn look_up(mut g: Gateway, ask: Ask) -> Response needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Refusal, ledger_net.Error } {
+    let w = std.json.Writer.new()
+    match ask {
+        .Account { id } => put_account(mut w, g.client.account(id)? ?? fail no_account(id))
+        .Transfer { id } => {
+            let t = g.client.transfer(id)? ?? fail Refusal { status: 404, message: "there is no transfer $id" }
+            put_transfer(mut w, t, if t.flags.pending { g.client.pending_status(id)? } else { .None })
+        }
+        .AccountTransfers { id, limit, before } => {
+            let found = g.client.account_transfers(id, limit, before)?
+            if found.len() == 0 && g.client.account(id)? is .None { fail no_account(id) }
+            let next: Option<str> = if found.len() == limit { .Some("/v1/accounts/$id/transfers?limit=$limit&before=${found[found.len() - 1].timestamp}") } else { .None }
+            put_transfers(mut g, mut w, found, next)?
+        }
+        .AccountBalances { id, filter } => {
+            let found = g.client.account_balances(id, filter)?
+            if found.len() == 0 && g.client.account(id)? is .None { fail no_account(id) }
+            let next: Option<str> = if found.len() == filter.limit { .Some(times_link("/v1/accounts/$id/balances", filter, after_row(filter.reversed, found[found.len() - 1].timestamp))) } else { .None }
+            begin_list(mut w, "balances")
+            for b in found { put_balance(mut w, b) }
+            end_list(mut w, next)
+        }
+        .QueryAccounts { filter } => {
+            let some = g.client.some_accounts(filter, PARTS)?
+            let next = if some.found.len() == filter.limit { after_row(filter.reversed, some.found[some.found.len() - 1].timestamp) } else { some.next }
+            begin_list(mut w, "accounts")
+            for a in some.found { put_account(mut w, a) }
+            end_list(mut w, if next == 0 { .None } else { .Some(query_link("accounts", filter, next)) })
+        }
+        .QueryTransfers { filter } => {
+            let some = g.client.some_transfers(filter, PARTS)?
+            let next = if some.found.len() == filter.limit { after_row(filter.reversed, some.found[some.found.len() - 1].timestamp) } else { some.next }
+            put_transfers(mut g, mut w, some.found, if next == 0 { .None } else { .Some(query_link("transfers", filter, next)) })?
+        }
+        .Changes { after, limit } => {
+            let found = g.client.changes(after, limit)?
+            begin_list(mut w, "changes")
+            for c in found { put_change(mut w, c) }
+            // There is always a next one to wait for.
+            let last = if found.len() == 0 { after } else { found[found.len() - 1].timestamp }
+            end_list(mut w, .Some("/v1/changes?limit=$limit&after=$last"))
+        }
+        _ => {}
+    }
+    Response { status: 200, content_type: JSON, body: w.finish() }
+}
+
+priv fn begin_list(mut w: std.json.Writer, name: str) {
+    w.begin_object()
+    w.key(name)
+    w.begin_array()
+}
+
+priv fn end_list(mut w: std.json.Writer, next: Option<str>) {
+    w.end_array()
+    match next {
+        .Some(link) => w.field_str("next", link)
+        .None => w.field_null("next")
+    }
+    w.end_object()
+}
+
+/// The transfers, and what became of those that were pending.
+priv fn put_transfers(mut g: Gateway, mut w: std.json.Writer, found: Vec<ledger.Transfer>, next: Option<str>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ledger_net.Error } {
+    let pending: Vec<uint.U128> = []
+    for t in found { if t.flags.pending { pending.push(t.id) } }
+    let statuses: Vec<Option<ledger.PendingStatus>> = if pending.len() > 0 { g.client.pending_statuses(pending)? } else { [] }
+    begin_list(mut w, "transfers")
+    let at: u64 = 0
+    for t in found {
+        if t.flags.pending {
+            put_transfer(mut w, t, statuses[at])
+            at += 1
+        } else { put_transfer(mut w, t, .None) }
+    }
+    end_list(mut w, next)
+}
+
+// --- The servers ---
+
+/// How the servers are. 503 when none of them leads, so that it works as a health check.
+priv fn status_response(watch: ledger_net.Watch) -> Response {
+    let ok = watch.leaderless() == 0
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", ok)
+    w.key("servers")
+    w.begin_array()
+    for seen in watch.seen() {
+        w.begin_object()
+        if seen.server is .Some(server) { w.field_u64("server", server) } else { w.field_null("server") }
+        w.field_str("address", seen.address)
+        w.field_bool("answers", seen.stats is .Some(_))
+        if seen.stats is .Some(s) {
+            w.field_str("role", role_text(s))
+            if s.leader != ledger_net.NOBODY { w.field_u64("leader", s.leader) } else { w.field_null("leader") }
+            for field in [
+                ("term", s.term), ("log", s.log), ("lag", s.lag), ("accounts", s.accounts), ("transfers", s.transfers), ("clients", s.clients), ("requests", s.requests), ("refused", s.refused),
+                ("batches", s.batches), ("events", s.events), ("uptime_ms", s.uptime_ns / 1_000_000), ("busy_ms", s.busy_ns / 1_000_000),
+            ] { w.field_u64(field.0, field.1) }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    Response { status: if ok { 200 } else { 503 }, content_type: JSON, body: w.finish() }
+}
+
+priv fn role_text(s: ledger_net.Stats) -> str {
+    match s.role {
+        .Leader => "leader"
+        .Candidate => "candidate"
+        .Follower => if s.removed { "removed" } else if s.joining { "joining" } else if s.healing { "healing" } else { "follower" }
+    }
+}
+
+// --- The dashboard ---
+
+/// The page may run its own script and talk to its own server, and nothing else. What someone wrote
+/// into a ledger can't change that.
+priv const PAGE_RULES: str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+
+priv fn file_response(file: File) -> Response {
+    let kind = match file {
+        .Page => "text/html; charset=utf-8"
+        .Script => "text/javascript; charset=utf-8"
+        .Style => "text/css; charset=utf-8"
+    }
+    Response { status: 200, content_type: kind, headers: PAGE_RULES, body: file_text(file) }
+}

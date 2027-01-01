@@ -94,6 +94,13 @@ pub enum Command {
         @cli.Command(help: "Milliseconds without a leader before the cluster elects another; the same on every server", default: "1000") election_timeout: u64
         @cli.Command(help: "MiB of old log to keep for servers of the cluster that fell behind", default: "1024") keep_log: u64
     }
+    /// Show a server's ledger in the browser, and offer it to programs over HTTP and JSON
+    Web {
+        @cli.Command(positional: true, value_name: "ADDRESS") address: str
+        @cli.Command(help: "Address to listen on. Others than this computer can only be let in with --token-file", default: "127.0.0.1:7180") listen: str
+        @cli.Command(help: "A file with a secret of 16 characters or more that every request must bring") token_file: Option<str>
+        @cli.Command(help: "Let nobody create accounts or transfers") read_only: bool
+    }
     /// Make a ledger one of the servers of a cluster, before its first start as one
     Format {
         @cli.Command(positional: true, value_name: "DIRECTORY") path: str
@@ -292,6 +299,15 @@ pub fn run(command: Command)
             if damage is .Some(where) { std.sys.Stdio.eprintln("the ledger is damaged: $where. Starts over, and gets what is missing from the other servers") }
             ledger_net.serve(move db, options)?
         }
+        .Web { address, listen, token_file, read_only } => {
+            if !is_address(address) { fail Failure { message: "give the address of a server, such as 127.0.0.1:7171. To show a directory, start a server on it first: tiger-blood serve $address" } }
+            let options = ledger_web.Options { listen: ledger_net.parse_address(listen)?, guard: ledger_web.Guard { token: read_token(token_file)?, read_only } }
+            if ledger_web.is_exposed(options.listen) {
+                if options.guard.token is .None { fail Failure { message: "others could reach $listen and move money. Make a secret with: openssl rand -hex 32 > web.token, and add --token-file web.token" } }
+                std.sys.Stdio.eprintln("others can reach $listen, and nothing is encrypted on the way: put a proxy with HTTPS in front")
+            }
+            ledger_web.serve(address, options)?
+        }
         .Format { path, replica, replicas, cluster_id } => {
             if replicas < 2 || replica >= replicas { fail Failure { message: "--replicas must be 2 or more, and --replica less than it: 0 to ${replicas.saturating_sub(1)}" } }
             if std.sys.Fs.exists(path)? && ledger_net.load_membership(path)? is .Some(m) {
@@ -387,6 +403,17 @@ pub fn run(command: Command)
     }
 }
 
+priv fn read_token(file: Option<str>) -> Option<str> needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let .Some(path) = file else { return .None }
+    let token = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail Failure { message: "$path is not a text file" }
+        std.sys.IoError { path: where, kind } => fail std.sys.IoError { path: where, kind }
+    }
+    let token = token.trim().clone()
+    if token.len() < 16 || !std.bytes.of_str(token).all({ b => b > ' ' && b < 127 }) { fail Failure { message: "$path must have one line of 16 characters or more, without spaces. Make one with: openssl rand -hex 32 > $path" } }
+    .Some(token)
+}
+
 priv fn create_transfer(path: str, t: ledger.Transfer)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns }
     fails { Failure, ledger.Error, ledger_net.Error, std.sys.IoError }
@@ -411,15 +438,8 @@ priv fn parse_number(name: str, text: str) -> uint.U128 fails { Failure } {
     uint.U128.parse_dec(text) catch { _ => fail Failure { message: "$name must be a whole number, not '$text'" } }
 }
 
-/// Nanoseconds since 1970. A day stands for its first one, or with `end` for its last.
 priv fn parse_time(name: str, text: str, end: bool) -> u64 fails { Failure } {
-    if text.len() > 0 && std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) {
-        return std.num.min(parse_number(name, text)?.low_u64(), std.i64.MAX.to_u64())
-    }
-    let is_day = text.len() == 10
-    let time = std.time.parse_rfc3339(if is_day { "${text}T00:00:00Z" } else { text.clone() }) catch { _ => fail Failure { message: "$name must be a day such as 2027-01-31, a time such as 2027-01-31T12:00:00Z, or nanoseconds since 1970, not '$text'" } }
-    let first = std.num.max<i64>(time.ns, 1).to_u64()
-    if is_day && end { first + 86_400_000_000_000 - 1 } else { first }
+    ledger.parse_time(text, end) ?? fail Failure { message: "$name must be a day such as 2027-01-31, a time such as 2027-01-31T12:00:00Z, or nanoseconds since 1970, not '$text'" }
 }
 
 priv fn time_text(timestamp: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: timestamp.to_i64() }) }

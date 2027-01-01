@@ -1,0 +1,87 @@
+/// Reading requests and writing answers.
+namespace ledger_web
+
+priv fn head_of(text: str) -> Head fails { Refusal } { read_head(std.bytes.of_str(text))? }
+
+/// The status with which `text` is refused, or 0 when it is not.
+priv fn refused_with(text: str) -> u16 {
+    match try head_of(text) {
+        .Ok(_) => 0
+        .Err(r) => r.status
+    }
+}
+
+priv const POST: str = "POST /v1/transfers?a=1&b=2 HTTP/1.1\r\nHOST: localhost:7180\r\nContent-Type: application/json\r\nauthorization:Bearer  secret \r\nContent-Length: 12\r\n\r\n"
+
+test "a request is known once all of its head is there, however it is cut" {
+    let text = "${POST}hello, world"
+    for n in 0..POST.len() { assert read_head(std.bytes.of_str(text)[0..n])? is .Partial }
+    for n in POST.len()..text.len() + 1 {
+        let .Whole { request: r, len } = read_head(std.bytes.of_str(text)[0..n])? else { fail bad("not read at $n") }
+        assert len == POST.len()
+        assert r.method == "POST" && r.path == "/v1/transfers" && r.query == "a=1&b=2"
+        assert r.host == "localhost:7180" && r.content_type == "application/json" && r.authorization == "Bearer  secret"
+        assert r.body_len == 12 && r.keep && !r.forwarded && !r.expects_continue && r.origin == ""
+    }
+}
+
+test "a connection stays open unless the client wants otherwise" {
+    for one in [
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", true), ("GET / HTTP/1.1\r\nHost: a\r\nConnection: Close\r\n\r\n", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: x, close\r\n\r\n", false), ("GET / HTTP/1.0\r\n\r\n", false), ("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", true),
+    ] {
+        let .Whole { request, .. } = head_of(one.0)? else { fail bad("not read: ${one.0}") }
+        assert request.keep == one.1
+    }
+}
+
+test "what two programs could read in two ways is refused" {
+    let cases: Vec<(str, u16)> = [
+        // Two lengths, or one that is not a number, decide where the next request begins.
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 400), ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1, 1\r\n\r\n", 400),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\n", 400), ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n", 400),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n", 400), ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999\r\n\r\n", 400),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n", 411),
+        // Headers that hide another.
+        ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length : 1\r\n\r\n", 400), ("GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n Content-Length: 1\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nX: 1\nContent-Length: 1\r\n\r\n", 400), ("GET / HTTP/1.1\r\nHost: a\r\nX: 1\rContent-Length: 1\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nX: \x00\r\n\r\n", 400), ("GET / HTTP/1.1\r\nHost: a\r\nnothing\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\n\r\n", 400), ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400),
+        ("GET  / HTTP/1.1\r\nHost: a\r\n\r\n", 400), ("GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n", 400), ("GET /\r\nHost: a\r\n\r\n", 400), ("\r\n\r\n", 400),
+        ("GET / HTTP/2.0\r\nHost: a\r\n\r\n", 505), ("GET / HTTP/1.1\r\nHost: a\r\nExpect: tea\r\n\r\n", 417),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: ${MAX_REQUEST}\r\n\r\n", 0), ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: ${MAX_REQUEST + 1}\r\n\r\n", 413),
+    ]
+    for one in cases { assert "${one.0}: ${refused_with(one.0)}" == "${one.0}: ${one.1}" }
+}
+
+test "a head has an end" {
+    let long = "GET / HTTP/1.1\r\nHost: a\r\nX: "
+    while long.len() < MAX_HEAD - 4 { long.push("x") }
+    assert refused_with("$long\r\n\r\n") == 0
+    assert refused_with("${long}x\r\n\r\n") == 431
+    assert refused_with("${long}xxxxxxxx") == 431
+}
+
+test "no bytes at all can stop the reader" (seed: u64, mut random: std.Tape) {
+    for _ in 0..200 {
+        let bytes = std.bytes.of_str(POST).clone()
+        for _ in 0..random.pick(6) + 1 { bytes[random.pick(bytes.len())] = random.pick(256).to_u8() }
+        let taken = match try read_head(bytes) {
+            .Ok(.Whole { len, .. }) => len
+            _ => 0
+        }
+        assert taken <= bytes.len()
+    }
+}
+
+test "an answer says how long it is, and HEAD gets all but the body" {
+    let r = Response { status: 200, content_type: "text/plain", body: "hé" }
+    let out = std.bytes.Bytes.new()
+    push_response(mut out, r, true, false)
+    let whole = std.text.from_utf8_lossy(out.view_of())
+    assert whole.starts_with("HTTP/1.1 200 OK\r\n") && whole.contains("\r\nContent-Length: 3\r\n") && whole.ends_with("\r\n\r\nhé") && !whole.contains("Connection")
+    let out = std.bytes.Bytes.new()
+    push_response(mut out, r, false, true)
+    let head = std.text.from_utf8_lossy(out.view_of())
+    assert head.contains("\r\nContent-Length: 3\r\n") && head.ends_with("\r\nConnection: close\r\n\r\n")
+}

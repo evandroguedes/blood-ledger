@@ -123,6 +123,25 @@ nobody has to configure anything.
 
 A client that sends more than it reads is not read from until it catches up, so it can't fill the server's memory.
 
+## The web API
+
+`tiger-blood web` is a program between HTTP and a server or cluster ([web/](../web)). It is a client like any other, so
+nothing in the ledger had to change for it, and a mistake in it can't harm the files.
+
+It has one thread and works in turns, like the server. In each turn it reads what has arrived, puts the transfers of all
+requests that are complete into one batch, and answers them all. Transfers that one request left
+[linked](reference.md#linked-events) without an end don't share a batch with what comes after, so no request can change
+what another one does.
+
+- **Reading HTTP** ([http.blood](../web/http.blood)) is strict: what two programs could understand in two ways is refused,
+  because that is how requests are smuggled past a proxy.
+- **Who may ask** ([api.blood](../web/api.blood)) is decided before the body is read.
+- **Watching the servers** ([watch.blood](../net/watch.blood)) goes on beside everything else, once a second, without
+  waiting for any of them. When no server has led for a few rounds, requests are refused at once.
+- **The dashboard** ([page.blood](../web/page.blood)) is one page, one script and one style sheet, all part of the
+  program. It uses the same addresses as everybody else, and puts what comes from the ledger into the page as text, never
+  as HTML.
+
 ## The cluster
 
 Several servers keep the same ledger by agreeing on one log. The rules of a batch depend on nothing but the ledger and
@@ -211,7 +230,8 @@ of Raft's authors, with one server at a time:
 
 ## Tests
 
-`blood test` runs everything here except the last four, in less than a minute.
+`blood test` runs everything here in less than a minute, except what needs real servers, the documentation and the nonstop
+run.
 
 - **The rules**, one by one ([rules_tests.blood](../ledger/rules_tests.blood),
   [features_tests.blood](../ledger/features_tests.blood)).
@@ -247,6 +267,11 @@ of Raft's authors, with one server at a time:
   ([cluster.test.js](../clients/node/cluster.test.js)). The tests of the [Python](../clients/python/tests) and
   [Go](../clients/go) clients do so too, freeze leaders instead of killing them, and play servers that send damaged
   answers or none.
+- **The web API** reads requests that are cut, mixed up or broken on purpose, and turns away every kind of web page and
+  proxy that should not get in ([http_tests.blood](../web/http_tests.blood), [api_tests.blood](../web/api_tests.blood)). In
+  front of real servers, payments must arrive exactly once while the leader is killed
+  ([web.test.js](../clients/node/web.test.js)). The dashboard has no automatic tests: it was checked by hand in a
+  browser.
 - **The version before:** a ledger that it made opens, with everything in it
   ([client.test.js](../clients/node/client.test.js)).
 - **The documentation:** every example in [the recipes](recipes.md) and on the pages of the clients runs
