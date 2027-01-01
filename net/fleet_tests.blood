@@ -41,6 +41,11 @@ priv linear struct Fleet {
     events: u64
     max_clients: u64
     dice: Dice
+    /// Whether some connections are cut, and when one last was. The simulated network then
+    /// forgets what was under way and goes on behind it, which TCP never does: a server must cope,
+    /// but a client cannot count on getting its answers in order.
+    cut: bool
+    cut_at: u64
     // To know that the test tests something.
     sent_away: u64
     lost: u64
@@ -69,6 +74,8 @@ priv fn fleet_new(seed: u64, keep_mib: u64, events: u64, max_clients: u64 = 64) 
         // Connections that end while the network is down stay open at the server, for a minute.
         max_clients
         dice: Dice { state: std.hash.mix64(seed) | 1 }
+        cut: false
+        cut_at: 0
         sent_away: 0
         lost: 0
         read: 0
@@ -149,6 +156,7 @@ priv fn Fleet.step(mut f: Fleet, busy: bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sim.ClockCtrl, std.sim.NetCtrl, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError, std.NotFound }
 {
     f.now += 1
+    if f.cut { f.cut_at = f.now }
     Machines.pass(MS)
     std.sim.Env.advance_ns(MS)
     for id in 0..FLEET {
@@ -191,6 +199,11 @@ priv fn Fleet.shop(mut f: Fleet, n: u64, busy: bool) needs { std.sys.Net, std.te
         if header.status != .Ok {
             assert header.status == .NotLeader || header.status == .DiskFailed || header.status == .TooManyClients
             f.sent_away += 1
+            elsewhere = true
+            break
+        }
+        // Part of what was said got lost.
+        if header.id == 1 && e.count > 0 && e.asked_at <= f.cut_at {
             elsewhere = true
             break
         }
@@ -269,11 +282,23 @@ priv fn Fleet.disturb(mut f: Fleet) needs { std.sys.Fs, std.sys.Clock, std.sys.N
         }
         5 | 6 | 7 => for id in 0..FLEET { if !f.ids.contains(id) { f.start(id)? } }
         // Nobody gets in at server `a`, or nobody hears from it on what came in.
-        8 => std.sim.Env.partition_both(std.sim.Endpoint.any(), door)
-        9 => std.sim.Env.partition(door, std.sim.Endpoint.any())
-        10 => std.sim.Env.heal_all()
+        8 => {
+            std.sim.Env.partition_both(std.sim.Endpoint.any(), door)
+            f.cut = true
+        }
+        9 => {
+            std.sim.Env.partition(door, std.sim.Endpoint.any())
+            f.cut = true
+        }
+        10 => f.join_up()
         _ => f.weather()
     }
+}
+
+priv fn Fleet.join_up(mut f: Fleet) needs { std.sim.NetCtrl } {
+    std.sim.Env.heal_all()
+    if f.cut { f.cut_at = f.now }
+    f.cut = false
 }
 
 priv fn Fleet.weather(mut f: Fleet) needs { std.sim.NetCtrl } {
@@ -287,7 +312,7 @@ priv fn Fleet.weather(mut f: Fleet) needs { std.sim.NetCtrl } {
 priv fn Fleet.settle(mut f: Fleet)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sim.ClockCtrl, std.sim.NetCtrl, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError, std.NotFound }
 {
-    std.sim.Env.heal_all()
+    f.join_up()
     std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1000, max_jitter_ns: 100_000 })
     for id in 0..FLEET {
         Machines.at(id)

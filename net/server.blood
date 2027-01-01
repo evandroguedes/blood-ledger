@@ -290,8 +290,9 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
         s.conns[i].done = 0
         s.conns[i].covered = s.conns[i].covered.saturating_sub(done)
         if s.conns[i].ended && s.conns[i].next is .None { s.conns[i].leaving = true }
-        // Nothing comes back on a connection that this server made, except its end.
-        if s.conns[i].dialed && s.conns[i].ended { s.conns[i].gone = true }
+        // Nothing comes back on a connection that this server made, except its end, or complaints of
+        // one that does not know who this is. Either way a new one is needed.
+        if s.conns[i].dialed && (s.conns[i].ended || s.conns[i].inbox.len() > 0) { s.conns[i].gone = true }
         send(mut s.conns[i], s.sockets.view_linear()[i].fd)
         watch(mut s.poll, mut s.conns[i], s.sockets.view_linear()[i].fd)?
     }
