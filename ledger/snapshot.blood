@@ -1,0 +1,361 @@
+/// One replica takes over the whole ledger of another: because it is new, because it was away for
+/// so long that the others' logs no longer reach back to where it is, or because too much of its
+/// own is damaged.
+///
+/// The one that gives pins its last checkpoint: until it lets go, pages that a later checkpoint
+/// overwrites are kept in the file `pinned`, and runs and logs are not deleted. It goes on
+/// working meanwhile.
+///
+/// The one that takes asks for a piece at a time. Of the rows it first asks for the checksums of
+/// the pages, and then only for the pages that it does not have. So it costs little when little is
+/// missing, and after an interruption it goes on where it was. The runs come whole, because no
+/// two replicas have the same.
+///
+/// What arrives becomes the taker's next checkpoint, by the rules of any other: pages that belong
+/// to its present one wait in `checkpoint.new`, and the rename puts all in force at once. Until
+/// then a crash leads back to what it had.
+namespace ledger
+
+/// The checkpoint that another replica is copying.
+priv struct Pin {
+    root: Root
+    fixed: [u64; 2]
+    /// Pages that were overwritten since, and which page of `pinned` has them as they were.
+    saved: Map<u64, u64>
+    /// Runs to delete when the pin goes.
+    runs: Vec<u64>
+}
+
+priv struct Receiving {
+    meta: Meta
+    /// The runs as the giver numbers them, and as they are called here.
+    runs: Vec<RunEntry>
+    made: Vec<RunEntry>
+    /// How many pages of each file of rows there will be, belong to the checkpoint here, and were
+    /// on this disk at the start.
+    want: [u64; 2]
+    own: [u64; 2]
+    have: [u64; 2]
+    /// The pages in `checkpoint.new`.
+    changed: Vec<u64>
+    /// Which file is next, those of the rows first, and from which page on.
+    file: u64
+    next: u64
+    /// Pages of that file to ask for, and how many of them have come.
+    lacking: Vec<u64>
+    got: u64
+}
+
+/// A piece of a pinned checkpoint: whole pages, or the checksums of `count` pages from `first` on.
+@derive(Eq, Show)
+pub enum Piece {
+    Sums { file: u64, first: u64, count: u64 }
+    Pages { file: u64, pages: Vec<u64> }
+}
+
+/// How many pages one piece has at most, and how many checksums.
+pub const PIECE_PAGES: u64 = 255
+pub const PIECE_SUMS: u64 = 1024
+
+priv const SNAPSHOT_FIELDS: u64 = 9
+
+// --- Giving ---
+
+/// Pins the last checkpoint and describes it in `out`. Takes a new one first when the last is from
+/// before `sequence`.
+pub fn Db.pin(mut db: Db, sequence: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken || db.receiving is .Some(_) || sequence > db.applied { fail Error.Broken }
+    db.unpin()?
+    db.broken = true
+    // While a checkpoint is being copied to its places, the one before is no longer whole.
+    let applying = match db.checkpoint {
+        .Some(c) => c.stage == .Apply
+        .None => false
+    }
+    if applying { finish_checkpoint(mut db)? }
+    db.broken = false
+    let old = db.root.meta
+    // Checkpoints from before they kept the checksum of the log are of no use to others.
+    if old.sequence < sequence || (old.sequence > 0 && old.sum == 0) { db.checkpoint_now()? }
+    let m = db.root.meta
+    file_open(mut db.state.pager, PINNED_FILE, .ReadWriteCreateTrunc)?
+    db.state.pager.pin = .Some(Pin { root: Root { meta: m, runs: db.root.runs.clone() }, fixed: pages_of(m), saved: Map.new(), runs: [] })
+    db.keep_from = m.sequence
+    for value in [m.sequence, m.sum, m.term, m.accounts, m.transfers, m.last_timestamp, m.done.hi, m.done.lo, db.root.runs.len()] { out.push_u64_le(value) }
+    for run in db.root.runs {
+        for value in [run.tree, run.level, run.file, run.entries, run.last.hi, run.last.lo] { out.push_u64_le(value) }
+    }
+}
+
+/// Lets go of the pinned checkpoint. The logs from it on are kept until `keep_logs_from` says
+/// otherwise.
+pub fn Db.unpin(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(pin) = std.mem.replace(mut db.state.pager.pin, .None) else { return }
+    file_remove(mut db.state.pager, PINNED_FILE)?
+    for file in pin.runs { file_remove(mut db.state.pager, file)? }
+}
+
+/// Keeps the logs from the one with frame `sequence` on, whatever `Options.keep_log_mib` says.
+/// The largest number keeps none.
+pub fn Db.keep_logs_from(mut db: Db, sequence: u64) { db.keep_from = sequence }
+
+/// Appends a piece of the pinned checkpoint to `out`. Answers false when nothing is pinned or it
+/// has no such piece.
+pub fn Db.read_piece(db: Db, piece: Piece, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(pin) = db.state.pager.pin else { return false }
+    match piece {
+        .Sums { file, first, count } => {
+            if file > TRANSFERS_FILE || count > PIECE_SUMS || first > pin.fixed[file] || count > pin.fixed[file] - first { return false }
+            let bytes = std.bytes.Bytes.with_capacity(count * PAGE)
+            read_pinned(db.state.pager, pin, file, first, count, mut bytes)?
+            for i in 0..count { out.push_bytes(bytes.view_range(i * PAGE + PAGE_BODY, i * PAGE + PAGE)) }
+        }
+        .Pages { file, pages } => {
+            if pages.len() > PIECE_PAGES { return false }
+            let end = if file <= TRANSFERS_FILE { pin.fixed[file] } else {
+                let .Some(i) = pin.root.runs.find_index({ run => run.file == file }) else { return false }
+                run_pages(pin.root.runs[i].entries)
+            }
+            let i: u64 = 0
+            while i < pages.len() {
+                let n: u64 = 1
+                while i + n < pages.len() && pages[i + n] == pages[i] + n { n += 1 }
+                if pages[i] + n > end { return false }
+                if file <= TRANSFERS_FILE { read_pinned(db.state.pager, pin, file, pages[i], n, mut out)? } else { read_pages(db.state.pager, file, pages[i], n, mut out)? }
+                i += n
+            }
+        }
+    }
+    true
+}
+
+/// Appends pages of `accounts` or `transfers` as the pinned checkpoint has them.
+priv fn read_pinned(p: Pager, pin: Pin, file: u64, first: u64, count: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let i: u64 = 0
+    while i < count {
+        let key = page_key(file, first + i)
+        if pin.saved.get_cloned(key) is .Some(slot) {
+            let start = out.len()
+            let got = file_read(p, PINNED_FILE, slot * PAGE, PAGE, mut out)?
+            if got != PAGE || !page_is_good(out.view_range(start, start + PAGE), key) { fail Error.Corrupt { file: "pinned", offset: slot * PAGE } }
+            i += 1
+            continue
+        }
+        let n: u64 = 1
+        while i + n < count && !pin.saved.contains(key + n) { n += 1 }
+        read_pages(p, file, first + i, n, mut out)?
+        i += n
+    }
+}
+
+/// Keeps what the page's place holds, when a pinned checkpoint needs it, before the next
+/// checkpoint writes there.
+priv fn save_pinned(mut p: Pager, key: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wanted = match p.pin {
+        .Some(pin) => (key & 0xffff_ffff) < pin.fixed[key >> 32] && !pin.saved.contains(key)
+        .None => false
+    }
+    if !wanted { return }
+    let page = std.bytes.Bytes.with_capacity(PAGE)
+    let _ = file_read(p, key >> 32, (key & 0xffff_ffff) * PAGE, PAGE, mut page)?
+    let .Some(pin) = std.mem.replace(mut p.pin, .None) else { return }
+    let pin = pin
+    let slot = pin.saved.len()
+    pin.saved.insert(key, slot)
+    p.pin = .Some(pin)
+    // Should it be damaged, whoever asks for it will see.
+    file_write(p, PINNED_FILE, slot * PAGE, page.view_of())?
+}
+
+/// Deletes a run that no checkpoint refers to, unless a pinned one does.
+priv fn drop_run(mut p: Pager, file: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.mem.replace(mut p.pin, .None) is .Some(pin) {
+        let pin = pin
+        let pinned = pin.root.runs.any({ run => run.file == file })
+        if pinned { pin.runs.push(file) }
+        p.pin = .Some(pin)
+        if pinned { return }
+    }
+    file_remove(mut p, file)?
+}
+
+// --- Taking ---
+
+/// The first frame that the log here has. A checkpoint to take over must not be older.
+pub fn Db.log_begins(db: Db) -> u64 { if db.old_logs.len() > 0 { db.old_logs[0].start } else { db.log_start } }
+
+/// Whether this replica is taking over the ledger of another. Until that is done it runs nothing
+/// and answers nothing, but its log goes on.
+pub fn Db.is_receiving(db: Db) -> bool { db.receiving is .Some(_) }
+
+/// Gets ready to take over the ledger that `description`, from `Db.pin` of another replica, tells
+/// of. Answers false when it makes no sense.
+pub fn Db.receive(mut db: Db, description: [u8]) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if description.len() < SNAPSHOT_FIELDS * 8 { return false }
+    let f = Vec.from_fn(SNAPSHOT_FIELDS) { i => std.bytes.load_u64_le(description, i * 8) }
+    if f[8] > 1 << 16 || description.len() != (SNAPSHOT_FIELDS + f[8] * 6) * 8 { return false }
+    let log = db.log_begins()
+    if f[0] < log || f[3] > MAX_ACCOUNTS || f[4] > MAX_TRANSFERS { return false }
+    let runs = Vec.from_fn(f[8]) { n =>
+        let at = (SNAPSHOT_FIELDS + n * 6) * 8
+        RunEntry { tree: std.bytes.load_u64_le(description, at), level: std.bytes.load_u64_le(description, at + 8), file: std.bytes.load_u64_le(description, at + 16), entries: std.bytes.load_u64_le(description, at + 24), last: load_key(description, at + 32) }
+    }
+    if runs.any({ run => run.tree > EXPIRIES || run.entries == 0 || run.file < FIRST_RUN || run.file >= PINNED_FILE }) { return false }
+    let meta = Meta { sequence: f[0], log: 0, accounts: f[3], transfers: f[4], last_timestamp: f[5], done: Key { hi: f[6], lo: f[7] }, sum: f[1], term: f[2] }
+
+    db.broken = true
+    let fresh = db.receiving is .None
+    if fresh {
+        db.unpin()?
+        db.keep_from = NO_FRAME_HELD
+        // A checkpoint that is in force must get all of its pages to their places. One that is not
+        // is given up, and what it has written is overwritten or deleted.
+        let applying = match db.checkpoint {
+            .Some(c) => c.stage == .Apply
+            .None => false
+        }
+        if applying { finish_checkpoint(mut db)? }
+        db.checkpoint = .None
+    }
+    file_close(mut db.state.pager, CHECKPOINT_FILE)
+    file_open(mut db.state.pager, CHECKPOINT_FILE, .ReadWriteCreateTrunc)?
+    let have: [u64; 2] = [0, 0]
+    for file in 0..2u64 { have[file] = std.sys.Fs.size(db.state.pager.files.view_linear()[file_index(db.state.pager, file)].fd)? / PAGE }
+    db.receiving = .Some(Receiving {
+        meta, runs, made: [], want: pages_of(meta), own: pages_of(db.root.meta), have, changed: [], file: 0, next: 0, lacking: [], got: 0,
+    })
+    db.broken = false
+    true
+}
+
+/// The next piece to ask for, or `.None` when all is there and `finish_receiving` is next.
+pub fn Db.next_piece(mut db: Db) -> Option<Piece> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let r = std.mem.replace(mut db.receiving, .None)?
+    let r = r
+    let piece = find_piece(mut db.state.pager, mut r)?
+    db.receiving = .Some(r)
+    piece
+}
+
+priv fn find_piece(mut p: Pager, mut r: Receiving) -> Option<Piece> needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop () {
+        if r.file >= 2 && r.file - 2 >= r.runs.len() { return .None }
+        let number = if r.file < 2 { r.file } else { r.runs[r.file - 2].file }
+        if r.got < r.lacking.len() {
+            return .Some(.Pages { file: number, pages: r.lacking.slice(r.got, std.num.min(r.got + PIECE_PAGES, r.lacking.len())) })
+        }
+        r.lacking.clear()
+        r.got = 0
+        let end = if r.file < 2 { r.want[r.file] } else { run_pages(r.runs[r.file - 2].entries) }
+        if r.next == end {
+            if r.file >= 2 { file_sync(p, r.made[r.file - 2].file)? }
+            r.file += 1
+            r.next = 0
+            continue()
+        }
+        if r.file < 2 && r.next < r.have[r.file] {
+            return .Some(.Sums { file: number, first: r.next, count: std.num.min(PIECE_SUMS, end - r.next) })
+        }
+        if r.file >= 2 && r.next == 0 {
+            let file = p.next_file
+            p.next_file += 1
+            file_open(mut p, file, .ReadWriteCreateTrunc)?
+            r.made.push(RunEntry { file, ..r.runs[r.file - 2] })
+        }
+        let stop = std.num.min(r.next + PIECE_PAGES, end)
+        for page in r.next..stop { r.lacking.push(page) }
+        r.next = stop
+        continue()
+    }
+}
+
+/// Takes in the piece that `next_piece` asked for. Answers false when `data` is not that.
+pub fn Db.take_piece(mut db: Db, data: [u8]) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(piece) = db.next_piece()? else { return false }
+    let .Some(r) = std.mem.replace(mut db.receiving, .None) else { return false }
+    let r = r
+    let good = match piece {
+        .Sums { file, first, count } => take_sums(db.state.pager, mut r, file, first, count, data)?
+        .Pages { file, pages } => take_pages(db.state.pager, mut r, file, pages, data)?
+    }
+    db.receiving = .Some(r)
+    good
+}
+
+/// Notes which pages here are not as the giver's.
+priv fn take_sums(p: Pager, mut r: Receiving, file: u64, first: u64, count: u64, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.len() != count * 8 { return false }
+    let bytes = std.bytes.Bytes.with_capacity(count * PAGE)
+    // A disk that cannot read them has none of them.
+    let got = file_read(p, file, first * PAGE, count * PAGE, mut bytes) catch { std.sys.IoError { kind: .Other { .. }, .. } => 0, e => fail e }
+    for i in 0..count {
+        let same = (i + 1) * PAGE <= got && std.bytes.load_u64_le(bytes.view_of(), i * PAGE + PAGE_BODY) == std.bytes.load_u64_le(data, i * 8)
+            && page_is_good(bytes.view_range(i * PAGE, i * PAGE + PAGE), page_key(file, first + i))
+        if !same { r.lacking.push(first + i) }
+    }
+    r.next = first + count
+    true
+}
+
+priv fn take_pages(p: Pager, mut r: Receiving, file: u64, pages: Vec<u64>, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.len() != pages.len() * PAGE { return false }
+    for i in 0..pages.len() { if !page_is_good(data[i * PAGE..i * PAGE + PAGE], page_key(file, pages[i])) { return false } }
+    if r.file >= 2 {
+        // A run has another number here, which its checksums must cover.
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        let number = r.made[r.file - 2].file
+        seal_pages(mut out, number, pages[0])
+        file_write(p, number, pages[0] * PAGE, out.view_of())?
+    } else {
+        let i: u64 = 0
+        while i < pages.len() {
+            // Those of the checkpoint in force wait, the others can go to their place now.
+            let waits = pages[i] < r.own[file]
+            let n: u64 = 1
+            while i + n < pages.len() && pages[i + n] == pages[i] + n && (pages[i + n] < r.own[file]) == waits { n += 1 }
+            let bytes = data[i * PAGE..(i + n) * PAGE]
+            if waits {
+                file_write(p, CHECKPOINT_FILE, r.changed.len() * PAGE, bytes)?
+                for k in 0..n { r.changed.push(page_key(file, pages[i + k])) }
+            } else {
+                file_write(p, file, pages[i] * PAGE, bytes)?
+            }
+            i += n
+        }
+    }
+    r.got += pages.len()
+    true
+}
+
+/// Puts the ledger that was received in the place of the one here, and opens it. The log stays
+/// when it goes on from there. Otherwise it was behind, and a new one starts.
+pub fn Db.finish_receiving(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(r) = std.mem.replace(mut db.receiving, .None) else { fail Error.Broken }
+    db.broken = true
+    if db.unsynced { sync_log(db)? }
+    let meta = r.meta
+    meta.log = log_with(db, meta) ?? {
+        // Not the next number: then the logs from before would seem to lead up to it.
+        let number = db.log_number + 2
+        std.sys.Fs.close_quiet(create_log(db.dir, number, encode_log_header(number, meta.sequence, meta.sum, meta.term), [])?)
+        number
+    }
+    commit(mut db.state.pager, meta, r.changed, r.made)?
+    db.reload()?
+}
+
+/// The number of the log here that has the frame `meta.sequence`, or that it would go to, if
+/// what comes before it is the same as in the ledger that `meta` is of.
+priv fn log_with(db: Db, meta: Meta) -> Option<u64> {
+    let sequence = meta.sequence
+    if sequence > db.sequence { return .None }
+    if db.sum_before(sequence) is .Some(sum) && sum != meta.sum { return .None }
+    if sequence >= db.log_start { return .Some(db.log_number) }
+    let i = db.old_logs.len()
+    while i > 0 {
+        i -= 1
+        if db.old_logs[i].start <= sequence { return .Some(db.old_logs[i].number) }
+    }
+    .None
+}

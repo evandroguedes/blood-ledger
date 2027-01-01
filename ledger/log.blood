@@ -24,6 +24,9 @@ priv enum FrameKind {
     Expire
     /// Nothing happens. A replica that starts to lead begins with one.
     Nothing
+    /// Which servers the cluster has from here on. The ledger only keeps it in its log: what it
+    /// says is for the replicas.
+    Servers
 }
 
 @derive(Copy)
@@ -100,7 +103,7 @@ priv fn seal_frame(mut out: std.bytes.Bytes, seed: u64, sequence: u64, timestamp
     out.put_u64_le(8, body)
     out.put_u64_le(16, sequence)
     out.put_u64_le(24, timestamp)
-    out.put_u64_le(32, match kind { .Accounts => 1, .Transfers => 2, .Expire => 3, .Nothing => 4 })
+    out.put_u64_le(32, match kind { .Accounts => 1, .Transfers => 2, .Expire => 3, .Nothing => 4, .Servers => 5 })
     out.put_u64_le(40, count)
     put_key(mut out, 48, done)
     out.put_u64_le(64, term)
@@ -126,6 +129,7 @@ priv fn parse_frame_header(header: [u8]) -> Option<FrameHeader> {
         2 => .Transfers
         3 => .Expire
         4 => .Nothing
+        5 => .Servers
         _ => return .None
     }
     let count = std.bytes.load_u64_le(header, 40)

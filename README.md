@@ -113,7 +113,8 @@ second or two another one leads. Programs take all three addresses and find the 
 `new Client('127.0.0.1:7171,127.0.0.1:7172,127.0.0.1:7173')`.
 
 [Running a cluster](docs/operations.md#a-cluster) says how to set one up on three machines, what happens when servers
-fail, and how to replace one.
+fail, and how to [add, remove and exchange servers](docs/operations.md#changing-the-servers) while it runs. Servers
+repair each other: one whose disk returns damaged data, or that was away for long, gets what it needs from the others.
 
 ## The rules
 
@@ -171,9 +172,6 @@ server batches them for you.
 
 ## What it doesn't do
 
-- **A cluster can't change its servers while it runs,** and a server that fell too far behind, or a new one for a
-  large ledger, needs a copy of the files [made by hand](docs/operations.md#replacing-a-server-whose-disk-is-lost).
-  TigerBeetle does both by itself.
 - **Its cluster follows Raft,** not TigerBeetle's own protocol. The guarantees are the same.
 - **No passwords or encryption.** Only let your own programs reach the server
   ([more](docs/operations.md#security)).
@@ -188,4 +186,4 @@ blood build tiger_blood.main -o tiger-blood && (cd clients/node && node --test) 
 
 They cut the power at every single write, fill the disk, flip bits, drop connections, and compare the results with a
 simpler ledger that does none of that. They run whole clusters on a network that loses and reorders messages, crash
-their servers, split them and take their disks away. [More about the tests](docs/architecture.md#tests).
+their servers, split them, damage their disks or take them away, and add and remove servers all the while. [More about the tests](docs/architecture.md#tests).

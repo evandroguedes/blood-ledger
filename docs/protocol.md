@@ -33,6 +33,9 @@ Requests and answers look the same: a header of 24 bytes, then a body.
 | 6 | Pending statuses | 0 to 8190 ids of 16 bytes | 4 bytes for each: 0 no such transfer, 1 never pending, 2 pending, 3 posted, 4 voided, 5 expired |
 | 7 | List accounts | How many to skip (8), limit (8) | Accounts, in the order they were created |
 | 8 | Statistics | Nothing | [Totals](#totals) |
+| 9 | Servers of the cluster | Nothing | The [servers](#servers) |
+| 10 | Add a server | Its address as text | The [servers](#servers), once the change is committed |
+| 11 | Remove a server | Its number (8) | The [servers](#servers), once the change is committed |
 
 A limit above 8190 counts as 8190.
 
@@ -48,6 +51,7 @@ A limit above 8190 counts as 8190.
 | 5 | The disk failed, most likely because it is full. Nothing was created | Make room, then send it again |
 | 6 | Data needed for the answer is damaged on disk | See [operations](operations.md#when-something-is-wrong) |
 | 7 | Not the leader of its cluster. The body is the leader's address as text, such as `10.0.0.2:7171`, or empty when this server knows of none | [Ask the leader](#a-cluster) |
+| 8 | The servers can't be changed in this way | See [changing the servers](operations.md#changing-the-servers) |
 
 When the status is not 0 or 7, the body is empty. Refused events are not an error: the status is 0, and the
 [results](#result) say what happened to each.
@@ -63,8 +67,10 @@ answers `Exists`. Wait a little longer after every failed attempt.
 A client of a cluster knows the addresses of all its servers. Only the leader runs requests. Every other server
 answers them with status 7, except statistics, which each server answers about itself.
 
-- On status 7 with an address that is one of yours, connect to that one and send the request again. Otherwise try the
-  next of your addresses, after a short pause: an election takes a second or two.
+- On status 7 with an address, connect to that one and send the request again, also when it is none of yours: servers
+  can be added. Without an address, try the next of yours after a short pause: an election takes a second or two.
+- A client that runs for long should ask for the [servers](#servers) now and then, in case all those that it knows are
+  exchanged for others.
 - When a server does not answer within a few seconds, try the next one. It may be cut off from the others.
 - A request that was sent to a leader which then stopped may or may not have run. Send it again, as
   [above](#when-the-connection-breaks).
@@ -125,9 +131,23 @@ The first nine: accounts, transfers, clients connected now, nanoseconds since th
 it was busy, requests answered, requests refused, batches run, events in those batches.
 
 Then seven about the cluster: how many servers it has (1 for a ledger on its own), which of them this is, its role (0
-follows, 1 asks for votes, 2 leads, 3 a newcomer that catches up), which server leads as far as it knows (all bits set
+follows, 1 asks for votes, 2 leads, 3 has no vote and catches up, 4 gets data from the
+others because its own was damaged, 5 was removed from the cluster), which server leads as far as it knows (all bits set
 when it knows of none), the term, how many batches of the log it has run, and, for a leader, how many batches the
 slowest follower is behind.
+
+### Servers
+
+The answer to operations 9 to 11: the cluster's number, the version of the list, and the number of the server that was
+added or removed (all bits set for operation 9), of 8 bytes each. Then 128 bytes for each server:
+
+| At | Size | Field |
+|---:|---:|---|
+| 0 | 8 | Its number |
+| 8 | 8 | 1 when it has a vote, 0 while it catches up |
+| 16 | 8 | The number for the next new server |
+| 24 | 8 | Length of the address |
+| 32 | 96 | The address as text, then zeros. Empty when the servers never changed and the leader does not know it |
 
 ## An example
 
@@ -146,12 +166,17 @@ sends only on the connection that it made, so answers come back on another conne
 
 | Number | Message | Body |
 |---:|---|---|
-| 20 | Hello, first on a connection | Cluster number, sender, number of servers. A server that does not fit gets status 2 and is hung up on |
+| 20 | Hello, first on a connection | Cluster number, sender, number of servers or 0 once they have changed, then the sender's address as text. A server that does not fit gets status 2 and is hung up on |
 | 21 | Vote for me | Term, sender, term of its last frame, length of its log, 1 when it only asks whether it would win |
 | 22 | Answer to 21 | Term, sender, the term that was asked about, 1 for yes, the 1 of the question |
-| 23 | Append | Term, sender, sequence of the first frame, a checksum, how far the log is committed, round, flags, then frames as they are in the log. With flag 1 there are no frames, and the receiver checks that its log has that checksum just before that sequence |
+| 23 | Append | Term, sender, sequence of the first frame, a checksum, how far the log is committed, round, flags, then frames as they are in the log. With flag 1 there are no frames, and the receiver checks that its log has that checksum just before that sequence. With flag 2 the log does not go back to where the receiver is |
 | 24 | Answer to 23 | Term, sender, 1 when the log is the leader's up to `end` (2: it can't be; else: send from `end` on), `end`, the round of the question |
-| 25 | Where is the cluster? From a newcomer | Term, sender, a number that marks the answers, 0, 0 |
+| 25 | Where is the cluster? From a newcomer | Term, sender, a number that marks the answers, the version of its list of servers, 1 when it knows already from which term on it may vote |
 | 26 | Answer to 25 | Term, sender, the number, length of its log, 1 when it leads |
+| 27 | Who has this page? | Term, sender, page (1 in the upper half for `transfers`), first and last sequence between which it should be as on the sender's disk |
+| 28 | Answer to 27 | Term, sender, page, first and last sequence between which this copy did not change, then the page |
+| 29 | Give me a piece of your ledger | Term, sender, a number for the whole attempt, a number for the question, kind, and three numbers and a list that depend on it: see [heal.blood](../net/heal.blood) |
+| 30 | Answer to 29 | Term, sender, the two numbers, 1 when there is such a piece (0: begin again), then the piece |
+| 31 | You were removed from the cluster | Term, sender |
 
 The rules are in [replica.blood](../net/replica.blood), and [how it works](architecture.md#the-cluster) has an overview.

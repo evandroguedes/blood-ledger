@@ -94,7 +94,7 @@ tiger-blood serve /var/lib/tiger-blood/main --cluster 10.0.0.1:7171,10.0.0.2:717
 
 | Option | Default | |
 |---|---|---|
-| `--cluster` | | The addresses of all servers. Each listens on its own, unless `--listen` says otherwise |
+| `--cluster` | | The addresses of all servers, until they [change](#changing-the-servers). Each listens on its own, unless `--listen` says otherwise |
 | `--election-timeout` | `1000` | Milliseconds without word from the leader before the others elect a new one. The same on every server. Raise it when the network between them is slow or uneven |
 | `--keep-log` | `1024` | MiB of old log that a server keeps for others that fell behind |
 | `format --cluster-id` | `0` | A number of your choice, the same on every server. Servers with different numbers refuse each other, which keeps a test cluster from joining the real one by mistake |
@@ -127,6 +127,7 @@ fastest of them. The same machine and the same disk for all three protects again
 | Most servers are down, or cut off from each other | The rest confirm nothing and answer no read, because they can't know what the others do. Clients wait, and fail with `NoAnswer` after their timeout. When enough servers are back, the cluster goes on by itself. Nothing confirmed is lost |
 | A server is cut off from the others | The same as if it had stopped. A leader that is cut off gives up, and never answers a read with old balances |
 | A server crashes or loses power | It starts again with what was on its disk, and catches up |
+| A disk returns damaged data | The server notices, and [repairs it](#when-a-disk-returns-damaged-data) from the others |
 
 ### Watching a cluster
 
@@ -137,46 +138,93 @@ Run `status` with all addresses, as above. Worth an alarm:
 - On the leader, `status` of its address alone shows the **slowest follower** and how many batches it is behind. A
   number that keeps growing means a follower that is down or too slow.
 - The **log** numbers of the servers stay apart.
+- A server **heals**, more than once: look at its disk.
 
 Each server writes to standard error when it starts to lead or to follow, and when it gives up leading.
+
+### Changing the servers
+
+Servers can come and go while the cluster works and programs pay. On the machine of a new server, with a directory that
+doesn't exist yet:
+
+```sh
+tiger-blood join /var/lib/tiger-blood/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171 --address 10.0.0.4:7171
+tiger-blood serve /var/lib/tiger-blood/main
+```
+
+`--address` is where the others can reach it. It gets the next number that no server had before, fetches the whole
+ledger from the leader, and then gets a vote. Until then `status` shows `catches up` for it, and it makes no difference
+to the others. To remove a server, by the number that `status` shows:
+
+```sh
+tiger-blood remove 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171,10.0.0.4:7171 --server 0
+```
+
+Then stop it. It may be the leader: the others elect a new one within a second or two.
+
+- **From the first change on, the cluster keeps the list of its servers itself.** `--cluster` is not needed any more
+  to start a server, and is ignored. All servers must run a version that knows `join` before the first change.
+- **Have 3, 5 or 7 servers.** An even number survives no more failures than one less. At most 16 are allowed.
+- **To exchange a server that works,** let the new one join first, and remove the old one when the new one has its
+  vote. **When a server is lost,** remove it first.
+- The cluster refuses to remove a server when those that are left could not go on: when they would be fewer than two,
+  or when too many of them don't answer.
+- **A server that was removed can't come back** under its number. To use its machine again, delete its directory and
+  let it join as a new server.
+- **To move a server to another address,** exchange it: remove it, and let it join with a new directory.
+- Clients learn of new servers while they run. Still, give your programs the new addresses, for their next start.
+
+### When a disk returns damaged data
+
+Servers of a cluster repair themselves. Every page on disk has a checksum, and each server reads its whole ledger again
+and again in the background, a little at a time, so it also finds damage that no request would meet: 1 GB takes about
+20 minutes with the default `--election-timeout`.
+
+- **A damaged page** of accounts or transfers is replaced by a copy from another server. The server writes
+  `mended the damage with a copy from another server`.
+- **Damage elsewhere** makes the server take over the leader's ledger. It asks only for what it doesn't have. `status`
+  shows `heals` meanwhile. A leader lets another one lead first.
+- **A ledger that is too damaged to open,** or a damaged log: the server starts with an empty ledger, without a vote
+  until it has caught up. What it had goes to the directory `damaged`, and is deleted once it is not needed any more.
+
+A disk that returns damaged data once will do it again, so replace it soon. The repair needs a majority of servers
+that are well. It can't help when the only copies of something are damaged.
 
 ### A server that was away for long
 
 A server that comes back fetches the batches that it missed from the leader's log. The leader keeps `--keep-log` MiB
-of old log for that, about 8 million transfers with the default. When a server has missed more, the leader writes
-`server 2 is too far behind for the log that is kept here`, and the server stays behind. Give it a copy by hand: follow
-the next section, as if its disk were lost.
+of old log for that, about 8 million transfers with the default. When a server has missed more, it takes over the
+leader's ledger instead, of which it needs only the pages that changed. That goes by itself, while the cluster works.
+Meanwhile the leader needs room on its disk for the log since then, and for the pages that change.
 
-### Replacing a server whose disk is lost
+### When a disk is lost
 
-A server that comes back without its disk has forgotten which votes it gave and which batches it confirmed. If it just
-started again with an empty directory under its old number, a confirmed batch could be lost. So it must come back as a
-newcomer, with `replace`:
+Remove the server, and add a new one: see [changing the servers](#changing-the-servers). It can have the same machine
+and address.
 
 ```sh
-# On the new machine, for the place of server 2. Either with nothing:
-tiger-blood replace /var/lib/tiger-blood/main --replica 2 --replicas 3
-# or, for a large ledger, with a copy of another server's directory, made while that server was stopped:
-tiger-blood replace /var/lib/tiger-blood/main --replica 2
-
-tiger-blood serve /var/lib/tiger-blood/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.9:7171
+tiger-blood remove 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171 --server 2
+# on the new machine
+tiger-blood join /var/lib/tiger-blood/main --cluster 10.0.0.1:7171,10.0.0.2:7171 --address 10.0.0.3:7171
 ```
 
-If the new machine has another address, start the other servers again with the new `--cluster` line, one after the
-other. A server reads that line only when it starts.
+**Never start a server with an empty directory under its old number.** It has forgotten which votes it gave and which
+batches it confirmed, so a confirmed batch could be lost.
 
-- A newcomer with nothing fetches everything from the leader's log. That works while the leader still has its whole
-  log, so for a young ledger. Otherwise start from a copy: stop a follower, copy its directory to the new machine, and
-  start the follower again. In a cluster of three, requests wait while that follower is stopped.
-- **All the other servers must be up** for a newcomer to join. Until it has caught up, `status` shows `catches up`
-  for it, and it has no vote: a cluster of three then needs both other servers to go on.
-- **Never start the old server again**, should its disk turn up after all. Two servers with the same number break the
-  cluster.
-- Replace one server at a time, and wait until it has caught up.
+There is another way for a cluster whose servers never changed, which keeps the numbers from 0 to 2. All the other
+servers must be up for it:
+
+```sh
+tiger-blood replace /var/lib/tiger-blood/main --replica 2 --replicas 3
+tiger-blood serve /var/lib/tiger-blood/main --cluster 10.0.0.1:7171,10.0.0.2:7171,10.0.0.3:7171
+```
+
+Instead of a new directory, `replace` also takes a copy of another server's, made while that server was stopped, and
+then needs no `--replicas`. This saves the network from a large ledger.
 
 ### When most disks are lost
 
-With two of three disks lost for good, the cluster stops, and newcomers can't join: nobody is left who knows for sure
+With two of three disks lost for good, the cluster stops, and new servers can't join: nobody is left who knows for sure
 what was confirmed. What the lost servers confirmed between them last may be gone. To go on with what is left, start a
 new cluster from the survivor. Stop everything, copy the surviving directory to every machine, and on each:
 
@@ -193,16 +241,13 @@ Then compare with your own records, and send again what is missing: with the sam
 - **Clocks.** The leader's clock gives every transfer its timestamp and decides when a hold expires. Timestamps never
   go back, also when a new leader's clock is behind. But a hold expires early or late by as much as the leader's clock
   is off, so keep the machines' clocks in step with NTP or chrony.
-- **The servers are fixed.** A cluster can't grow from three to five, or lose a member, while it runs. To change it,
-  stop your programs, wait until `status` shows the same log number for every server, and stop the servers. Then make
-  a new cluster from one of the directories, with the two commands [above](#when-most-disks-are-lost).
 - **Security.** Servers talk to each other on the port that clients use, without passwords. Whoever can connect can
-  also pretend to be a server of the cluster. The cluster's number is no secret, it only prevents mistakes. Let the
+  also add and remove servers, or pretend to be one. The cluster's number is no secret, it only prevents mistakes. Let the
   firewall admit only the servers and your own programs.
 - **Backups still matter.** A cluster protects against a lost machine, not against a mistake in your program or a
   bug in this one: both reach every server. Stop a follower, copy its directory, and start it again.
 - **Upgrading.** Stop all servers, replace the program on each, and start them. Servers of different versions may not
-  understand each other.
+  understand each other. A server that has run this version can't go back to one from before `join`.
 - **Commands that open the directory** (`audit`, and the others when given a directory) work on a server that is
   stopped. `audit` shows the batches that this server had run when it stopped.
 
@@ -321,12 +366,17 @@ change. The library packages, `ledger` and `ledger_net`, and the repository's ad
 | `the ledger is damaged: file ... at byte ...` | The disk returned something else than what was written | See below |
 | `the server does not answer` | It is not running, or can't be reached. In a cluster: most servers are down or can't reach each other | |
 | `this ledger is a replica of a cluster: use the address of its servers` | A command was given the directory of a server of a cluster, to change it | Give it the cluster's addresses instead |
-| `this ledger is server 1 of a cluster of 3: start it with --cluster ...` | `serve` without `--cluster` on such a directory | Add `--cluster` |
+| `this ledger is server 1 of a cluster of 3: start it with --cluster and their 3 addresses` | `serve` without `--cluster` on such a directory | Add `--cluster` |
 | `turned away a server that is not of this cluster` | A server with another cluster number or size, or with this server's own number, tried to connect | Check `--cluster` and what each directory was formatted as |
-| `server 2 is too far behind for the log that is kept here` | It was away for longer than `--keep-log` covers | [Give it a copy](#a-server-that-was-away-for-long) |
+| `server 2 is too far behind for the log that is kept here` | It was away for longer than `--keep-log` covers | Nothing: it [takes over the whole ledger](#a-server-that-was-away-for-long) |
+| `found damage in file ...` | The disk returned something else than what was written. The server repairs it from the others | Nothing now. Replace the disk if it happens again |
+| `server 2 cannot take its old place` | It was made with `replace`, but the servers have changed since | [Remove it, and add a new one](#when-a-disk-is-lost) |
+| `is no longer one of the cluster's servers` | It was removed | Stop it |
+| `server 2 cannot be removed` | The others could not go on without it | Bring back those that don't answer first |
 | `gives up leading: most of the cluster does not answer` | The leader lost touch with the others | Check the network. The cluster elects a leader when it can |
 
-**Damage.** The ledger never repairs or skips damaged data, because it can't know what was there. Stop the server, and
+**Damage.** In a cluster, servers [repair each other](#when-a-disk-returns-damaged-data). A ledger on its own never
+repairs or skips damaged data, because it can't know what was there. Stop the server, and
 keep a copy of the directory. Then restore the last backup, on another disk, and repeat the transfers made since. If the
 damage is in an old transfer that no one reads, the server may run for a long time before it notices, which is why it is
 worth checking backups with `audit`.

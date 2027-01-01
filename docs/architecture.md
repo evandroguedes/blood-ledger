@@ -81,7 +81,7 @@ checkpoint are never changed in their place while they are still needed:
 
 If the log ends in the middle of a batch, the power went while it was written. Nobody was told that it was saved, so it
 is dropped. Damage anywhere else is reported, and nothing is changed: see
-[what can go wrong](operations.md#when-something-is-wrong).
+[what can go wrong](operations.md#when-something-is-wrong). A server of a cluster [repairs it](#repair).
 
 How long this takes depends on the log, never on the size of the ledger. It is usually
 less than a second, and a few seconds at worst.
@@ -126,22 +126,60 @@ to test against, which matters for a small project.
   while they hear from a leader. A server that was cut off does not unseat a working leader when it comes back.
 - **A leader that is cut off** gives up when more than half of the cluster does not answer for one election timeout.
 - **Expiring holds** is a batch like any other: the leader adds it to the log when holds are due.
-- **A newcomer** takes the place of a server whose disk is lost. Raft relies on what each server wrote down: its vote
+- **A newcomer under an old number** takes the place of a server whose disk is lost. Raft relies on what each server wrote down: its vote
   in a term, and the frames that it confirmed. A lost disk forgets both, and the paper does not say what to do then.
   Here the newcomer asks every other server for its term. Until all have answered it says nothing else. It then keeps
   out of every term up to the latest that any of them has seen, in which the server before it may have voted. And it
   has no vote until its log holds all that the leader of that term had when it answered, which includes whatever the
   server before it confirmed.
 
-Each server keeps two things besides the ledger: the file `replica` with its place in the cluster, the term and its
-vote, replaced in one step whenever they change, and the batches in its log that are not committed yet. The servers
+Each server keeps two things besides the ledger: the file `replica` with its place in the cluster, the list of servers,
+the term and its vote, replaced in one step whenever they change and written twice in case of damage, and the batches in its log that are not committed yet. The servers
 talk on the port that clients use. Each connects to every other and sends only on the connection that it made.
 
 The leader takes one batch at a time, as a ledger on its own does. While it waits for the others, requests pile up and
 go into the next batch together.
 
-Not built: changing the servers of a cluster while it runs, and sending a whole ledger to a server that is too far
-behind for the log (it gets a [copy by hand](operations.md#replacing-a-server-whose-disk-is-lost)).
+### Repair
+
+Servers that ran the same log hold the same rows in the same places, so they can copy pages from each other
+([heal.blood](../net/heal.blood), [repair.blood](../ledger/repair.blood)). Runs are different on each, because they
+depend on when each took its checkpoints.
+
+- **A damaged page** of `accounts` or `transfers`: the server asks the others for it. They may be at another place in
+  the log, where the page holds something else. So a copy comes with the range of the log in which it did not change, and
+  is only taken when that overlaps with the range in which the damaged one did not. Until then the server runs nothing.
+  A batch that meets a damaged page has changed nothing yet, and waits too: all pages are read before the first event
+  runs.
+- **Anything else, or too far behind:** the server takes over the leader's last checkpoint
+  ([snapshot.blood](../ledger/snapshot.blood)). The leader pins it: pages that the next checkpoints overwrite are kept
+  aside, and its runs and logs are not deleted. The server first asks for the checksums of the pages of `accounts` and
+  `transfers`, then for the pages that it has not, and for all runs. What arrives becomes its own next checkpoint, put in
+  force by the same rename as any other, so a crash on the way does no harm. Its log goes on meanwhile. So it still
+  confirms frames, and its vote still counts.
+- **When the log itself is damaged,** or the ledger does not open, the server has forgotten what it confirmed. It is then
+  a newcomer, as above, but one that still knows its votes.
+- **Searching.** Every server reads all its pages in turn, all the time and slowly, because damage that nobody meets
+  could otherwise wait until the good copies are gone too.
+
+One case looks like something else: when power fails, the last frame of the log may be half written, and is dropped
+because nobody was told that it was saved. Damage that turns a whole sector of a confirmed last frame into zeros can't
+be told from that.
+
+### Changing the servers
+
+The list of servers is a frame in the log like any other ([roster.blood](../net/roster.blood)). This is the simpler way
+of Raft's authors, with one server at a time:
+
+- A list counts for a server as soon as it is in its log. If the frame is dropped again, the list before it counts.
+- The next change has to wait until the last one is committed, and until the leader has committed something in its own
+  term. Without this, two majorities could miss each other. (The first version of Raft's rule
+  [forgot the second part](https://groups.google.com/g/raft-dev/c/t4xj6dJTP6E/m/d2D9LrWRza8J).)
+- A new server has no vote. The leader sends it everything, and puts another list in the log that gives it a vote once it
+  has all that is committed.
+- A leader that removes itself leads until that is committed, without counting itself, and then stops.
+- A server that was removed may not know it, and would ask for votes forever. The others tell it. Since a number is never
+  used twice, they can't be wrong about it.
 
 ## Tests
 
@@ -158,15 +196,18 @@ behind for the log (it gets a [copy by hand](operations.md#replacing-a-server-wh
 - **The server** on a simulated network that delivers late, in pieces, and breaks connections, with power loss. The
   answers must be those of a ledger that ran one request after the other
   ([server_tests.blood](../net/server_tests.blood)).
-- **A cluster** of three or five replicas, on a network that the test owns: it delays, loses, repeats and reorders
-  messages, cuts servers off, stops their clocks, crashes them, and takes their disks away. Whatever happens, no two
+- **Repair** on one ledger and its giver, with the power cut at every write
+  ([repair_tests.blood](../ledger/repair_tests.blood)).
+- **A cluster** of three to six replicas, on a network that the test owns: it delays, loses, repeats and reorders
+  messages, cuts servers off, stops their clocks, crashes them, damages their disks or takes them away, and in half of the tests
+  adds and removes servers. Whatever happens, no two
   servers may run different batches at the same place, no term may have two leaders, nothing confirmed may be lost,
   every read must see all that was confirmed before it, and in the end all servers must hold the same ledger. Other
   tests check the rules one by one, with messages made by hand
   ([replica_tests.blood](../net/replica_tests.blood)).
 - **The real thing:** the Node.js tests kill a running server again and again while clients pay. Every payment must
   arrive exactly once ([client.test.js](../clients/node/client.test.js)). The same with a cluster of three, whose
-  leader is killed each time, and with servers that are replaced by new ones
+  leader is killed each time, with servers that are replaced by new ones, and with files that are damaged between runs
   ([cluster.test.js](../clients/node/cluster.test.js)).
 - **The documentation:** every example in [the recipes](recipes.md) runs
   ([docs.test.js](../clients/node/docs.test.js)).

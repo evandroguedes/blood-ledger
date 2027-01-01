@@ -1,0 +1,473 @@
+/// How a server of a cluster gets well again with the help of the others.
+///
+/// - A damaged page of accounts or transfers: it asks everyone for a copy. That takes a moment, in
+///   which it runs nothing. What it was asked meanwhile waits.
+/// - More damage than that, or so far behind that the leader's log no longer reaches back: it
+///   takes over the leader's whole ledger, piece by piece, asking for one after the other. Its
+///   log goes on, so its confirmations and its vote count as before. A leader in this state makes
+///   way for another.
+/// - So damaged that the ledger does not open, or that its log is gone: then it has forgotten
+///   which frames it confirmed. It starts with an empty ledger and is a newcomer until it has
+///   caught up, except that it still knows its votes. See `open_replica`.
+///
+/// ledger/repair.blood and ledger/snapshot.blood have the parts that touch the disk.
+namespace ledger_net
+
+/// What a server asks for when it takes over a ledger.
+priv const DESCRIBE: u64 = 0
+priv const SUMS: u64 = 1
+priv const PAGES: u64 = 2
+priv const DONE: u64 = 3
+
+/// How often to ask everyone for a page before giving up on single pages.
+priv const PAGE_ASKS: u64 = 20
+/// How often to repeat a question to the leader before starting over.
+priv const TAKE_ASKS: u64 = 10
+/// For how many election timeouts to wait for a server that fell silent while it took over a
+/// ledger or read the log that is kept for it.
+priv const SILENCE: u64 = 30
+/// How many pages to read at a time in search of damage, four times in every election timeout.
+priv const SCRUB_PAGES: u64 = 64
+
+@derive(Copy)
+priv struct Ask {
+    /// Marks all questions of one attempt, and counts them.
+    tag: u64
+    serial: u64
+    kind: u64
+    a: u64
+    b: u64
+    c: u64
+}
+
+priv struct Healing {
+    /// A damaged page that the others are asked for, how often they were, and when to ask again.
+    page: Option<u64>
+    asks: u64
+    ask_at: u64
+    /// Only the whole ledger of another server helps.
+    whole: bool
+    /// The leader's log does not reach back to where this server is.
+    behind: bool
+    scrub_at: u64
+
+    // Taking over the ledger of `giver`, which is `NOBODY` when that has not begun.
+    giver: u64
+    tag: u64
+    serial: u64
+    kind: u64
+    /// The last question, to repeat it, when it was last sent, and how often.
+    question: std.bytes.Bytes
+    sent_at: u64
+    sent: u64
+
+    // Giving the ledger here to `taker`.
+    taker: u64
+    taker_tag: u64
+    /// What it was told of the ledger, in case it asks again.
+    description: std.bytes.Bytes
+    taken_at: u64
+    /// Servers that have just got a ledger and need the log from there on.
+    keeps: Vec<bool>
+}
+
+priv fn healing_new(now: u64) -> Healing {
+    Healing {
+        page: .None, asks: 0, ask_at: 0, whole: false, behind: false, scrub_at: now,
+        giver: NOBODY, tag: 0, serial: 0, kind: DESCRIBE, question: std.bytes.Bytes.new(), sent_at: 0, sent: 0,
+        taker: NOBODY, taker_tag: 0, description: std.bytes.Bytes.new(), taken_at: 0, keeps: [],
+    }
+}
+
+/// Opens the ledger of a replica. When it is too damaged for that, starts over with an empty one,
+/// and notes that it has to get everything from the others. Answers what was wrong, if anything.
+pub fn open_replica(dir: str, options: ledger.Options) -> (ledger.Db, Option<str>) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let m = load_membership(dir)? ?? fail ledger.Error.Replica
+    let found: Option<str> = .None
+    let db = ledger.open(dir, options) catch {
+        ledger.Error.Corrupt { file, offset } => {
+            found = .Some("file $file at byte $offset")
+            // First of all it must not forget that it has forgotten.
+            save_membership(dir, forgetful(m.clone()))?
+            ledger.start_over(dir)?
+            ledger.open(dir, options)?
+        }
+        e => fail e
+    }
+    (move db, found)
+}
+
+/// A member that does not know which frames it confirmed, but knows its votes.
+priv fn forgetful(move m: Membership) -> Membership { if m.joining { m } else { Membership { joining: true, settled: true, ..m } } }
+
+/// Whether the ledger here is whole and up to what its log says, so that it can run batches.
+pub fn Replica.is_sound(r: Replica) -> bool { r.healing.page is .None && !r.healing.whole && !r.db.is_receiving() }
+
+/// Does some of the ledger's background work, for when there is nothing else to do. Answers whether
+/// there is more.
+pub fn Replica.work(mut r: Replica) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if !r.is_sound() { return false }
+    r.db.tick() catch {
+        ledger.Error.Corrupt { file, offset } => {
+            r.hurt(file, offset)?
+            false
+        }
+        e => fail e
+    }
+}
+
+// --- Finding damage ---
+
+/// Call when the ledger says that it is damaged. A ledger on its own fails with it. A replica sees
+/// to it that it gets well: until `is_sound`, leave everything that needs the ledger undone.
+pub fn Replica.hurt(mut r: Replica, file: str, offset: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if r.alone { fail ledger.Error.Corrupt { file: file.clone(), offset } }
+    r.notes.push("found damage in file $file at byte $offset")
+    if file.starts_with("log-") && !r.db.is_broken() { return r.forget_log()? }
+    if r.db.is_broken() {
+        // It happened in the middle of something. What is on disk is still of one piece.
+        let fine = try {
+            r.db.reload()?
+            true
+        } catch {
+            ledger.Error.Corrupt { .. } => false
+            e => fail e
+        }
+        if !fine { return r.start_over()? }
+        r.look_at_log()?
+        r.settle_proposal()
+    }
+    if r.db.damage_at(file, offset) is .Some(damage) {
+        let well = try {
+            r.db.check_page(damage.page)?
+            true
+        } catch {
+            ledger.Error.Corrupt { .. } => false
+            e => fail e
+        }
+        if well {
+            // Only the disk has it wrong, and memory can tell what is right. Whoever was taking
+            // over what the disk had begins again.
+            if r.healing.taker != NOBODY { r.let_go()? }
+            r.db.rewrite_page(damage.page) catch {
+                ledger.Error.Corrupt { file, offset } => r.hurt(file, offset)?
+                e => fail e
+            }
+            return
+        }
+        r.healing.page = .Some(damage.page)
+        r.healing.asks = 0
+        r.healing.ask_at = r.now
+        return r.ask_for_page()
+    }
+    r.needs_whole()
+}
+
+/// After the ledger was opened again: a log that ends before what was safe on disk was damaged
+/// there, and then this server has forgotten what it confirmed.
+priv fn Replica.look_at_log(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let end = r.db.log_end()
+    if end < r.synced {
+        r.notes.push("the log is damaged from frame $end on")
+        r.forget()?
+    }
+    r.synced = end
+    r.verified = std.num.min(r.verified, end)
+    r.commit = std.num.min(r.commit, end)
+    newest_roster(mut r)?
+}
+
+/// What became of a batch that ran while the ledger was opened again is for the client to ask.
+priv fn Replica.settle_proposal(mut r: Replica) {
+    if r.proposal != NO_PROPOSAL && r.db.applied() > r.proposal {
+        r.proposal = NO_PROPOSAL
+        r.outcome = .Some(.Lost)
+    }
+}
+
+priv fn Replica.needs_whole(mut r: Replica) {
+    r.healing.page = .None
+    r.healing.whole = true
+    r.healing.giver = NOBODY
+}
+
+/// Notes that this server no longer knows which frames it confirmed, before it loses them. From
+/// then on it has no vote, until it has all that the leader has.
+priv fn Replica.forget(mut r: Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.role != .Follower { follow(mut r, NOBODY) }
+    if !r.joining {
+        r.joining = true
+        r.settled = true
+    }
+    r.goal_term = NOBODY
+    r.ask_at = r.now
+    remember(r)?
+}
+
+/// The end of the log is damaged, where nothing has run yet.
+priv fn Replica.forget_log(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    r.forget()?
+    r.db.drop_staged(r.db.applied())?
+    newest_roster(mut r)?
+    r.synced = r.db.log_end()
+    r.verified = std.num.min(r.verified, r.synced)
+    r.commit = r.db.applied()
+}
+
+priv fn Replica.start_over(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    r.notes.push("is too damaged to go on, and gets everything from the others")
+    r.forget()?
+    r.db.start_over()?
+    newest_roster(mut r)?
+    r.synced = 0
+    r.verified = 0
+    r.commit = 0
+    r.healing.page = .None
+    r.healing.whole = false
+    r.healing.giver = NOBODY
+}
+
+// --- Time ---
+
+/// Does what is due to get well, or to help others with it.
+priv fn heal(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if r.is_sound() && r.now >= r.healing.scrub_at {
+        r.healing.scrub_at = r.now + r.election_ns / 4
+        r.db.scrub(SCRUB_PAGES) catch {
+            ledger.Error.Corrupt { file, offset } => {
+                // A ledger on its own goes on as long as nobody needs what is damaged.
+                if r.alone { r.notes.push("the ledger is damaged: file $file at byte $offset. Restore it from a backup") } else { r.hurt(file, offset)? }
+            }
+            e => fail e
+        }
+    }
+    if r.alone { return }
+    if r.healing.page is .Some(_) && r.now >= r.healing.ask_at {
+        if r.healing.asks < PAGE_ASKS { r.ask_for_page() } else {
+            r.notes.push("nobody has the damaged page as it was here")
+            r.needs_whole()
+        }
+    }
+    if (r.healing.whole || r.db.is_receiving()) && r.role == .Leader {
+        // Another can do better, as soon as one has all that this log has.
+        let end = r.db.log_end()
+        for i in 0..r.count {
+            if i == r.me || !r.voter[i] || r.peers[i].matched < end || r.now >= r.peers[i].heard + r.election_ns { continue }
+            r.notes.push("gives up leading: its ledger is damaged")
+            follow(mut r, NOBODY)
+            break
+        }
+    }
+    if r.role == .Follower && r.leader != NOBODY && (r.healing.whole || r.healing.behind || r.db.is_receiving()) { r.take_over() }
+    r.look_after_taker()?
+}
+
+// --- One page ---
+
+priv fn Replica.ask_for_page(mut r: Replica) {
+    let .Some(page) = r.healing.page else { return }
+    let damage = r.db.damage_to(page)
+    r.healing.asks += 1
+    r.healing.ask_at = r.now + r.election_ns / BEATS
+    for i in 0..r.count {
+        if i != r.me && r.seated[i] { push_message(mut r.out[i], PAGE, [r.term, r.me, damage.page, damage.low, damage.high], []) }
+    }
+}
+
+priv fn on_page(mut r: Replica, r#from: u64, want: ledger.Damage) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if !r.is_sound() { return }
+    let page = std.bytes.Bytes.new()
+    let have = r.db.offer_page(want, mut page) catch {
+        ledger.Error.Corrupt { file, offset } => {
+            r.hurt(file, offset)?
+            .None
+        }
+        e => fail e
+    }
+    if have is .Some(copy) { push_message(mut r.out[r#from], PAGE_REPLY, [r.term, r.me, copy.page, copy.low, copy.high], page.view_of()) }
+}
+
+priv fn on_page_reply(mut r: Replica, have: ledger.Damage, page: [u8]) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if r.healing.page != .Some(have.page) || !r.db.mend_page(have, page)? { return }
+    r.db.check_page(have.page) catch {
+        // The disk does not even keep what was just written.
+        ledger.Error.Corrupt { .. } => return
+        e => fail e
+    }
+    r.healing.page = .None
+    r.notes.push("mended the damage with a copy from another server")
+    run_committed(mut r)?
+}
+
+// --- The whole ledger: the one that takes ---
+
+/// Begins to take over the leader's ledger, or asks again when an answer is overdue.
+priv fn Replica.take_over(mut r: Replica) {
+    if r.healing.giver == r.leader {
+        if r.now < r.healing.sent_at + r.election_ns / 2 { return }
+        if r.healing.sent < TAKE_ASKS {
+            r.healing.sent += 1
+            r.healing.sent_at = r.now
+            r.out[r.leader].push_bytes(r.healing.question.view_of())
+            return
+        }
+    } else {
+        r.notes.push("takes over the ledger of server ${r.leader}")
+    }
+    r.healing.giver = r.leader
+    r.healing.tag = next_timeout(mut r) ^ (r.random << 20) | 1
+    r.healing.serial = 0
+    // Where the leader's log is of no use, its ledger must be from after that place.
+    let least = if r.healing.behind { std.num.max(r.verified, r.db.applied()) + 1 } else { 0 }
+    r.question(DESCRIBE, std.num.max(least, r.db.log_begins()), 0, 0, [])
+}
+
+priv fn Replica.question(mut r: Replica, kind: u64, a: u64, b: u64, c: u64, pages: [u64]) {
+    r.healing.serial += 1
+    r.healing.kind = kind
+    r.healing.sent = 1
+    r.healing.sent_at = r.now
+    r.healing.question.clear()
+    let list = std.bytes.Bytes.with_capacity(pages.len() * 8)
+    for page in pages { list.push_u64_le(page) }
+    push_message(mut r.healing.question, TAKE, [r.term, r.me, r.healing.tag, r.healing.serial, kind, a, b, c], list.view_of())
+    r.out[r.healing.giver].push_bytes(r.healing.question.view_of())
+}
+
+priv fn on_give(mut r: Replica, r#from: u64, tag: u64, serial: u64, good: bool, data: [u8]) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if r#from != r.healing.giver || tag != r.healing.tag || serial != r.healing.serial || r.healing.kind == DONE { return }
+    // The leader has let go of what it was giving: begin again.
+    if !good { r.healing.giver = NOBODY; return }
+    let fine = try {
+        r.receive_piece(data)?
+        true
+    } catch {
+        // Something here is so damaged that it stands in the way.
+        ledger.Error.Corrupt { .. } => false
+        e => fail e
+    }
+    if !fine { r.start_over()? }
+}
+
+priv fn Replica.receive_piece(mut r: Replica, data: [u8]) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    // What does not fit is asked for again when the time comes.
+    let taken = if r.healing.kind == DESCRIBE { r.receive_description(data)? } else { r.db.take_piece(data)? }
+    if !taken { return }
+    match r.db.next_piece()? {
+        .Some(.Sums { file, first, count }) => r.question(SUMS, file, first, count, [])
+        .Some(.Pages { file, pages }) => r.question(PAGES, file, 0, 0, pages)
+        .None => {
+            r.db.finish_receiving()?
+            r.took_over()?
+        }
+    }
+}
+
+/// The list of servers comes before the description of the ledger, because the part of the log
+/// that it was in may never come.
+priv fn Replica.receive_description(mut r: Replica, data: [u8]) -> bool needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if data.len() < 16 { return false }
+    let end = 16 + std.bytes.load_u64_le(data, 8)
+    if data.len() < end { return false }
+    let .Some(roster) = load_seats(data[16..end], std.bytes.load_u64_le(data, 0)) else { return false }
+    if roster.version > r.committed_roster.version {
+        r.committed_roster = roster
+        remember(r)?
+        newest_roster(mut r)?
+    }
+    r.db.receive(data[end..])?
+}
+
+priv fn Replica.took_over(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    r.healing.whole = false
+    r.healing.behind = false
+    r.healing.page = .None
+    r.look_at_log()?
+    // What is in a checkpoint was committed, and every leader since has it.
+    r.verified = std.num.max(std.num.min(r.verified, r.synced), r.db.applied())
+    r.commit = std.num.max(r.commit, r.db.applied())
+    r.settle_proposal()
+    r.notes.push("has the ledger of server ${r.healing.giver} as of frame ${r.db.applied()}")
+    let giver = r.healing.giver
+    push_message(mut r.out[giver], APPEND_REPLY, [r.term, r.me, ACCEPTED, r.verified, 0], [])
+    r.question(DONE, 0, 0, 0, [])
+    r.healing.giver = NOBODY
+    if !r.joining { r.db.forget_damaged()? }
+    run_committed(mut r)?
+    catch_up(mut r)?
+}
+
+// --- The whole ledger: the one that gives ---
+
+priv fn on_take(mut r: Replica, r#from: u64, ask: Ask, list: [u8]) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if !r.is_sound() { return }
+    let known = r.healing.taker == r#from && r.healing.taker_tag == ask.tag
+    if ask.kind == DONE {
+        if known { r.let_go()? }
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    let good = known
+    let fine = try {
+        if ask.kind == DESCRIBE {
+            if known { out.push_bytes(r.healing.description.view_of()) } else {
+                // One at a time. Another waits, unless the one before has gone silent.
+                let busy = r.healing.taker != NOBODY && r.healing.taker != r#from
+                if busy || ask.a > r.db.applied() { return }
+                let seats = std.bytes.Bytes.new()
+                push_seats(mut seats, r.committed_roster)
+                out.push_u64_le(r.committed_roster.version)
+                out.push_u64_le(seats.len())
+                out.push_bytes(seats.view_of())
+                r.db.pin(ask.a, mut out)?
+                r.healing.taker = r#from
+                r.healing.taker_tag = ask.tag
+                r.healing.description = std.bytes.Bytes.new()
+                r.healing.description.push_bytes(out.view_of())
+                r.healing.keeps[r#from] = true
+                good = true
+            }
+        } else if known {
+            let piece: ledger.Piece = if ask.kind == SUMS { .Sums { file: ask.a, first: ask.b, count: ask.c } } else {
+                .Pages { file: ask.a, pages: Vec.from_fn(list.len() / 8) { i => std.bytes.load_u64_le(list, i * 8) } }
+            }
+            good = r.db.read_piece(piece, mut out)?
+        }
+        true
+    } catch {
+        ledger.Error.Corrupt { file, offset } => {
+            // No answer: it asks again, and by then the damage here may be mended.
+            if file == "pinned" { r.let_go()? } else { r.hurt(file, offset)? }
+            false
+        }
+        e => fail e
+    }
+    if !fine { return }
+    r.healing.taken_at = r.now
+    if !good { out.clear() }
+    push_message(mut r.out[r#from], GIVE, [r.term, r.me, ask.tag, ask.serial, if good { 1 } else { 0 }], out.view_of())
+}
+
+priv fn Replica.let_go(mut r: Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.healing.taker = NOBODY
+    r.healing.description = std.bytes.Bytes.new()
+    r.db.unpin()?
+}
+
+/// Forgets a taker that fell silent, and keeps the log for those that still need it.
+priv fn Replica.look_after_taker(mut r: Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.healing.taker != NOBODY {
+        // Opening the ledger again loses the pin.
+        if r.now < r.healing.taken_at + r.election_ns * SILENCE { return }
+        r.notes.push("server ${r.healing.taker} no longer asks for the ledger")
+        r.healing.keeps[r.healing.taker] = false
+        r.let_go()?
+    }
+    let low = NOBODY
+    for i in 0..r.count {
+        if !r.healing.keeps[i] { continue }
+        let p = r.peers[i]
+        if r.role != .Leader || !r.seated[i] || p.matched >= r.db.applied() || r.now >= p.heard + r.election_ns * SILENCE { r.healing.keeps[i] = false } else { low = std.num.min(low, p.matched) }
+    }
+    r.db.keep_logs_from(low)
+}

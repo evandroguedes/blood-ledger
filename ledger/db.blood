@@ -48,6 +48,9 @@ pub struct Options {
     /// How much of the log to keep after a checkpoint has made it useless here, in MiB, for other
     /// replicas that fell behind.
     pub keep_log_mib: u64 = 0
+    /// How many events there are between checkpoints, roughly. Fewer make the log shorter and
+    /// opening after a crash faster, and cost more writing.
+    pub checkpoint_events: u64 = 262_144
 }
 
 /// How often things happen. Tests use small numbers to make everything happen often.
@@ -70,6 +73,7 @@ priv struct Staged {
     sum: u64
     term: u64
     timestamp: u64
+    servers: bool
 }
 
 /// A log before the present one.
@@ -87,6 +91,8 @@ priv struct Cursor {
     log: u64
     sequence: u64
     offset: u64
+    /// The checksum of the frame before, which the next one is checked with.
+    sum: u64
 }
 
 priv const NO_FRAME_HELD: u64 = 0xffff_ffff_ffff_ffff
@@ -129,6 +135,8 @@ pub linear struct Db {
     priv applied_term: u64
     priv staged: Vec<Staged>
     priv head: u64
+    /// Which of the staged frames say what servers the cluster has.
+    priv servers_at: Vec<u64>
     /// Whether the log holds frames that were not synced.
     priv unsynced: bool
     /// The last frame written or read, kept to reuse its memory, and its sequence.
@@ -136,6 +144,14 @@ pub linear struct Db {
     priv frame_at: u64
     priv cursor: Cursor
     priv checkpoint: Option<Checkpoint>
+    /// The checkpoint in force.
+    priv root: Root
+    /// Another replica still needs the logs from this frame on.
+    priv keep_from: u64
+    /// The ledger of another replica that is taking the place of this one: see snapshot.blood.
+    priv receiving: Option<Receiving>
+    /// How far the search for damage has come: see repair.blood.
+    priv scrubbed: Place
     /// Events since the last checkpoint began.
     priv since: u64
     /// How many pages of transfers and accounts were written as soon as they were full.
@@ -146,7 +162,7 @@ pub linear struct Db {
 /// Opens the ledger in the directory `path`, creating it when there is none.
 pub fn open(path: str, options: Options = .{}) -> Db needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let cache_mib = std.num.max<u64>(options.cache_mib, 128)
-    open_tuned(path, options.sync, Tuning { cache_pages: cache_mib * 256, interval: 262_144, replica: options.replica, keep: options.keep_log_mib << 20 })?
+    open_tuned(path, options.sync, Tuning { cache_pages: cache_mib * 256, interval: std.num.max<u64>(options.checkpoint_events, 1), replica: options.replica, keep: options.keep_log_mib << 20 })?
 }
 
 /// Closes the ledger. When there is much to replay, takes a checkpoint first, so that opening it
@@ -251,6 +267,30 @@ pub enum Expiry {
     Staged
 }
 
+/// Stages a list of the cluster's servers: one or more records of `RECORD` bytes, in a form that
+/// only the replicas know.
+pub fn Db.stage_servers(mut db: Db, records: [u8], term: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let count = records.len() / RECORD
+    if db.broken { fail Error.Broken }
+    if count == 0 || count > MAX_BATCH || records.len() % RECORD != 0 { fail Error.BatchTooLarge }
+    db.frame.clear()
+    db.frame.resize(RECORD, 0)
+    db.frame.push_bytes(records)
+    write_frame(mut db, .Servers, count, next_timestamp(db, 1), ZERO_KEY, term)?
+}
+
+/// Which staged frames hold a list of servers, oldest first.
+pub fn Db.staged_servers(db: Db) -> Vec<u64> { db.servers_at.clone() }
+
+/// The list that frame `sequence` holds.
+pub fn Db.read_servers(mut db: Db, sequence: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    let count = db.read_frames(sequence, 0, mut frame)? ?? 0
+    if count == 0 { fail Error.Corrupt { file: "log-${db.log_number}", offset: 0 } }
+    frame.consume(RECORD)
+    frame
+}
+
 /// Writes a batch of accounts to the end of the log, without syncing or running it.
 pub fn Db.stage_accounts(mut db: Db, accounts: [Account], term: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
     let count = accounts.len()
@@ -312,7 +352,7 @@ pub fn Db.stage_frames(mut db: Db, frames: [u8]) -> bool needs { std.sys.Fs } fa
         let len = RECORD + body_len(header.kind, header.count)
         if frames.len() - at < len || std.hash.xxh64(frames[at + RECORD..at + len], seed) != header.body_checksum { return false }
         if header.timestamp > MAX_TIMESTAMP || header.timestamp < timestamp + steps_of(header.kind, header.count) { return false }
-        found.push(Staged { offset: db.end + at, len, sum: header.sum, term: header.term, timestamp: header.timestamp })
+        found.push(Staged { offset: db.end + at, len, sum: header.sum, term: header.term, timestamp: header.timestamp, servers: header.kind == .Servers })
         seed = header.sum
         timestamp = header.timestamp
         at += len
@@ -333,9 +373,10 @@ pub fn Db.sync_staged(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.Io
     db.broken = false
 }
 
-/// Runs the oldest staged frame.
+/// Runs the oldest staged frame. When this finds damage and the ledger is not broken, nothing has
+/// changed, and it can run once the damage is repaired.
 pub fn Db.commit_next(mut db: Db) -> Committed needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if db.broken || db.applied == db.sequence { fail Error.Broken }
+    if db.broken || db.receiving is .Some(_) || db.applied == db.sequence { fail Error.Broken }
     let staged = db.staged[db.head]
     let frame = std.mem.take(mut db.frame)
     if db.frame_at != db.applied {
@@ -345,11 +386,10 @@ pub fn Db.commit_next(mut db: Db) -> Committed needs { std.sys.Fs } fails { Erro
             fail Error.Corrupt { file: "log-${db.log_number}", offset: staged.offset }
         }
     }
-    db.broken = true
+    db.frame_at = NO_FRAME_HELD
     let committed = run_frame(mut db, frame.view_of(), true)?
     db.frame_at = db.applied - 1
     db.frame = move frame
-    db.broken = false
     committed
 }
 
@@ -362,21 +402,29 @@ priv fn run_frame(mut db: Db, bytes: [u8], live: bool) -> Committed needs { std.
     if header.timestamp < db.state.last_timestamp + steps_of(header.kind, count) {
         fail Error.Corrupt { file: "log-${db.log_number}", offset: staged.offset }
     }
+    db.broken = true
     make_room(mut db, pages_changed(header.kind, count), live)?
+    db.broken = false
     let committed: Committed = match header.kind {
         .Accounts => {
             let accounts = Vec.with_capacity<Account>(count)
             for i in 0..count { accounts.push(load_account(bytes, RECORD + i * RECORD)) }
+            prepare_accounts(mut db.state, accounts)?
+            db.broken = true
             .Accounts { results: create_accounts(mut db.state, accounts, header.timestamp)? }
         }
         .Transfers => {
             let transfers = Vec.with_capacity<Transfer>(count)
             for i in 0..count { transfers.push(load_transfer(bytes, RECORD + i * RECORD)) }
+            prepare_transfers(mut db.state, transfers)?
+            db.broken = true
             .Transfers { results: create_transfers(mut db.state, transfers, header.timestamp)? }
         }
         .Expire => {
             let rows = Vec.with_capacity<u64>(count)
             for i in 0..count { rows.push(std.bytes.load_u64_le(bytes, RECORD + i * 8)) }
+            prepare_expiry(mut db.state, rows)?
+            db.broken = true
             expire(mut db.state, rows, header.done, header.timestamp)?
             .Other
         }
@@ -384,7 +432,13 @@ priv fn run_frame(mut db: Db, bytes: [u8], live: bool) -> Committed needs { std.
             db.state.last_timestamp = header.timestamp
             .Other
         }
+        .Servers => {
+            db.state.last_timestamp = header.timestamp
+            db.servers_at.retain({ at => at > header.sequence })
+            .Other
+        }
     }
+    db.broken = true
     db.applied += 1
     db.applied_sum = staged.sum
     db.applied_term = staged.term
@@ -409,6 +463,7 @@ pub fn Db.drop_staged(mut db: Db, sequence: u64) needs { std.sys.Fs } fails { Er
     std.sys.Fs.truncate(db.log, cut) catch { e => fail named(e, log_path(db.dir, db.log_number)) }
     sync_log(db)?
     db.staged.truncate(kept)
+    db.servers_at.retain({ at => at < sequence })
     db.end = cut
     db.sequence = sequence
     if kept > db.head {
@@ -424,7 +479,7 @@ pub fn Db.drop_staged(mut db: Db, sequence: u64) needs { std.sys.Fs } fails { Er
         db.head = 0
     }
     if db.frame_at != NO_FRAME_HELD && db.frame_at >= sequence { db.frame_at = NO_FRAME_HELD }
-    if db.cursor.log == db.log_number && db.cursor.sequence > sequence { db.cursor = Cursor { log: 0, sequence: 0, offset: 0 } }
+    if db.cursor.log == db.log_number && db.cursor.sequence > sequence { db.cursor = Cursor { log: 0, sequence: 0, offset: 0, sum: 0 } }
     db.broken = false
 }
 
@@ -448,10 +503,10 @@ pub fn Db.read_frames(mut db: Db, r#from: u64, max: u64, mut out: std.bytes.Byte
         limit = if i < db.old_logs.len() { db.old_logs[i].start } else { db.log_start }
     }
     // Where to start looking for the frame: staged frames are known, others are found by walking
-    // the log, from where the last walk ended when that helps.
-    let near = Cursor { log: number, sequence: start, offset: RECORD }
+    // the log, from where the last walk ended when that helps. Offset 0 is the log's own header.
+    let near = Cursor { log: number, sequence: start, offset: 0, sum: 0 }
     if number == db.log_number && r#from >= db.applied {
-        near = Cursor { log: number, sequence: r#from, offset: db.staged[db.head + (r#from - db.applied)].offset }
+        near = Cursor { log: number, sequence: r#from, offset: db.staged[db.head + (r#from - db.applied)].offset, sum: db.sum_before(r#from) ?? 0 }
     } else if db.cursor.log == number && db.cursor.sequence <= r#from && db.cursor.sequence >= start {
         near = db.cursor
     }
@@ -476,8 +531,17 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
     let bad = Error.Corrupt { file: "log-${near.log}", offset: 0 }
     let offset = near.offset
     let sequence = near.sequence
+    // What the log says is only worth sending when it is what was once written.
+    let seed = near.sum
     let block = std.bytes.Bytes.new()
     let at: u64 = 0
+    if offset == 0 {
+        let _ = std.sys.Fs.read_at(file, 0, RECORD, mut block)?
+        let .Some(header) = decode_log_header(block.view_of()) else { fail bad }
+        seed = if header.chained { header.seed } else { header.checksum }
+        offset = RECORD
+        block.clear()
+    }
     while sequence < r#from {
         if at + RECORD > block.len() {
             block.clear()
@@ -491,6 +555,7 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
         sequence += 1
         offset += len
         at += len
+        seed = header.sum
     }
     let base = out.len()
     let _ = std.sys.Fs.read_at(file, offset, std.num.min(std.num.max(max, RECORD), size.saturating_sub(offset)), mut out)?
@@ -500,7 +565,15 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
         if r#from + count == limit { break }
         match frame_info(out.view_range(end, out.len())) {
             .Some(frame) => {
-                if frame.sequence != r#from + count { fail bad }
+                let good = match decode_frame_header(out.view_range(end, out.len()), seed, r#from + count) {
+                    .Some(header) => std.hash.xxh64(out.view_range(end + RECORD, end + frame.len), seed) == header.body_checksum
+                    .None => false
+                }
+                if !good {
+                    if count == 0 { fail bad }
+                    break
+                }
+                seed = frame.sum
                 count += 1
                 end += frame.len
                 continue()
@@ -519,7 +592,7 @@ priv fn read_log(file: std.os.Fd, near: Cursor, limit: u64, size: u64, r#from: u
     }
     out.truncate(end)
     if count == 0 { return .None }
-    .Some(Cursor { log: near.log, sequence: r#from + count, offset: offset + (end - base) })
+    .Some(Cursor { log: near.log, sequence: r#from + count, offset: offset + (end - base), sum: seed })
 }
 
 /// The number of the next frame that will be staged: all before it are in the log.
@@ -576,7 +649,7 @@ priv fn begin_stage(mut db: Db, kind: FrameKind, count: u64) needs { std.sys.Fs 
 priv fn write_frame(mut db: Db, kind: FrameKind, count: u64, timestamp: u64, done: Key, term: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let sum = seal_frame(mut db.frame, db.checksum, db.sequence, timestamp, kind, count, done, term)
     let frame = std.mem.take(mut db.frame)
-    let staged = Staged { offset: db.end, len: frame.len(), sum, term, timestamp }
+    let staged = Staged { offset: db.end, len: frame.len(), sum, term, timestamp, servers: kind == .Servers }
     let written = try write_log(mut db, frame.view_of())
     db.frame = move frame
     written?
@@ -596,6 +669,7 @@ priv fn write_log(mut db: Db, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.
 }
 
 priv fn note_staged(mut db: Db, staged: Staged) {
+    if staged.servers { db.servers_at.push(db.sequence) }
     db.staged.push(staged)
     db.end = staged.offset + staged.len
     db.sequence += 1
@@ -660,6 +734,7 @@ priv fn merge_runs(mut s: State, count: u64) needs { std.sys.Fs } fails { Error,
 /// whether there is more. Optional: creating accounts and transfers keeps up with it anyway.
 pub fn Db.tick(mut db: Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
     if db.broken { fail Error.Broken }
+    if db.receiving is .Some(_) { return false }
     // A replica expires transfers only when its cluster says so.
     if !db.tuning.replica && db.expire_some()? { return true }
     db.broken = true
@@ -702,7 +777,7 @@ priv fn make_room(mut db: Db, pages: u64, live: bool) needs { std.sys.Fs } fails
 /// checkpoint continues in the middle of the present log instead of starting a new one.
 priv fn begin_checkpoint(mut db: Db, live: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     if live { rotate_log(mut db)? }
-    db.checkpoint = .Some(checkpoint_begin(mut db.state, db.applied, db.log_number)?)
+    db.checkpoint = .Some(checkpoint_begin(mut db.state, db.applied, db.log_number, db.applied_sum, db.applied_term)?)
     db.since = 0
 }
 
@@ -747,6 +822,7 @@ priv fn step(mut db: Db, mut c: Checkpoint) -> bool needs { std.sys.Fs } fails {
     }
     if !checkpoint_step(mut db.state, mut c)? { return false }
     db.needed_log = c.meta.log
+    db.root = Root { meta: c.meta, runs: std.mem.take(mut c.runs) }
     drop_old_logs(mut db)?
     true
 }
@@ -757,6 +833,8 @@ priv fn drop_old_logs(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError }
     for log in db.old_logs { if log.number < db.needed_log { spare += log.bytes } }
     let gone: u64 = 0
     while gone < db.old_logs.len() && db.old_logs[gone].number < db.needed_log && spare > db.tuning.keep {
+        let end = if gone + 1 < db.old_logs.len() { db.old_logs[gone + 1].start } else { db.log_start }
+        if end > db.keep_from { break }
         std.sys.Fs.remove(log_path(db.dir, db.old_logs[gone].number))?
         spare -= db.old_logs[gone].bytes
         gone += 1
@@ -808,8 +886,55 @@ priv fn open_checkpoint(path: str, sync: Sync, tuning: Tuning) -> Db needs { std
         std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked
         e => fail e
     }
-    if !names.contains("checkpoint") && !std.sys.Fs.exists("$dir/checkpoint")? { create_ledger(dir)? }
+    if !names.contains("checkpoint") && !std.sys.Fs.exists("$dir/checkpoint")? { create_ledger(dir, false)? }
+    let Opened { state, log, root } = open_root(dir, tuning)?
+    let m = root.meta
+    Db {
+        dir
+        lock: move lock
+        written: [state.accounts / ACCOUNTS_PER_PAGE, state.transfers / TRANSFERS_PER_PAGE]
+        state: move state
+        sync
+        tuning
+        log: move log
+        log_number: m.log
+        log_start: m.sequence
+        old_logs: []
+        needed_log: m.log
+        end: RECORD
+        sequence: m.sequence
+        checksum: 0
+        last_term: 0
+        last_timestamp: m.last_timestamp
+        applied: m.sequence
+        applied_sum: 0
+        applied_term: 0
+        staged: []
+        head: 0
+        servers_at: []
+        unsynced: false
+        frame: std.bytes.Bytes.new()
+        frame_at: NO_FRAME_HELD
+        cursor: Cursor { log: 0, sequence: 0, offset: 0, sum: 0 }
+        checkpoint: .None
+        root: move root
+        keep_from: NO_FRAME_HELD
+        receiving: .None
+        scrubbed: Place { file: 0, page: 0 }
+        since: 0
+        broken: false
+    }
+}
 
+/// What a checkpoint on disk opens to.
+priv linear struct Opened {
+    state: State
+    /// The first log after it.
+    log: std.os.Fd
+    root: Root
+}
+
+priv fn open_root(dir: str, tuning: Tuning) -> Opened needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let state = state_new(pager_new(dir, tuning.cache_pages))
     errdefer state_close(move state)
     file_open(mut state.pager, ACCOUNTS_FILE, .ReadWrite)?
@@ -825,36 +950,44 @@ priv fn open_checkpoint(path: str, sync: Sync, tuning: Tuning) -> Db needs { std
         std.sys.IoError { kind: .NotFound, .. } => fail Error.Corrupt { file: "log-$first", offset: 0 }
         e => fail e
     }
-    Db {
-        dir
-        lock: move lock
-        written: [state.accounts / ACCOUNTS_PER_PAGE, state.transfers / TRANSFERS_PER_PAGE]
-        state: move state
-        sync
-        tuning
-        log: move log
-        log_number: first
-        log_start: loaded.meta.sequence
-        old_logs: []
-        needed_log: first
-        end: RECORD
-        sequence: loaded.meta.sequence
-        checksum: 0
-        last_term: 0
-        last_timestamp: loaded.meta.last_timestamp
-        applied: loaded.meta.sequence
-        applied_sum: 0
-        applied_term: 0
-        staged: []
-        head: 0
-        unsynced: false
-        frame: std.bytes.Bytes.new()
-        frame_at: NO_FRAME_HELD
-        cursor: Cursor { log: 0, sequence: 0, offset: 0 }
-        checkpoint: .None
-        since: 0
-        broken: false
-    }
+    Opened { state: move state, log: move log, root: Root { meta: loaded.meta, runs: loaded.runs } }
+}
+
+/// Goes back to what is on the disk, as if the ledger had been closed by a crash and opened again.
+/// Frames that were staged or ran stay in the log, and a replica commits them again.
+pub fn Db.reload(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    db.broken = true
+    db.checkpoint = .None
+    db.receiving = .None
+    // The memory of the old state goes before the new one takes as much.
+    state_close(std.mem.replace(mut db.state, state_new(pager_new(db.dir, 16))))
+    let Opened { state, log, root } = open_root(db.dir, db.tuning)?
+    db.written = [state.accounts / ACCOUNTS_PER_PAGE, state.transfers / TRANSFERS_PER_PAGE]
+    state_close(std.mem.replace(mut db.state, move state))
+    std.sys.Fs.close_quiet(std.mem.replace(mut db.log, move log))
+    let m = root.meta
+    db.root = move root
+    db.log_number = m.log
+    db.log_start = m.sequence
+    db.old_logs = []
+    db.needed_log = m.log
+    db.end = RECORD
+    db.sequence = m.sequence
+    db.checksum = 0
+    db.last_term = 0
+    db.last_timestamp = m.last_timestamp
+    db.applied = m.sequence
+    db.applied_sum = 0
+    db.applied_term = 0
+    db.staged = []
+    db.head = 0
+    db.servers_at = []
+    db.unsynced = false
+    db.frame_at = NO_FRAME_HELD
+    db.cursor = Cursor { log: 0, sequence: 0, offset: 0, sum: 0 }
+    db.since = 0
+    replay(mut db)?
+    db.broken = false
 }
 
 /// The names of the files in `dir`. Refuses a directory with anything that is not from a ledger,
@@ -866,38 +999,45 @@ priv fn ledger_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error, s
     }
     let names = entries.map { entry => entry.name.clone() }
     for name in names {
-        let fixed: Vec<str> = ["lock", "accounts", "transfers", "checkpoint", "checkpoint.new", "log.new", "replica", "replica.new", "lost+found"]
+        let fixed: Vec<str> = ["lock", "accounts", "transfers", "checkpoint", "checkpoint.new", "log.new", "replica", "replica.new", "pinned", "damaged", "lost+found"]
         let ours = fixed.contains(name) || number_after(name, "log-") is .Some(_) || number_after(name, "run-") is .Some(_)
         if !ours { fail Error.NotALedger }
     }
     names
 }
 
-/// Makes an empty ledger. It exists once `checkpoint` does; until then this starts over.
-priv fn create_ledger(dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+/// Makes an empty ledger. It exists once `checkpoint` does; until then this starts over. Rows that
+/// are there already are a reason to refuse, unless `over_rows`.
+priv fn create_ledger(dir: str, over_rows: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let p = pager_new(dir, 16)
     defer pager_close(move p)
     for number in [ACCOUNTS_FILE, TRANSFERS_FILE] {
         file_open(mut p, number, .ReadWriteCreate)?
         // Rows without a checkpoint mean that the checkpoint was lost, not that this is new.
-        if std.sys.Fs.size(p.files.view_linear()[number].fd)? > 0 { fail Error.Corrupt { file: "checkpoint", offset: 0 } }
+        if !over_rows && std.sys.Fs.size(p.files.view_linear()[number].fd)? > 0 { fail Error.Corrupt { file: "checkpoint", offset: 0 } }
     }
     std.sys.Fs.close_quiet(create_log(dir, 1, encode_log_header(1, 0, 0, 0), [])?)
     file_open(mut p, CHECKPOINT_FILE, .ReadWriteCreateTrunc)?
     // The directory's own name must survive power loss too.
     sync_dir(std.path.parent(dir) ?? "")?
-    commit(mut p, Meta { sequence: 0, log: 1, accounts: 0, transfers: 0, last_timestamp: 0, done: ZERO_KEY }, [], [])?
+    commit(mut p, Meta { sequence: 0, log: 1, accounts: 0, transfers: 0, last_timestamp: 0, done: ZERO_KEY, sum: 0, term: 0 }, [], [])?
 }
 
 /// Deletes what a crash left behind: files that the checkpoint does not mention.
 priv fn remove_leftovers(dir: str, loaded: Loaded, keep_logs: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    for name in ledger_files(dir)? {
-        let useless = if name == "checkpoint.new" || name == "log.new" || name == "replica.new" {
+    let names = ledger_files(dir)?
+    // The logs from the checkpoint's on have no gap. An empty one after a gap belongs to a
+    // checkpoint that was never committed.
+    let last = loaded.meta.log
+    while names.contains("log-${last + 1}") { last += 1 }
+    for name in names {
+        let useless = if name == "checkpoint.new" || name == "log.new" || name == "replica.new" || name == "pinned" {
             true
         } else if name.starts_with("run-") {
             !loaded.runs.any({ run => name == "run-${run.file}" })
         } else if number_after(name, "log-") is .Some(number) {
-            !keep_logs && number < loaded.meta.log
+            if number > last && std.sys.Fs.stat("$dir/$name")?.len > RECORD { fail Error.Corrupt { file: "log-${last + 1}", offset: 0 } }
+            number > last || (!keep_logs && number < loaded.meta.log)
         } else {
             false
         }
@@ -1037,7 +1177,7 @@ priv fn replay_log(mut db: Db, file: [u8], first: bool, is_last: bool, limit: u6
         if header.timestamp > MAX_TIMESTAMP || header.timestamp < db.last_timestamp + steps_of(header.kind, header.count) {
             fail Error.Corrupt { file: name, offset: at }
         }
-        note_staged(mut db, Staged { offset: at, len, sum: header.sum, term: header.term, timestamp: header.timestamp })
+        note_staged(mut db, Staged { offset: at, len, sum: header.sum, term: header.term, timestamp: header.timestamp, servers: header.kind == .Servers })
         if !is_last || !db.tuning.replica { let _ = run_frame(mut db, tail[0..len], false)? }
     }
     if db.sequence <= db.applied && db.head == db.staged.len() {

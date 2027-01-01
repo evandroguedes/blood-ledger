@@ -1,0 +1,318 @@
+/// One replica repairs itself from another: single pages, and whole ledgers.
+namespace ledger
+
+/// Asks `giver` for the next piece, as a cluster would, and hands it to `taker`. Answers false
+/// when there is nothing more to ask for.
+priv fn hand_over(mut taker: Db, giver: Db) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(piece) = taker.next_piece()? else { return false }
+    let data = std.bytes.Bytes.new()
+    assert giver.read_piece(piece, mut data)?
+    assert taker.take_piece(data.view_of())?
+    true
+}
+
+priv fn take_over(mut taker: Db, mut giver: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let description = std.bytes.Bytes.new()
+    giver.pin(taker.log_begins(), mut description)?
+    assert taker.receive(description.view_of())?
+}
+
+/// Runs a random batch on the leader of a cluster.
+priv fn lead(mut leader: Db, mut random: std.Tape, mut next_id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError } {
+    std.sys.Clock.Test.advance(std.time.nanos((random.pick(3) + 1) * NS_PER_SECOND))
+    if leader.stage_expiry(1)? == .Staged { let _ = leader.commit_next()? }
+    leader.stage_transfers(random_batch(mut random, mut next_id, next_id % 3 == 0), 1)?
+    leader.sync_staged()?
+    let _ = leader.commit_next()?
+}
+
+/// Flips a bit of a file, somewhere.
+priv fn flip(path: str, mut random: std.Tape) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    if size > 0 { flip_at(path, random.pick(size), 1u8 << random.pick(8).to_u8())? }
+}
+
+/// Whoever has the file open sees it too.
+priv fn flip_at(path: str, at: u64, bits: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let byte = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, at, 1, mut byte)?
+    let _ = std.sys.Fs.write_at(file, at, [byte.view_of()[0] ^ bits])?
+}
+
+/// The leader goes on while the other takes over its ledger: one that is new, one that stopped
+/// long ago, or one that is damaged. It may crash in the middle and begin again.
+test "a replica takes over the ledger of another that goes on meanwhile" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let leading = Tuning { cache_pages: 210 + random.pick(200), interval: random.pick(40) + 1, replica: true, keep: 0 }
+        let taking = Tuning { cache_pages: 210 + random.pick(200), interval: random.pick(40) + 1, replica: true, keep: random.pick(2) << 30 }
+        let leader = open_tuned("/leader", .EveryBatch, leading)?
+        defer abandon(move leader)
+        let taker = open_tuned("/follower", .EveryBatch, taking)?
+        defer abandon(move taker)
+        leader.keep_logs_from(0)
+        leader.stage_accounts(random_accounts(), 1)?
+        let id = ACCOUNTS + 1
+        while id <= MANY {
+            leader.stage_accounts(Vec.from_fn(300) { i => Account { id: u128(id + i), ledger: 1, code: 1 } }, 1)?
+            id += 300
+        }
+        commit_all(mut leader)?
+        let next_id: u64 = 1
+        let kind = random.pick(3)
+        if kind > 0 {
+            for _ in 0..random.pick(30) { lead(mut leader, mut random, mut next_id)? }
+            while taker.log_end() < leader.log_end() { follow(mut taker, mut leader, 1 << 16)? }
+            while taker.applied() + random.pick(3) < taker.log_end() { let _ = taker.commit_next()? }
+            if random.pick(2) == 0 {
+                // The last thing that it has may be something that the cluster never agreed on.
+                taker.stage_nothing(7)?
+                taker.sync_staged()?
+            }
+        }
+        leader.keep_logs_from(NO_FRAME_HELD)
+        if kind == 2 {
+            // Damaged beyond opening, or open and told to begin anew.
+            if random.pick(2) == 0 { taker.start_over()? } else {
+                abandon(std.mem.replace(mut taker, open_tuned("/other", .Never, ROOMY)?))
+                for name in ["checkpoint", "accounts", "transfers"] { flip("/follower/$name", mut random)? }
+                start_over("/follower")?
+                abandon(std.mem.replace(mut taker, open_tuned("/follower", .EveryBatch, taking)?))
+            }
+            assert taker.log_end() == 0 && taker.account_count() == 0 && std.sys.Fs.exists("/follower/damaged/checkpoint")?
+        } else {
+            for _ in 0..random.pick(40) { lead(mut leader, mut random, mut next_id)? }
+        }
+
+        let rounds = random.pick(3)
+        for round in 0..=rounds {
+            take_over(mut taker, mut leader)?
+            let pieces: u64 = 0
+            let stop = round < rounds
+            while !stop || pieces < random.pick(20) {
+                if !hand_over(mut taker, leader)? { break }
+                pieces += 1
+                for _ in 0..random.pick(4) { lead(mut leader, mut random, mut next_id)? }
+            }
+            if stop && random.pick(2) == 0 {
+                reopen_replica(mut taker, "/follower", taking, true)?
+                assert !taker.is_receiving()
+            }
+        }
+        taker.finish_receiving()?
+        leader.unpin()?
+        assert taker.applied() > 0 && !taker.is_receiving()
+        if random.pick(2) == 0 { reopen_replica(mut taker, "/follower", taking, random.pick(2) == 0)? }
+
+        // The rest comes from the log, which the leader kept from there on.
+        if taker.log_end() > taker.applied() && taker.last_term() == 7 { taker.drop_staged(taker.log_end() - 1)? }
+        for _ in 0..random.pick(10) { lead(mut leader, mut random, mut next_id)? }
+        while taker.log_end() < leader.log_end() { follow(mut taker, mut leader, 1 << 16)? }
+        leader.keep_logs_from(NO_FRAME_HELD)
+        commit_all(mut taker)?
+        assert taker.sum_before(taker.log_end()) == leader.sum_before(leader.log_end())
+        let want = summary(mut leader, next_id)?
+        assert summary(mut taker, next_id)? == want && is_sound(mut taker)?
+        reopen_replica(mut taker, "/follower", taking, random.pick(2) == 0)?
+        commit_all(mut taker)?
+        assert summary(mut taker, next_id)? == want && is_sound(mut taker)?
+        taker.forget_damaged()?
+        assert !std.sys.Fs.exists("/follower/damaged")?
+        // And the leader keeps nothing that it has no use for.
+        leader.checkpoint_now()?
+        assert leader.log_begins() == leader.log_end() && !std.sys.Fs.exists("/leader/pinned")?
+        let runs = std.sys.Fs.list("/leader")?.count({ entry => entry.name.starts_with("run-") })
+        assert runs <= leader.root.runs.len() + leader.state.pager.garbage.len() + 12
+    }
+}
+
+/// A replica with every page but one as it should be, and another that is a few frames before or
+/// after it. It reads everything, finds the page, and gets it from the other.
+test "a damaged page is found and mended with a copy that fits" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let tuning = Tuning { cache_pages: 210, interval: 30, replica: true, keep: 1 << 30 }
+        let a = open_tuned("/leader", .EveryBatch, tuning)?
+        defer abandon(move a)
+        let b = open_tuned("/follower", .EveryBatch, Tuning { interval: random.pick(40) + 20, ..tuning })?
+        defer abandon(move b)
+        a.stage_accounts(random_accounts(), 1)?
+        let _ = a.commit_next()?
+        let next_id: u64 = 1
+        for _ in 0..30 + random.pick(20) { lead(mut a, mut random, mut next_id)? }
+        while b.log_end() < a.log_end() { follow(mut b, mut a, 1 << 16)? }
+        while b.applied() + random.pick(3) < b.log_end() { let _ = b.commit_next()? }
+        // Nothing is in memory after opening it again, so every page is read from disk.
+        b.checkpoint_now()?
+        reopen_replica(mut b, "/follower", tuning, true)?
+        let file = if random.pick(3) == 0 { "accounts" } else { "transfers" }
+        flip("/follower/$file", mut random)?
+
+        let mended: u64 = 0
+        let waited: u64 = 0
+        for _ in 0..40u64 {
+            let found: Option<Damage> = .None
+            b.scrub(3) catch {
+                Error.Corrupt { file: name, offset } => {
+                    assert name == file
+                    found = b.damage_at(name, offset)
+                }
+                e => fail e
+            }
+            let .Some(damage) = found else { continue }
+            loop () {
+                let copy = std.bytes.Bytes.new()
+                if a.offer_page(damage, mut copy)? is .Some(have) {
+                    let wrong: Vec<u8> = Vec.from_fn(copy.len()) { i => copy.view_of()[i] }
+                    wrong[77] = wrong[77] ^ 1
+                    assert !b.mend_page(have, wrong)?
+                    assert !b.mend_page(Damage { page: have.page, low: b.applied() + 1, high: b.applied() + 9 }, copy.view_of())?
+                    assert b.mend_page(have, copy.view_of())?
+                    mended += 1
+                    break
+                }
+                // What changed between the two fits once both are at the same place.
+                waited += 1
+                assert waited < 50 && b.applied() < a.applied()
+                let ran = try {
+                    let _ = b.commit_next()?
+                    true
+                } catch {
+                    Error.Corrupt { .. } => false
+                    e => fail e
+                }
+                if !ran {
+                    // The next batch needs the page as it was before the other changed it. No
+                    // copy of that is left, so it takes the other's ledger as a whole.
+                    take_over(mut b, mut a)?
+                    while hand_over(mut b, a)? {}
+                    b.finish_receiving()?
+                    mended += 1
+                    break
+                }
+                damage.high = b.applied()
+                continue()
+            }
+            b.check_page(damage.page)?
+        }
+        assert mended <= 1
+        commit_all(mut b)?
+        reopen_replica(mut b, "/follower", tuning, true)?
+        commit_all(mut b)?
+        assert summary(mut b, next_id)? == summary(mut a, next_id)? && is_sound(mut b)?
+    }
+}
+
+/// The batch that needs a damaged page waits for it, and then runs as if nothing had happened.
+test "a batch that meets a damaged page changes nothing, and runs once it is mended" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let a = open_tuned("/leader", .EveryBatch, ROOMY)?
+        defer abandon(move a)
+        let b = open_tuned("/follower", .EveryBatch, ROOMY)?
+        defer abandon(move b)
+        a.stage_accounts(two_accounts(), 1)?
+        a.stage_transfers([payment(1)], 1)?
+        commit_all(mut a)?
+        follow(mut b, mut a, 1 << 16)?
+        commit_all(mut b)?
+        b.checkpoint_now()?
+        reopen_replica(mut b, "/follower", ROOMY, true)?
+        a.stage_transfers([payment(2)], 1)?
+        commit_all(mut a)?
+        follow(mut b, mut a, 1 << 16)?
+        for file in ["accounts", "transfers"] { flip_at("/follower/$file", 20, 1)? }
+        // The other is one frame ahead by now, and both pages have changed with it. But its disk
+        // still has them as they were at the start, where nothing was there.
+        let met: u64 = 0
+        let offered: u64 = 0
+        for _ in 0..3u64 {
+            let _ = b.commit_next() catch {
+                Error.Corrupt { file, offset } => {
+                    assert !b.is_broken() && b.applied() == 2 && b.transfer_count() == 1
+                    met += 1
+                    let damage = b.damage_at(file, offset) ?? Damage { page: 0, low: 0, high: 0 }
+                    assert damage.low == 2 && damage.high == 2
+                    let copy = std.bytes.Bytes.new()
+                    if a.offer_page(damage, mut copy)? is .Some(_) { offered += 1 }
+                    break
+                }
+                e => fail e
+            }
+        }
+        assert met == 1 && offered == 0
+        // A third that has not run the last frame has what it takes.
+        let c = open_tuned("/third", .EveryBatch, ROOMY)?
+        defer abandon(move c)
+        follow(mut c, mut a, 1 << 16)?
+        while c.applied() < 2 { let _ = c.commit_next()? }
+        while b.applied() < b.log_end() {
+            let _ = b.commit_next() catch {
+                Error.Corrupt { file, offset } => {
+                    let damage = b.damage_at(file, offset) ?? Damage { page: 0, low: 0, high: 0 }
+                    let copy = std.bytes.Bytes.new()
+                    let have = c.offer_page(damage, mut copy)? ?? Damage { page: 0, low: 9, high: 0 }
+                    assert b.mend_page(have, copy.view_of())?
+                    continue
+                }
+                e => fail e
+            }
+        }
+        assert summary(mut b, 3)? == summary(mut a, 3)? && is_sound(mut b)?
+    }
+}
+
+/// Takes over what is in "/giver", next to the ledger that `receive` of replica_tests.blood made.
+priv fn take_all(variant: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let giver = open_tuned("/data/giver", .EveryBatch, cramped(0))?
+    defer abandon(move giver)
+    let taker = open_tuned(PATH, .EveryBatch, cramped(variant))?
+    defer abandon(move taker)
+    take_over(mut taker, mut giver)?
+    while hand_over(mut taker, giver)? {}
+    taker.finish_receiving()?
+}
+
+/// The power goes at any moment while a replica takes over the ledger of another. It must open as
+/// what it was or as what it is to become, and nothing between.
+test "power loss while a replica takes over a ledger leaves the old one or the new one" (seed: u64, mut random: std.Tape) {
+    let script = provide { std.sys.MemFs, std.sys.Clock.Test } { write_script(mut random)? }
+    let all = script.frames.len()
+    let old = random.pick(all)
+    let over = random.pick(3) == 0
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let count: u64 = 0
+        for round in 0..25u64 {
+            new_disk(0, false)?
+            for target in [(PATH, old), ("/data/giver", all)] {
+                let db = open_tuned(target.0, .EveryBatch, cramped(0))?
+                defer abandon(move db)
+                for n in 0..target.1 { assert db.stage_frames(script.frames[n].view_of())? }
+                db.sync_staged()?
+                commit_all(mut db)?
+                db.checkpoint_now()?
+            }
+            if over { start_over(PATH)? }
+            let before = if over { 0 } else { old }
+            let start = edges()?
+            if round > 0 {
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: start + random.pick(count) + 1, before: random.pick(2) == 0 })?
+            }
+            let done = try {
+                take_all(seed)?
+                true
+            } catch { _ => false }
+            if round == 0 {
+                assert done
+                count = edges()? - start
+            } else {
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: random.pick(1000) })?
+            }
+            let db = open_tuned(PATH, .EveryBatch, cramped(seed))?
+            defer abandon(move db)
+            let at = db.log_end()
+            assert at == all || (!done && at == before)
+            commit_all(mut db)?
+            assert summary(mut db, IDS)? == script.after[at] && is_sound(mut db)?
+        }
+    }
+}

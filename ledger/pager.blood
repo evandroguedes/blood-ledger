@@ -17,6 +17,8 @@ priv const ACCOUNTS_FILE: u64 = 0
 priv const TRANSFERS_FILE: u64 = 1
 /// A checkpoint being written, or being copied to its places.
 priv const CHECKPOINT_FILE: u64 = 2
+/// Pages of a pinned checkpoint that were overwritten since: see snapshot.blood.
+priv const PINNED_FILE: u64 = 0xffff_ffff
 /// The first number for runs. A number is never used twice.
 priv const FIRST_RUN: u64 = 3
 
@@ -58,6 +60,8 @@ priv linear struct Pager {
     stuck: u64
     /// The frames marked `HELD`.
     held: Vec<u32>
+    /// The checkpoint that another replica is copying.
+    pin: Option<Pin>
     scratch: std.bytes.Bytes
 }
 
@@ -78,6 +82,7 @@ priv fn pager_new(dir: str, frames: u64) -> Pager {
         fixed: [0, 0]
         stuck: 0
         held: []
+        pin: .None
         scratch: std.bytes.Bytes.new()
     }
 }
@@ -96,6 +101,7 @@ priv fn file_name(number: u64) -> str {
     if number == ACCOUNTS_FILE { return "accounts" }
     if number == TRANSFERS_FILE { return "transfers" }
     if number == CHECKPOINT_FILE { return "checkpoint.new" }
+    if number == PINNED_FILE { return "pinned" }
     "run-$number"
 }
 
@@ -155,13 +161,34 @@ priv fn start_writing(fd: std.os.Fd, at: u64, len: u64) needs { std.sys.Fs } {
 /// Appends whole pages of a file to `into` and checks them.
 priv fn read_pages(p: Pager, number: u64, first: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let start = into.len()
-    let got = file_read(p, number, first * PAGE, count * PAGE, mut into)?
+    let got = file_read(p, number, first * PAGE, count * PAGE, mut into) catch {
+        // The disk cannot read what it once took. That is damage like any other.
+        std.sys.IoError { kind: .Other { code: 5 }, .. } => {
+            into.truncate(start)
+            unreadable(p, number, first, count)?
+        }
+        e => fail e
+    }
     for n in 0..count {
         let at = start + n * PAGE
         if (n + 1) * PAGE > got || !page_is_good(into.view_range(at, at + PAGE), page_key(number, first + n)) {
             fail Error.Corrupt { file: file_name(number), offset: (first + n) * PAGE }
         }
     }
+}
+
+/// Finds which of the pages cannot be read, and fails with its place.
+@cold
+priv fn unreadable(p: Pager, number: u64, first: u64, count: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let page = std.bytes.Bytes.new()
+    for n in 0..count {
+        page.clear()
+        let _ = file_read(p, number, (first + n) * PAGE, PAGE, mut page) catch {
+            std.sys.IoError { kind: .Other { code: 5 }, .. } => fail Error.Corrupt { file: file_name(number), offset: (first + n) * PAGE }
+            e => fail e
+        }
+    }
+    fail std.sys.IoError { path: file_path(p, number), kind: .Other { code: 5 } }
 }
 
 /// Appends pages of `accounts` or `transfers` to `into` as they are now, whether that is in
