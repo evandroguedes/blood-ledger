@@ -71,11 +71,11 @@ priv struct Healing {
     keeps: Vec<bool>
 }
 
-priv fn healing_new(count: u64, now: u64) -> Healing {
+priv fn healing_new(now: u64) -> Healing {
     Healing {
         page: .None, asks: 0, ask_at: 0, whole: false, behind: false, scrub_at: now,
         giver: NOBODY, tag: 0, serial: 0, kind: DESCRIBE, question: std.bytes.Bytes.new(), sent_at: 0, sent: 0,
-        taker: NOBODY, taker_tag: 0, description: std.bytes.Bytes.new(), taken_at: 0, keeps: Vec.filled(count, false),
+        taker: NOBODY, taker_tag: 0, description: std.bytes.Bytes.new(), taken_at: 0, keeps: [],
     }
 }
 
@@ -88,7 +88,7 @@ pub fn open_replica(dir: str, options: ledger.Options) -> (ledger.Db, Option<str
         ledger.Error.Corrupt { file, offset } => {
             found = .Some("file $file at byte $offset")
             // First of all it must not forget that it has forgotten.
-            save_membership(dir, forgetful(m))?
+            save_membership(dir, forgetful(m.clone()))?
             ledger.start_over(dir)?
             ledger.open(dir, options)?
         }
@@ -98,7 +98,7 @@ pub fn open_replica(dir: str, options: ledger.Options) -> (ledger.Db, Option<str
 }
 
 /// A member that does not know which frames it confirmed, but knows its votes.
-priv fn forgetful(m: Membership) -> Membership { if m.joining { m } else { Membership { joining: true, settled: true, ..m } } }
+priv fn forgetful(move m: Membership) -> Membership { if m.joining { m } else { Membership { joining: true, settled: true, ..m } } }
 
 /// Whether the ledger here is whole and up to what its log says, so that it can run batches.
 pub fn Replica.is_sound(r: Replica) -> bool { r.healing.page is .None && !r.healing.whole && !r.db.is_receiving() }
@@ -121,7 +121,7 @@ pub fn Replica.work(mut r: Replica) -> bool needs { std.sys.Fs, std.sys.Clock } 
 /// Call when the ledger says that it is damaged. A ledger on its own fails with it. A replica sees
 /// to it that it gets well: until `is_sound`, leave everything that needs the ledger undone.
 pub fn Replica.hurt(mut r: Replica, file: str, offset: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
-    if r.count == 1 { fail ledger.Error.Corrupt { file: file.clone(), offset } }
+    if r.alone { fail ledger.Error.Corrupt { file: file.clone(), offset } }
     r.notes.push("found damage in file $file at byte $offset")
     if file.starts_with("log-") && !r.db.is_broken() { return r.forget_log()? }
     if r.db.is_broken() {
@@ -165,7 +165,7 @@ pub fn Replica.hurt(mut r: Replica, file: str, offset: u64) needs { std.sys.Fs }
 
 /// After the ledger was opened again: a log that ends before what was safe on disk was damaged
 /// there, and then this server has forgotten what it confirmed.
-priv fn Replica.look_at_log(mut r: Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Replica.look_at_log(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     let end = r.db.log_end()
     if end < r.synced {
         r.notes.push("the log is damaged from frame $end on")
@@ -174,6 +174,7 @@ priv fn Replica.look_at_log(mut r: Replica) needs { std.sys.Fs } fails { std.sys
     r.synced = end
     r.verified = std.num.min(r.verified, end)
     r.commit = std.num.min(r.commit, end)
+    newest_roster(mut r)?
 }
 
 /// What became of a batch that ran while the ledger was opened again is for the client to ask.
@@ -207,6 +208,7 @@ priv fn Replica.forget(mut r: Replica) needs { std.sys.Fs } fails { std.sys.IoEr
 priv fn Replica.forget_log(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     r.forget()?
     r.db.drop_staged(r.db.applied())?
+    newest_roster(mut r)?
     r.synced = r.db.log_end()
     r.verified = std.num.min(r.verified, r.synced)
     r.commit = r.db.applied()
@@ -216,6 +218,7 @@ priv fn Replica.start_over(mut r: Replica) needs { std.sys.Fs } fails { ledger.E
     r.notes.push("is too damaged to go on, and gets everything from the others")
     r.forget()?
     r.db.start_over()?
+    newest_roster(mut r)?
     r.synced = 0
     r.verified = 0
     r.commit = 0
@@ -233,12 +236,12 @@ priv fn heal(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.
         r.db.scrub(SCRUB_PAGES) catch {
             ledger.Error.Corrupt { file, offset } => {
                 // A ledger on its own goes on as long as nobody needs what is damaged.
-                if r.count == 1 { r.notes.push("the ledger is damaged: file $file at byte $offset. Restore it from a backup") } else { r.hurt(file, offset)? }
+                if r.alone { r.notes.push("the ledger is damaged: file $file at byte $offset. Restore it from a backup") } else { r.hurt(file, offset)? }
             }
             e => fail e
         }
     }
-    if r.count == 1 { return }
+    if r.alone { return }
     if r.healing.page is .Some(_) && r.now >= r.healing.ask_at {
         if r.healing.asks < PAGE_ASKS { r.ask_for_page() } else {
             r.notes.push("nobody has the damaged page as it was here")
@@ -249,7 +252,7 @@ priv fn heal(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.
         // Another can do better, as soon as one has all that this log has.
         let end = r.db.log_end()
         for i in 0..r.count {
-            if i == r.me || r.peers[i].matched < end || r.now >= r.peers[i].heard + r.election_ns { continue }
+            if i == r.me || !r.voter[i] || r.peers[i].matched < end || r.now >= r.peers[i].heard + r.election_ns { continue }
             r.notes.push("gives up leading: its ledger is damaged")
             follow(mut r, NOBODY)
             break
@@ -267,7 +270,7 @@ priv fn Replica.ask_for_page(mut r: Replica) {
     r.healing.asks += 1
     r.healing.ask_at = r.now + r.election_ns / BEATS
     for i in 0..r.count {
-        if i != r.me { push_message(mut r.out[i], PAGE, [r.term, r.me, damage.page, damage.low, damage.high], []) }
+        if i != r.me && r.seated[i] { push_message(mut r.out[i], PAGE, [r.term, r.me, damage.page, damage.low, damage.high], []) }
     }
 }
 
@@ -348,7 +351,7 @@ priv fn on_give(mut r: Replica, r#from: u64, tag: u64, serial: u64, good: bool, 
 
 priv fn Replica.receive_piece(mut r: Replica, data: [u8]) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     // What does not fit is asked for again when the time comes.
-    let taken = if r.healing.kind == DESCRIBE { r.db.receive(data)? } else { r.db.take_piece(data)? }
+    let taken = if r.healing.kind == DESCRIBE { r.receive_description(data)? } else { r.db.take_piece(data)? }
     if !taken { return }
     match r.db.next_piece()? {
         .Some(.Sums { file, first, count }) => r.question(SUMS, file, first, count, [])
@@ -358,6 +361,21 @@ priv fn Replica.receive_piece(mut r: Replica, data: [u8]) needs { std.sys.Fs } f
             r.took_over()?
         }
     }
+}
+
+/// The list of servers comes before the description of the ledger, because the part of the log
+/// that it was in may never come.
+priv fn Replica.receive_description(mut r: Replica, data: [u8]) -> bool needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if data.len() < 16 { return false }
+    let end = 16 + std.bytes.load_u64_le(data, 8)
+    if data.len() < end { return false }
+    let .Some(roster) = load_seats(data[16..end], std.bytes.load_u64_le(data, 0)) else { return false }
+    if roster.version > r.committed_roster.version {
+        r.committed_roster = roster
+        remember(r)?
+        newest_roster(mut r)?
+    }
+    r.db.receive(data[end..])?
 }
 
 priv fn Replica.took_over(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
@@ -396,6 +414,11 @@ priv fn on_take(mut r: Replica, r#from: u64, ask: Ask, list: [u8]) needs { std.s
                 // One at a time. Another waits, unless the one before has gone silent.
                 let busy = r.healing.taker != NOBODY && r.healing.taker != r#from
                 if busy || ask.a > r.db.applied() { return }
+                let seats = std.bytes.Bytes.new()
+                push_seats(mut seats, r.committed_roster)
+                out.push_u64_le(r.committed_roster.version)
+                out.push_u64_le(seats.len())
+                out.push_bytes(seats.view_of())
                 r.db.pin(ask.a, mut out)?
                 r.healing.taker = r#from
                 r.healing.taker_tag = ask.tag
@@ -444,7 +467,7 @@ priv fn Replica.look_after_taker(mut r: Replica) needs { std.sys.Fs } fails { st
     for i in 0..r.count {
         if !r.healing.keeps[i] { continue }
         let p = r.peers[i]
-        if r.role != .Leader || p.matched >= r.db.applied() || r.now >= p.heard + r.election_ns * SILENCE { r.healing.keeps[i] = false } else { low = std.num.min(low, p.matched) }
+        if r.role != .Leader || !r.seated[i] || p.matched >= r.db.applied() || r.now >= p.heard + r.election_ns * SILENCE { r.healing.keeps[i] = false } else { low = std.num.min(low, p.matched) }
     }
     r.db.keep_logs_from(low)
 }

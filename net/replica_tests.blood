@@ -3,8 +3,9 @@
 /// crashes and restarts them, in a different way for every seed. Now and then a server loses its
 /// disk, and a newcomer with an empty one takes its place: never more than a minority at a time,
 /// counting a newcomer until it has caught up. Or some bits of its disk change, whether it runs or
-/// not, and it must notice and mend that with the help of the others. Meanwhile a client keeps asking whoever leads for
-/// transfers and for balances.
+/// not, and it must notice and mend that with the help of the others. In some worlds servers are
+/// added and removed all the time as well, and a lost disk means that its server is removed.
+/// Meanwhile a client keeps asking whoever leads for transfers and for balances.
 ///
 /// Whatever happens, these must hold:
 ///
@@ -18,6 +19,8 @@ namespace ledger_net
 priv const MS: u64 = 1_000_000
 priv const ELECTION_MS: u64 = 100
 priv const WORLD_ACCOUNTS: u64 = 8
+/// How many servers a world can have had.
+priv const SLOTS: u64 = 12
 
 /// Random numbers that do not run out.
 @derive(Copy)
@@ -51,6 +54,8 @@ priv struct Batch {
 priv struct Waiting {
     server: u64
     batch: Batch
+    /// It was asked for a change of the servers instead of a batch.
+    wish: bool = false
 }
 
 /// A read that a leader was asked for and has not answered.
@@ -71,7 +76,7 @@ priv linear struct World {
     count: u64
     lives: Vec<u64>
     packets: Vec<Packet>
-    /// `cut[a * count + b]`: nothing gets from `a` to `b`.
+    /// `cut[a * SLOTS + b]`: nothing gets from `a` to `b`.
     cut: Vec<bool>
     /// How many of 100 messages get lost.
     loss: u64
@@ -102,6 +107,19 @@ priv linear struct World {
     events: u64
     /// How many bits were changed.
     hits: u64
+    // Worlds whose servers change.
+    changes: bool
+    /// What is asked for until someone says that it is done: to add server `count`, or to remove one.
+    joining: bool
+    leaving: u64
+    /// Servers that were removed, and may not know it yet.
+    gone: Vec<bool>
+    /// Servers whose disk is lost, and that nobody has removed yet.
+    dead: Vec<bool>
+    changed: u64
+    /// How many servers had a vote by the last list that was committed, and which list that is.
+    voters: u64
+    version: u64
 }
 
 priv fn World.path(w: World, id: u64) -> str { "/world/server-$id-${w.disks[id]}" }
@@ -111,11 +129,11 @@ priv fn world_new(count: u64, seed: u64, keep_mib: u64, events: u64 = 262_144) -
         live: Vec.new_linear<Replica>()
         ids: []
         count
-        lives: Vec.filled(count, 0)
+        lives: Vec.filled(SLOTS, 0)
         packets: []
-        cut: Vec.filled(count * count, false)
+        cut: Vec.filled(SLOTS * SLOTS, false)
         loss: 0
-        frozen: Vec.filled(count, false)
+        frozen: Vec.filled(SLOTS, false)
         now: 0
         sums: []
         known: []
@@ -129,11 +147,19 @@ priv fn world_new(count: u64, seed: u64, keep_mib: u64, events: u64 = 262_144) -
         reads: []
         answered: 0
         keep_mib
-        disks: Vec.filled(count, 0)
-        fresh: Vec.filled(count, false)
-        damaged: Vec.filled(count, 0)
+        disks: Vec.filled(SLOTS, 0)
+        fresh: Vec.filled(SLOTS, false)
+        damaged: Vec.filled(SLOTS, 0)
         events
         hits: 0
+        changes: false
+        joining: false
+        leaving: NOBODY
+        gone: Vec.filled(SLOTS, false)
+        dead: Vec.filled(SLOTS, false)
+        changed: 0
+        voters: count
+        version: 0
     }
     errdefer world_end(move w)
     for id in 0..count {
@@ -209,7 +235,7 @@ priv fn World.collect(mut w: World, mut r: Replica, id: u64) needs { std.test.As
         while at < bytes.len() {
             let .Whole { header } = next_frame(bytes.view_range(at, bytes.len()), MAX_PEER_BODY) else { return assert false }
             let len = HEADER + header.len
-            let copies: u64 = if w.cut[id * w.count + to] || w.dice.roll(100) < w.loss { 0 } else if w.dice.roll(40) == 0 { 2 } else { 1 }
+            let copies: u64 = if w.cut[id * SLOTS + to] || w.dice.roll(100) < w.loss { 0 } else if w.dice.roll(40) == 0 { 2 } else { 1 }
             for _ in 0..copies {
                 let body = std.bytes.Bytes.with_capacity(header.len)
                 body.push_bytes(bytes.view_range(at + HEADER, at + len))
@@ -249,6 +275,10 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
     w.known[applied] = true
     assert applied <= r.db.log_end() && (r.committed() == applied || !r.is_sound())
     w.fresh[id] = r.is_joining()
+    if r.committed_roster.version > w.version {
+        w.version = r.committed_roster.version
+        w.voters = r.committed_roster.voters()
+    }
     if w.damaged[id] > 0 && r.is_sound() && !r.is_joining() { w.damaged[id] -= 1 }
 
     if r.role() == .Leader {
@@ -257,12 +287,20 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
         w.leaders[r.term()] = id
     }
     for note in r.take_notes() { assert !note.contains("belong") }
+    // Nobody is told that it is out while it is in.
+    assert !r.is_removed() || w.gone[id] || w.leaving == id
 
     if r.take_outcome() is .Some(outcome) {
         let k = w.flights.find_index({ flight => flight.server == id }) ?? w.flights.len()
         assert k < w.flights.len()
         let batch = w.flights[k].batch
+        let wish = w.flights[k].wish
         let _ = w.flights.swap_remove(k) catch { std.NotFound {} => return }
+        if wish {
+            // Otherwise it asks again, and may hear that it is done.
+            if outcome is .Done { .. } { w.wish_granted(r)? }
+            return
+        }
         match outcome {
             .Lost => w.again.push(batch)
             .Done { committed } => match committed {
@@ -308,6 +346,34 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
     }
 }
 
+/// The servers changed as they were asked to.
+priv fn World.wish_granted(mut w: World, r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    w.changed += 1
+    if w.leaving != NOBODY {
+        w.gone[w.leaving] = true
+        w.damaged[w.leaving] = 0
+        w.leaving = NOBODY
+        return
+    }
+    w.joining = false
+    let id = w.count
+    w.count += 1
+    ledger.close(ledger.open(w.path(id))?)?
+    enlist_replica(w.path(id), 7, id, r.roster())?
+}
+
+/// Asks server `id` for the change that is wanted, if any. Answers whether it did.
+priv fn World.wish(mut w: World, mut r: Replica, id: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if (!w.joining && w.leaving == NOBODY) || !r.can_propose() || w.flights.any({ flight => flight.server == id || flight.wish }) { return false }
+    let change = if w.leaving != NOBODY { r.propose_leave(w.leaving)? } else { r.propose_join("server-${w.count}")? }
+    match change {
+        .Proposed { .. } => w.flights.push(Waiting { server: id, batch: Batch { first: 0, count: 0 }, wish: true })
+        .Done { .. } => w.wish_granted(r)?
+        .Refused => return false
+    }
+    true
+}
+
 /// The client asks server `id` for something, if the server is in a state to be asked.
 priv fn World.ask(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
     if r.role() != .Leader { return }
@@ -316,6 +382,7 @@ priv fn World.ask(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs, std
         w.reads.push(Read { server: id, life: w.lives[id], barrier, confirmed: w.confirmed.len() })
         return
     }
+    if w.dice.roll(4) == 0 && w.wish(mut r, id)? { return }
     if !r.can_propose() || w.flights.any({ flight => flight.server == id }) { return }
     let batch = if w.again.len() > 0 {
         w.again.swap_remove(w.dice.roll(w.again.len())) catch { std.NotFound {} => return }
@@ -358,26 +425,28 @@ priv fn World.step(mut w: World, busy: bool) needs { std.sys.Fs, std.sys.Clock, 
 priv fn World.disturb(mut w: World) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     let a = w.dice.roll(w.count)
     let b = (a + 1 + w.dice.roll(w.count - 1)) % w.count
-    match w.dice.roll(if w.events < 1000 { 17 } else { 14 }) {
+    match w.dice.roll(if w.changes { 20 } else if w.events < 1000 { 17 } else { 14 }) {
         14 | 15 | 16 => w.damage(a)?
-        13 => if w.troubled(a) < w.count / 2 { w.replace(a)? }
+        13 => if w.changes { w.lose(a)? } else if w.troubled(a) < w.spare() { w.replace(a)? }
+        17 | 18 => if !w.joining && w.leaving == NOBODY && w.members() < 6 && w.count < SLOTS { w.joining = true }
+        19 => if !w.joining && w.leaving == NOBODY && w.voters > 3 && !w.gone[a] && w.troubled(a) == 0 { w.leaving = a }
         0 | 1 => if w.is_up(a) { w.crash(a)? }
         2 | 3 | 4 => for id in 0..w.count {
-            if !w.is_up(id) && w.dice.roll(2) == 0 { w.start(id)? }
+            if !w.is_up(id) && !w.dead[id] && w.dice.roll(2) == 0 { w.start(id)? }
         }
         5 => {
-            w.cut[a * w.count + b] = true
-            w.cut[b * w.count + a] = true
+            w.cut[a * SLOTS + b] = true
+            w.cut[b * SLOTS + a] = true
         }
-        6 => w.cut[a * w.count + b] = true
+        6 => w.cut[a * SLOTS + b] = true
         7 => for other in 0..w.count {
             // Server `a` is on its own.
-            w.cut[a * w.count + other] = true
-            w.cut[other * w.count + a] = true
+            w.cut[a * SLOTS + other] = true
+            w.cut[other * SLOTS + a] = true
         }
         8 | 9 => {
-            w.cut = Vec.filled(w.count * w.count, false)
-            w.frozen = Vec.filled(w.count, false)
+            w.cut = Vec.filled(SLOTS * SLOTS, false)
+            w.frozen = Vec.filled(SLOTS, false)
         }
         10 => w.frozen[a] = true
         11 => {
@@ -391,14 +460,29 @@ priv fn World.disturb(mut w: World) needs { std.sys.Fs } fails { ledger.Error, s
 /// How many servers besides `a` may have lost something that the cluster counts on.
 priv fn World.troubled(w: World, a: u64) -> u64 {
     let troubled: u64 = 0
-    for id in 0..w.count { if id != a && (w.fresh[id] || w.damaged[id] > 0) { troubled += 1 } }
+    for id in 0..w.count { if id != a && !w.gone[id] && (w.fresh[id] || w.dead[id] || w.damaged[id] > 0) { troubled += 1 } }
     troubled
+}
+
+/// How many servers the cluster has, more or less.
+priv fn World.members(w: World) -> u64 { w.count - w.gone.count({ gone => gone }) }
+
+/// How many servers can have trouble at a time. One that is being removed does not count any more.
+priv fn World.spare(w: World) -> u64 { (w.voters - (if w.leaving != NOBODY { 1 } else { 0 }) - 1) / 2 }
+
+/// The disk of server `a` is lost, and nobody puts another in its place.
+priv fn World.lose(mut w: World, a: u64) needs { std.sys.Fs } fails { ledger.Error } {
+    if w.gone[a] || w.dead[a] || w.joining || w.leaving != NOBODY || w.voters < 4 || w.troubled(a) > 0 { return }
+    if w.is_up(a) { w.crash(a)? }
+    w.dead[a] = true
+    w.damaged[a] = 0
+    w.leaving = a
 }
 
 /// Changes a few bits on the disk of server `a`, unless so many others have trouble with theirs
 /// that the cluster could not help it.
 priv fn World.damage(mut w: World, a: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if w.troubled(a) >= w.count / 2 { return }
+    if w.gone[a] || w.dead[a] || w.troubled(a) >= w.spare() { return }
     w.damaged[a] = 4000
     let up = w.is_up(a)
     for entry in std.sys.Fs.list(w.path(a))? {
@@ -420,22 +504,23 @@ priv fn World.damage(mut w: World, a: u64) needs { std.sys.Fs } fails { std.sys.
 
 /// Whether the cluster is at rest with nothing left to do.
 priv fn World.is_settled(mut w: World) -> bool {
-    if w.flights.len() > 0 || w.again.len() > 0 || w.reads.len() > 0 || w.live.len() < w.count { return false }
+    if w.flights.len() > 0 || w.again.len() > 0 || w.reads.len() > 0 || w.joining || w.leaving != NOBODY || w.live.len() < w.members() { return false }
+    let version = w.live.view_linear()[0].roster().version
     let end = w.live.view_linear()[0].db.log_end()
     for k in 0..w.live.len() {
         let r = w.live.view_linear()[k]
-        if r.db.log_end() != end || r.db.applied() != end || !r.is_sound() || r.is_joining() { return false }
+        if r.db.log_end() != end || r.db.applied() != end || !r.is_sound() || r.is_joining() || !r.is_voter() || r.has_changed(version) { return false }
     }
     true
 }
 
 /// Mends everything, and waits for the servers to agree. They must, and soon.
 priv fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails { ledger.Error, std.sys.IoError } {
-    w.cut = Vec.filled(w.count * w.count, false)
-    w.frozen = Vec.filled(w.count, false)
+    w.cut = Vec.filled(SLOTS * SLOTS, false)
+    w.frozen = Vec.filled(SLOTS, false)
     w.loss = 0
     for id in 0..w.count {
-        if !w.is_up(id) { w.start(id)? }
+        if !w.gone[id] && !w.dead[id] && !w.is_up(id) { w.start(id)? }
     }
     let steps: u64 = 0
     // And they get the time to find all damage.
@@ -443,11 +528,17 @@ priv fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Cl
         w.step(false)?
         // The client still has to ask again for what was lost.
         for id in 0..w.count {
-            if w.again.len() == 0 { break }
+            if w.gone[id] || w.dead[id] {
+                if w.is_up(id) { w.crash(id)? }
+                w.reads.retain({ read => read.server != id })
+                continue
+            }
+            // One that was added just now.
+            if !w.is_up(id) { w.start(id)? }
             let r = w.take(id)?
             {
                 errdefer ledger.abandon(r.stop())
-                if r.can_propose() && !w.flights.any({ flight => flight.server == id }) {
+                if w.wish(mut r, id)? { w.collect(mut r, id) } else if w.again.len() > 0 && r.can_propose() && !w.flights.any({ flight => flight.server == id }) {
                     let batch = w.again.swap_remove(0) catch { std.NotFound {} => Batch { first: 0, count: 0 } }
                     if batch.count == 0 {
                         r.propose_accounts(world_accounts())?
@@ -470,7 +561,9 @@ priv fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Cl
 priv fn World.check(mut w: World) needs { std.sys.Fs, std.test.Asserts } fails { ledger.Error, std.sys.IoError } {
     let ids = Vec.from_fn(w.confirmed.len()) { n => ledger.u128(w.confirmed[n]) }
     let wanted: Vec<ledger.Account> = []
+    let first = true
     for id in 0..w.count {
+        if !w.is_up(id) { continue }
         let r = w.take(id)?
         {
             errdefer ledger.abandon(r.stop())
@@ -481,7 +574,8 @@ priv fn World.check(mut w: World) needs { std.sys.Fs, std.test.Asserts } fails {
                 from = to
             }
             let accounts = r.db.accounts(100)?
-            if id == 0 { wanted = accounts.clone() }
+            if first { wanted = accounts.clone() }
+            first = false
             assert accounts == wanted && accounts.len() == (if w.has_accounts { WORLD_ACCOUNTS } else { 0 })
             assert r.db.audit()?.problems.len() == 0
         }
@@ -516,6 +610,20 @@ test "a cluster loses nothing and never disagrees, whatever fails" (seed: u64, m
     }
 }
 
+test "a cluster loses nothing while servers come and go, whatever fails" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let w = world_new(3 + random.pick(3), seed, if random.pick(2) == 0 { 0 } else { 64 }, 20 + random.pick(200))?
+        w.changes = true
+        defer world_end(move w)
+        for round in 0..50u64 {
+            if round > 0 { w.disturb()? }
+            for _ in 0..50 + w.dice.roll(400) { w.step(true)? }
+        }
+        w.settle()?
+        w.check()?
+    }
+}
+
 test "every server is replaced by a new one in turn, and the ledger stays" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let w = world_new(3, 6, 64)?
@@ -535,7 +643,7 @@ test "every server is replaced by a new one in turn, and the ledger stays" {
             assert w.confirmed.len() > before + 10
         }
         // Not one of the first three disks is left, and nothing that was confirmed is missing.
-        assert w.disks == [1, 1, 1]
+        assert w.disks[0..3] == [1, 1, 1]
         w.settle()?
         w.check()?
     }
@@ -911,8 +1019,8 @@ priv fn World.leader(mut w: World) -> u64 needs { std.sys.Fs, std.sys.Clock, std
 
 priv fn World.isolate(mut w: World, id: u64) {
     for other in 0..w.count {
-        w.cut[id * w.count + other] = true
-        w.cut[other * w.count + id] = true
+        w.cut[id * SLOTS + other] = true
+        w.cut[other * SLOTS + id] = true
     }
 }
 
@@ -949,7 +1057,7 @@ test "a server that hears nothing does not unseat a leader that works" {
         defer world_end(move w)
         let first = w.leader()?
         let deaf = (first + 1) % 3
-        for other in 0..3u64 { w.cut[other * 3 + deaf] = true }
+        for other in 0..3u64 { w.cut[other * SLOTS + deaf] = true }
         for _ in 0..1500u64 { w.step(true)? }
         // It asked for votes all the time, and nobody gave it one.
         assert w.leader()? == first && w.term_of(first) == 1 && w.leaders.len() == 2

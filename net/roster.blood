@@ -1,0 +1,351 @@
+/// Which servers a cluster has, and what each of them must not forget.
+///
+/// The list can change while the cluster works: a leader puts a new list in the log, like a batch.
+/// It counts for a server from the moment that it is in that server's log, before it is committed.
+/// Each list differs from the one before it in one server, and a leader makes the next one only
+/// when the last is committed. So any two majorities that could decide something, one by the old
+/// list and one by the new, share a server, and the cluster never splits in two.
+///
+/// A new server first gets everything that the others have, and has no vote. Once it has caught
+/// up, the leader gives it one with another list. Its number was never used before, so nobody
+/// takes it for a server that was removed.
+namespace ledger_net
+
+/// How many servers a cluster can have at a time. More make it slower, not safer.
+pub const MAX_SERVERS: u64 = 16
+/// No server's number is this high.
+priv const MAX_NUMBER: u64 = 1024
+
+/// One server of a cluster.
+@derive(Eq, Show)
+pub struct Seat {
+    /// Its number, which no other server of the cluster ever had.
+    pub id: u64
+    /// Where it listens, such as `10.0.0.1:7171`. Empty when only `ServerOptions.cluster` says so.
+    pub address: str
+    /// Whether it counts for a majority. One that is still catching up does not.
+    pub voter: bool
+}
+
+/// All servers of a cluster, as of one frame of the log.
+@derive(Eq, Show)
+pub struct Roster {
+    /// The frame that holds the list plus one, or 0 for the list that the cluster began with.
+    pub version: u64
+    /// The number for the next new server.
+    pub next: u64
+    pub seats: Vec<Seat>
+}
+
+/// The servers of a cluster that was made with `count` of them.
+priv fn first_roster(count: u64) -> Roster {
+    Roster { version: 0, next: count, seats: Vec.from_fn(count) { id => Seat { id, address: "", voter: true } } }
+}
+
+pub fn Roster.seat(r: Roster, id: u64) -> Option<Seat> {
+    let i = r.seats.find_index({ seat => seat.id == id })?
+    r.seats.get_cloned(i)
+}
+
+/// How many servers have a vote.
+pub fn Roster.voters(r: Roster) -> u64 { r.seats.count({ seat => seat.voter }) }
+
+/// Whether the server with this number was one of the cluster and is not any more.
+pub fn Roster.is_removed(r: Roster, id: u64) -> bool { id < r.next && !r.seats.any({ seat => seat.id == id }) }
+
+// --- In the log ---
+
+/// Gives numbers below `count` a place in the replica's lists.
+priv fn make_places(mut r: Replica, count: u64) {
+    while r.count < count {
+        r.count += 1
+        r.seated.push(false)
+        r.voter.push(false)
+        r.peers.push(member_new(r.db.log_end(), r.now))
+        r.out.push(std.bytes.Bytes.new())
+        r.answers.push(Answer { heard: false, term: 0, end: 0, leads: false })
+        r.healing.keeps.push(false)
+    }
+}
+
+/// Works out what follows from `r.roster`.
+priv fn seat_all(mut r: Replica) {
+    make_places(mut r, std.num.max(r.me + 1, r.roster.next))
+    for i in 0..r.count {
+        let seat = r.roster.seat(i)
+        let seated = seat is .Some(_)
+        // What the leader knew of this number, if anything, is from before.
+        if seated && !r.seated[i] { r.peers[i] = member_new(r.db.log_end(), r.now) }
+        r.seated[i] = seated
+        r.voter[i] = match seat {
+            .Some(seat) => seat.voter
+            .None => false
+        }
+    }
+}
+
+/// Goes by the last list in the log, or by the last committed one when that is newer. Call it
+/// whenever staged frames came or went.
+priv fn newest_roster(mut r: Replica) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let staged = r.db.staged_servers()
+    let version = if staged.len() > 0 { std.num.max(staged[staged.len() - 1] + 1, r.committed_roster.version) } else { r.committed_roster.version }
+    if version == r.roster.version { return }
+    r.roster = if version == r.committed_roster.version { r.committed_roster.clone() } else { roster_at(mut r, version - 1)? }
+    seat_all(mut r)
+}
+
+priv fn roster_at(mut r: Replica, sequence: u64) -> Roster needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let records = r.db.read_servers(sequence)?
+    load_seats(records.view_of(), sequence + 1) ?? fail ledger.Error.Corrupt { file: "log", offset: 0 }
+}
+
+/// Keeps the list in frame `sequence`, which is committed and about to run. Answers false when it
+/// met damage, and the frame must wait.
+priv fn commit_roster(mut r: Replica, sequence: u64) -> bool needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if sequence + 1 <= r.committed_roster.version { return true }
+    let roster = roster_at(mut r, sequence) catch {
+        ledger.Error.Corrupt { file, offset } => {
+            r.hurt(file, offset)?
+            return false
+        }
+        e => fail e
+    }
+    r.committed_roster = roster
+    remember(r)?
+    newest_roster(mut r)?
+    true
+}
+
+// --- Changing it ---
+
+/// What became of a wish to change the servers.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    /// The leader has proposed it. Wait for `take_outcome`. `id` is the number of the server.
+    Proposed { id: u64 }
+    /// It is so already.
+    Done { id: u64 }
+    /// It would leave the cluster unable to go on, or makes no sense.
+    Refused
+}
+
+/// Adds a server that listens at `address` to the cluster. It has no vote until it has caught up.
+/// Only when `can_propose`.
+pub fn Replica.propose_join(mut r: Replica, address: str) -> Change needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if r.alone || address == "" || address.len() > MAX_ADDRESS { return .Refused }
+    if r.roster.seats.find_index({ seat => seat.address == address }) is .Some(i) {
+        let seat = r.roster.seats[i].clone()
+        if seat.voter { return .Refused }
+        // Whoever asked did not hear the answer. That server has nothing yet.
+        r.peers[seat.id].matched = 0
+        return .Done { id: seat.id }
+    }
+    if r.roster.seats.len() >= MAX_SERVERS || r.roster.next >= MAX_NUMBER { return .Refused }
+    let id = r.roster.next
+    let seats = r.roster.seats.clone()
+    seats.push(Seat { id, address: address.clone(), voter: false })
+    propose_roster(mut r, Roster { version: 0, next: id + 1, seats }, true)?
+    .Proposed { id }
+}
+
+/// Removes a server from the cluster, for good: it can only come back as a new one. Only when
+/// `can_propose`.
+pub fn Replica.propose_leave(mut r: Replica, id: u64) -> Change needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if r.alone { return .Refused }
+    let .Some(seat) = r.roster.seat(id) else { return if r.roster.is_removed(id) { .Done { id } } else { .Refused } }
+    if seat.voter {
+        // Those who stay must be able to agree on it.
+        let stay = r.voter.clone()
+        stay[id] = false
+        let count = stay.count({ stays => stays })
+        if count < 2 || near(r, stay) < count / 2 + 1 { return .Refused }
+    }
+    propose_roster(mut r, Roster { version: 0, next: r.roster.next, seats: r.roster.seats.filter({ seat => seat.id != id }) }, true)?
+    .Proposed { id }
+}
+
+/// Gives servers that have caught up their vote, one at a time.
+priv fn give_votes(mut r: Replica) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    if r.roster.seats.all({ seat => seat.voter }) || !r.can_propose() { return }
+    for i in 0..r.roster.seats.len() {
+        let seat = r.roster.seats[i].clone()
+        let p = r.peers[seat.id]
+        if seat.voter || p.matched < r.commit || r.now >= p.heard + r.election_ns { continue }
+        let seats = r.roster.seats.clone()
+        seats[i].voter = true
+        r.notes.push("server ${seat.id} has caught up, and gets a vote")
+        return propose_roster(mut r, Roster { version: 0, next: r.roster.next, seats }, false)?
+    }
+}
+
+/// Puts the list in the log. `asked` tells whether someone waits for the outcome.
+priv fn propose_roster(mut r: Replica, roster: Roster, asked: bool) needs { std.sys.Fs, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    let sequence = r.db.log_end()
+    let records = std.bytes.Bytes.new()
+    push_seats(mut records, roster)
+    r.db.stage_servers(records.view_of(), r.term) catch {
+        std.sys.IoError { path, kind } => {
+            could_not_stage(mut r)
+            fail std.sys.IoError { path, kind }
+        }
+        e => fail e
+    }
+    newest_roster(mut r)?
+    if asked { r.proposal = sequence }
+    send_all(mut r, false)?
+    r.sync()?
+}
+
+// --- As bytes ---
+
+/// What fits in a record next to its other fields.
+priv const MAX_ADDRESS: u64 = 96
+
+/// Appends one record of `ledger.RECORD` bytes per server.
+priv fn push_seats(mut out: std.bytes.Bytes, r: Roster) {
+    for seat in r.seats {
+        let start = out.len()
+        for value in [seat.id, if seat.voter { 1 } else { 0 }, r.next, seat.address.len()] { out.push_u64_le(value) }
+        out.push_str(seat.address)
+        out.resize(start + ledger.RECORD, 0)
+    }
+}
+
+/// `.None` when these records make no sense.
+priv fn load_seats(bytes: [u8], version: u64) -> Option<Roster> {
+    let count = bytes.len() / ledger.RECORD
+    if count == 0 || count > MAX_SERVERS || bytes.len() % ledger.RECORD != 0 { return .None }
+    let next = std.bytes.load_u64_le(bytes, 16)
+    let seats: Vec<Seat> = []
+    for i in 0..count {
+        let at = i * ledger.RECORD
+        let id = std.bytes.load_u64_le(bytes, at)
+        let len = std.bytes.load_u64_le(bytes, at + 24)
+        if id >= next || next > MAX_NUMBER || len > MAX_ADDRESS || seats.any({ seat => seat.id == id }) { return .None }
+        seats.push(Seat { id, address: std.text.from_utf8_lossy(bytes[at + 32..at + 32 + len]), voter: std.bytes.load_u64_le(bytes, at + 8) == 1 })
+    }
+    .Some(Roster { version, next, seats })
+}
+
+// --- What a replica must not forget ---
+
+priv const REPLICA_MAGIC: u64 = 0x3241_4349_4c50_4552
+/// The file as it was before the servers could change, in `OLD_BYTES`.
+priv const OLD_MAGIC: u64 = 0x3141_4349_4c50_4552
+priv const OLD_BYTES: u64 = 64
+/// The file holds everything twice, this far apart, so that it survives damage in one place.
+priv const COPY_AT: u64 = 4096
+priv const MEMBER_HEAD: u64 = 72
+
+/// Which cluster a ledger's directory belongs to, and what its replica promised.
+@derive(Eq, Show)
+pub struct Membership {
+    /// A number of your choice that all servers of the cluster share, so that servers of
+    /// different clusters refuse each other.
+    pub cluster: u64
+    /// Which of the cluster's servers this is, from 0.
+    pub index: u64
+    pub term: u64
+    pub voted: u64
+    /// It takes the place of a server whose disk was lost and has not caught up, and whether it
+    /// knows the cluster's term yet.
+    pub joining: bool = false
+    pub settled: bool = false
+    /// The newest list of servers that is committed.
+    pub roster: Roster
+}
+
+priv const JOINING: u64 = 1
+priv const SETTLED: u64 = 2
+
+/// Makes the ledger in `dir` a replica of a cluster. Do it once for each server, before its first
+/// start, with the same `cluster` and `count` and another `index`. `term` is the ledger's
+/// `last_term()`: 0 unless the ledger was a replica before, of a cluster that is given up. The
+/// new cluster then counts its terms on from there, so that its log tells old frames from new.
+pub fn format_replica(dir: str, cluster: u64, index: u64, count: u64, term: u64 = 0) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if count < 2 || count > MAX_SERVERS || index >= count { fail ledger.Error.Replica }
+    if std.sys.Fs.exists("$dir/replica")? { fail ledger.Error.Replica }
+    save_membership(dir, Membership { cluster, index, term, voted: NOBODY, roster: first_roster(count) })?
+}
+
+/// Makes the new and empty ledger in `dir` the server `index` of a running cluster that has just
+/// added it with `Replica.propose_join`. `roster` is the list that came of it.
+pub fn enlist_replica(dir: str, cluster: u64, index: u64, roster: Roster) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    if roster.seat(index) is .None || std.sys.Fs.exists("$dir/replica")? { fail ledger.Error.Replica }
+    save_membership(dir, Membership { cluster, index, term: 0, voted: NOBODY, roster: roster.clone() })?
+}
+
+/// Makes the ledger in `dir` take the place of server `index`, whose disk is lost for good. The
+/// ledger is a new, empty one, or a copy of another server's directory that was made while that
+/// server was stopped. The server that was `index` before must never start again.
+///
+/// The newcomer joins while all the other servers are up, and has no vote until it has caught up.
+/// A cluster whose servers have changed since it was made takes only a copy. It can do without
+/// either: remove the lost server and add a new one.
+pub fn join_replica(dir: str, cluster: u64, index: u64, count: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let term: u64 = 0
+    let roster = first_roster(count)
+    if load_membership(dir)? is .Some(old) {
+        if old.cluster != cluster { fail ledger.Error.Replica }
+        term = old.term
+        roster = old.roster
+    }
+    if roster.seats.len() < 2 || roster.seats.len() > MAX_SERVERS || roster.seat(index) is .None { fail ledger.Error.Replica }
+    save_membership(dir, Membership { cluster, index, term, voted: NOBODY, joining: true, roster })?
+}
+
+/// What the directory of a replica says about it, or `.None` when it is a ledger on its own.
+pub fn load_membership(dir: str) -> Option<Membership> needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+    let path = "$dir/replica"
+    if !std.sys.Fs.exists(path)? { return .None }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, COPY_AT * 2, mut bytes)?
+    if old_membership(bytes.view_of()) is .Some(m) { return .Some(m) }
+    for at in [0u64, COPY_AT] {
+        if at < bytes.len() && membership_at(bytes.view_range(at, bytes.len())) is .Some(m) { return .Some(m) }
+    }
+    fail ledger.Error.Corrupt { file: "replica", offset: 0 }
+}
+
+priv fn membership_at(b: [u8]) -> Option<Membership> {
+    if b.len() < MEMBER_HEAD || std.bytes.load_u64_le(b, 0) != REPLICA_MAGIC { return .None }
+    let f = Vec.from_fn(MEMBER_HEAD / 8) { i => std.bytes.load_u64_le(b, i * 8) }
+    let (count, flags) = (f[7], f[5])
+    if count > MAX_SERVERS { return .None }
+    let end = MEMBER_HEAD + count * ledger.RECORD
+    // The checksum covers all but itself.
+    if b.len() < end || f[8] != std.hash.xxh64(b[MEMBER_HEAD..end], std.hash.xxh64(b[0..MEMBER_HEAD - 8], 0)) { return .None }
+    let roster = load_seats(b[MEMBER_HEAD..end], f[6])?
+    .Some(Membership { cluster: f[1], index: f[2], term: f[3], voted: f[4], joining: flags & JOINING != 0, settled: flags & SETTLED != 0, roster })
+}
+
+priv fn old_membership(b: [u8]) -> Option<Membership> {
+    if b.len() != OLD_BYTES || std.bytes.load_u64_le(b, 0) != OLD_MAGIC || std.bytes.load_u64_le(b, 56) != std.hash.xxh64(b[0..56], 0) { return .None }
+    let f = Vec.from_fn(7) { i => std.bytes.load_u64_le(b, i * 8) }
+    if f[3] < 2 || f[3] > MAX_SERVERS || f[2] >= f[3] { return .None }
+    .Some(Membership { cluster: f[1], index: f[2], term: f[4], voted: f[5], joining: f[6] & JOINING != 0, settled: f[6] & SETTLED != 0, roster: first_roster(f[3]) })
+}
+
+/// Replaces the file in one step: after a crash it is the old one or the new one, never half.
+priv fn save_membership(dir: str, m: Membership) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seats = std.bytes.Bytes.new()
+    push_seats(mut seats, m.roster)
+    let flags = (if m.joining { JOINING } else { 0 }) | (if m.settled { SETTLED } else { 0 })
+    let bytes = std.bytes.Bytes.with_capacity(COPY_AT * 2)
+    for copy in 0..2u64 {
+        bytes.resize(copy * COPY_AT, 0)
+        for value in [REPLICA_MAGIC, m.cluster, m.index, m.term, m.voted, flags, m.roster.version, m.roster.seats.len()] { bytes.push_u64_le(value) }
+        let sum = std.hash.xxh64(seats.view_of(), std.hash.xxh64(bytes.view_range(copy * COPY_AT, bytes.len()), 0))
+        bytes.push_u64_le(sum)
+        bytes.push_bytes(seats.view_of())
+    }
+    let path = "$dir/replica.new"
+    let file = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, 0, bytes.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+    std.sys.Fs.rename(path, "$dir/replica")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}

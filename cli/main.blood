@@ -191,8 +191,8 @@ pub fn run(command: Command)
             }
             let member: Option<ledger_net.Membership> = if std.sys.Fs.exists(path)? { ledger_net.load_membership(path)? } else { .None }
             match member {
-                .Some(m) => if servers.len() != m.count {
-                    fail Failure { message: "this ledger is server ${m.index} of a cluster of ${m.count}: start it with --cluster and their ${m.count} addresses" }
+                .Some(m) => if servers.len() != m.roster.seats.len() {
+                    fail Failure { message: "this ledger is server ${m.index} of a cluster of ${m.roster.seats.len()}: start it with --cluster and their ${m.roster.seats.len()} addresses" }
                 }
                 .None => if servers.len() > 0 { fail Failure { message: "this ledger is not one of a cluster yet: run format on it first" } }
             }
@@ -213,7 +213,7 @@ pub fn run(command: Command)
         .Format { path, replica, replicas, cluster_id } => {
             if replicas < 2 || replica >= replicas { fail Failure { message: "--replicas must be 2 or more, and --replica less than it: 0 to ${replicas.saturating_sub(1)}" } }
             if std.sys.Fs.exists(path)? && ledger_net.load_membership(path)? is .Some(m) {
-                fail Failure { message: "this ledger is already server ${m.index} of a cluster of ${m.count}" }
+                fail Failure { message: "this ledger is already server ${m.index} of a cluster of ${m.roster.seats.len()}" }
             }
             // An empty directory becomes an empty ledger. One with a ledger keeps what it has.
             let db = ledger.open(path)?
@@ -227,11 +227,11 @@ pub fn run(command: Command)
             match copy {
                 .Some(m) => {
                     // A copy of another server's directory, made while that server was stopped.
-                    if replicas is .Some(n) && n != m.count { fail Failure { message: "this is a copy from a cluster of ${m.count} servers, not of $n" } }
+                    if replicas is .Some(n) && n != m.roster.seats.len() { fail Failure { message: "this is a copy from a cluster of ${m.roster.seats.len()} servers, not of $n" } }
                     if cluster_id is .Some(id) && id != m.cluster { fail Failure { message: "this is a copy from the cluster with the number ${m.cluster}, not $id" } }
-                    if replica >= m.count { fail Failure { message: "--replica must be less than the number of servers: 0 to ${m.count - 1}" } }
+                    if replica >= m.roster.seats.len() { fail Failure { message: "--replica must be less than the number of servers: 0 to ${m.roster.seats.len() - 1}" } }
                     ledger.close(ledger.open(path)?)?
-                    ledger_net.join_replica(path, m.cluster, replica, m.count)?
+                    ledger_net.join_replica(path, m.cluster, replica, m.roster.seats.len())?
                 }
                 .None => {
                     let count = replicas ?? fail Failure { message: "a new directory needs --replicas, and --cluster-id if the cluster has a number" }

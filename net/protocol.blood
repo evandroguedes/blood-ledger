@@ -75,6 +75,8 @@ priv const PAGE_REPLY: u16 = 28
 /// A server asks for a piece of the leader's whole ledger, and gets it.
 priv const TAKE: u16 = 29
 priv const GIVE: u16 = 30
+/// A server tells one that was removed from the cluster that it was.
+priv const GONE: u16 = 31
 priv const PENDING: [ledger.PendingStatus; 5] = [.None, .Pending, .Posted, .Voided, .Expired]
 
 @derive(Copy)
