@@ -266,6 +266,7 @@ priv fn find_accounts(mut s: State, keys: Vec<Key>, mut rows: Vec<u64>) needs { 
     while size < s.known.most && size < s.accounts * 2 { size *= 2 }
     if size > s.known.entries.len() { s.known.entries = known_entries(size) }
     let mask = size - 1
+    recent_expect(mut s.account_index.recent, keys)
     let unknown: Vec<Key> = []
     let places: Vec<u64> = []
     for i in 0..keys.len() {
@@ -287,7 +288,7 @@ priv fn find_accounts(mut s: State, keys: Vec<Key>, mut rows: Vec<u64>) needs { 
     }
     if unknown.len() == 0 { return }
     let found: Vec<u64> = []
-    index_find_old(mut s.pager, s.account_index, unknown, mut found)?
+    index_find_old(mut s.pager, mut s.account_index, unknown, mut found)?
     for i in 0..unknown.len() {
         if found[i] == NOT_FOUND { continue }
         let at = key_hash(unknown[i]) & mask
@@ -302,7 +303,7 @@ priv fn prepare_accounts(mut s: State, events: [Account]) needs { std.sys.Fs } f
     let b = std.mem.take(mut s.batch)
     b.keys.clear()
     for a in events { b.keys.push(key_of(a.id)) }
-    index_find_old(mut s.pager, s.account_index, b.keys, mut b.same)?
+    index_find_old(mut s.pager, mut s.account_index, b.keys, mut b.same)?
     b.pages.clear()
     b.clashes.clear()
     if events.len() > 0 && events[0].flags.imported {
@@ -343,7 +344,7 @@ priv fn prepare_transfers(mut s: State, events: [Transfer]) needs { std.sys.Fs }
         b.account_keys.push(key_of(t.credit_account_id))
         if !t.pending_id.is_zero() { two_phase = true }
     }
-    index_find_old(mut s.pager, s.transfer_index, b.keys, mut b.same)?
+    index_find_old(mut s.pager, mut s.transfer_index, b.keys, mut b.same)?
     find_accounts(mut s, b.account_keys, mut b.account_rows)?
     b.pages.clear()
     b.clashes.clear()
@@ -354,7 +355,7 @@ priv fn prepare_transfers(mut s: State, events: [Transfer]) needs { std.sys.Fs }
     for row in b.same { if row < FAILED_ID { want_page(s, mut b.pages, transfer_page(row)) } }
     if two_phase {
         for t in events { b.pending_keys.push(key_of(t.pending_id)) }
-        index_find_old(mut s.pager, s.transfer_index, b.pending_keys, mut b.pending)?
+        index_find_old(mut s.pager, mut s.transfer_index, b.pending_keys, mut b.pending)?
         for row in b.pending { if row < FAILED_ID { want_page(s, mut b.pages, transfer_page(row)) } }
         page_load_all(mut s.pager, mut b.pages)?
         b.pages.clear()
@@ -406,7 +407,6 @@ priv fn create_accounts(mut s: State, events: [Account], timestamp: u64) -> Vec<
 {
     let results = Vec.with_capacity<AccountResult>(events.len())
     let first = timestamp - events.len() + 1
-    recent_reserve(mut s.account_index.recent, events.len())
     let chain = Chain {}
     for i in 0..events.len() {
         let event = events[i]
@@ -447,7 +447,6 @@ priv fn create_transfers(mut s: State, events: [Transfer], timestamp: u64) -> Ve
 {
     let results = Vec.with_capacity<TransferResult>(events.len())
     let first = timestamp - events.len() + 1
-    recent_reserve(mut s.transfer_index.recent, events.len())
     let chain = Chain {}
     for i in 0..events.len() {
         let event = events[i]
@@ -940,7 +939,7 @@ priv fn expire(mut s: State, rows: Vec<u64>, done: Key, timestamp: u64, noted: b
 /// Finds transfers by id, with `NOT_FOUND` or `FAILED_ID` for those that do not exist.
 priv fn find_transfers(mut s: State, keys: Vec<Key>) -> Vec<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let rows: Vec<u64> = []
-    index_find_old(mut s.pager, s.transfer_index, keys, mut rows)?
+    index_find_old(mut s.pager, mut s.transfer_index, keys, mut rows)?
     for i in 0..keys.len() {
         if rows[i] == NOT_FOUND { rows[i] = recent_find(s.transfer_index.recent, keys[i]) }
     }

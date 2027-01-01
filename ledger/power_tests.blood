@@ -181,3 +181,33 @@ test "a full or failing disk loses nothing that was confirmed" (seed: u64, mut r
         }
     }
 }
+
+/// The program ends because its disk failed it, and starts again. What it finds then may be newer
+/// than what is on the disk, and the power may go before the disk has caught up.
+test "power loss after any failed write, sync or rename keeps every confirmed batch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let life = Life { big: false, steps: [
+            Step { seconds: 1, batch: [payment(2), payment(3)], checkpoint: true, imported: false }
+            Step { seconds: 1, batch: [payment(4), payment(5)], checkpoint: true, imported: false }
+        ] }
+        new_disk(0, false)?
+        let confirmed: u64 = 0
+        let notes: Vec<Noted> = []
+        live(life, mut confirmed, mut notes, true)?
+        let count = edges()?
+        for at in 1..=count {
+            for seed in 0..8u64 {
+                new_disk(0, false)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: seed % 2 == 0 })
+                confirmed = 0
+                let unused: Vec<Noted> = []
+                live(life, mut confirmed, mut unused, false) catch { _ => {} }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                // Opening it copies pages to their places, and a crash may keep any part of that.
+                abandon(open_tuned(PATH, .EveryBatch, TINY)?)
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                assert recovers(notes, confirmed)?
+            }
+        }
+    }
+}

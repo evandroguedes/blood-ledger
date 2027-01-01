@@ -4,7 +4,9 @@
 /// A run is a sequence of 1 MiB segments. Each segment has, in this order:
 ///
 ///     1 fence page     the first key of each of its data pages
-///     filter pages     a Bloom filter that rules out about 99 in 100 keys that are not here
+///     filter pages     a Bloom filter that rules out about 99 in 100 keys that are not here.
+///                      Runs of tags have the room but leave it empty, because nobody asks them
+///                      for a single key
 ///     data pages       170 entries of 24 bytes each
 ///
 /// The last segment may be shorter. After it come the first keys of all segments, which stay in
@@ -237,13 +239,15 @@ priv struct RunWriter {
     fences: Vec<Key>
     written: u64
     last: Key
+    /// Whether to fill the filters.
+    filter: bool
 }
 
-priv fn run_create(mut p: Pager) -> RunWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_create(mut p: Pager, filter: bool) -> RunWriter needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = p.next_file
     p.next_file += 1
     file_open(mut p, file, .ReadWriteCreateTrunc)?
-    RunWriter { file, entries: Vec.with_capacity<Entry>(SEGMENT_ENTRIES), fences: [], written: 0, last: ZERO_KEY }
+    RunWriter { file, entries: Vec.with_capacity<Entry>(SEGMENT_ENTRIES), fences: [], written: 0, last: ZERO_KEY, filter }
 }
 
 priv fn write_segment(mut p: Pager, mut w: RunWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -261,9 +265,11 @@ priv fn write_segment(mut p: Pager, mut w: RunWriter) needs { std.sys.Fs } fails
         put_key(mut out, at, entry.key)
         out.put_u64_le(at + 16, entry.value)
         if i % ENTRIES_PER_PAGE == 0 { put_key(mut out, i / ENTRIES_PER_PAGE * 16, entry.key) }
-        let hash = key_hash(entry.key)
-        let block = filter_block(hash, filters)
-        filter_add(mut out, PAGE + block / FILTER_BLOCKS_PER_PAGE * PAGE + block % FILTER_BLOCKS_PER_PAGE * 64, hash)
+        if w.filter {
+            let hash = key_hash(entry.key)
+            let block = filter_block(hash, filters)
+            filter_add(mut out, PAGE + block / FILTER_BLOCKS_PER_PAGE * PAGE + block % FILTER_BLOCKS_PER_PAGE * 64, hash)
+        }
     }
     seal_pages(mut out, w.file, first_page)
     file_write(p, w.file, first_page * PAGE, out.view_of())?
