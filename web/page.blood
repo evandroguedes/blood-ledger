@@ -152,7 +152,8 @@ details th:first-child, details td:first-child { padding-left: 0; }
 .t-account dd { text-align: right; font-size: 18px; font-weight: 600; }
 .t-account dt { color: var(--ink-2); align-self: center; }
 .t-account .balance { grid-column: 1 / -1; padding: 12px 20px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
-.balance b { font-size: 18px; }
+.balance span { min-width: 0; }
+.balance b { font-size: 18px; overflow-wrap: anywhere; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 24px; padding: 16px 20px; }
 .facts dt { color: var(--ink-2); }
 .note { border: 1px solid var(--critical); border-radius: 8px; padding: 12px 20px; background: var(--surface); }
@@ -172,6 +173,53 @@ dialog form { display: grid; gap: 14px; }
   .t-account dl { grid-template-columns: 1fr; gap: 0; }
   .t-account dd { text-align: left; margin-bottom: 6px; overflow-wrap: anywhere; }
   .t-account dl + dl, .t-account dl + dl dd { text-align: right; }
+  /* Each row as a card. What is on the left may take the free third column, so the second stays next to the first. */
+  .cards, .cards tbody { display: block; }
+  .cards thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .cards tr { display: grid; grid-template-columns: auto auto 1fr auto; gap: 2px 8px; align-items: baseline; padding: 10px 20px; border-top: 1px solid var(--line); }
+  .cards td, .cards td:first-child, .cards td:last-child { padding: 0; border: 0; text-align: left; white-space: normal; grid-column: 1 / 4; }
+  .cards td:empty { display: none; }
+  .cards td::before { content: attr(data-name) " "; content: attr(data-name) " " / ""; color: var(--ink-2); font-size: 13px; font-weight: 400; }
+  .cards a { white-space: nowrap; }
+  .cards .number { overflow-wrap: anywhere; }
+  .cards time { color: var(--ink-2); font-size: 13px; }
+  details .cards tr { padding-inline: 0; }
+  details :is(th, td) { padding-inline: 6px; }
+  details th { white-space: normal; }
+
+  :is(.transfers, .own) td:nth-child(2), .accounts td:nth-child(1), .servers td:nth-child(-n + 3) { grid-row: 1; }
+  .transfers td:nth-child(5), .own td:is(:nth-child(4), :nth-child(5)), .accounts td:nth-child(6) { grid-area: 1 / 4; font-weight: 600; text-align: right; justify-self: end; max-width: calc(100vw - 232px); }
+  .transfers td:is(:nth-child(-n + 3), :nth-child(5), :nth-child(7))::before, .own td:is(:first-child, :nth-child(2), :last-child)::before,
+  .accounts td:is(:first-child, :nth-child(6), :last-child)::before, .servers td:is(:nth-child(2), :nth-child(3))::before, .balances td:first-child::before { content: none; }
+
+  .transfers td:nth-child(3) { grid-area: 2 / 1; }
+  .transfers td:nth-child(4) { grid-area: 2 / 2 / auto / 5; }
+  .transfers td:nth-child(4)::before { content: "→ "; content: "→ " / ""; font-size: inherit; }
+  .transfers td:nth-child(6) { grid-row: 3; }
+  .transfers td:nth-child(7) { grid-area: 3 / 4; text-align: right; }
+  .transfers td:nth-child(1) { grid-area: 4 / 1 / auto / 5; }
+
+  .own td:nth-child(3) { grid-row: 2; }
+  .own td:nth-child(6) { grid-area: 2 / 4; text-align: right; }
+  .own td:nth-child(1) { grid-area: 3 / 1 / auto / 5; }
+
+  .accounts td:nth-child(4), .servers td:nth-child(5), .balances td:nth-child(2) { grid-row: 2; }
+  .accounts td:nth-child(5), .servers td:nth-child(4), .balances td:nth-child(3) { grid-area: 2 / 4; text-align: right; }
+  .accounts td:nth-child(2) { grid-area: 3 / 1; }
+  .accounts td:nth-child(3) { grid-area: 3 / 2; }
+  .accounts td:nth-child(7) { grid-area: 3 / 3 / auto / 5; text-align: right; }
+
+  .servers td:nth-child(1) { grid-column: 1; }
+  .servers td:nth-child(2) { grid-column: 2 / 4; }
+  .servers td:nth-child(3) { grid-column: 4; }
+  .servers td:nth-child(6) { grid-row: 3; }
+  .servers td:nth-child(7) { grid-area: 3 / 4; text-align: right; }
+
+  .balances td:nth-child(4) { grid-row: 3; }
+  .balances td:nth-child(5) { grid-area: 3 / 4; text-align: right; }
+}
+@media (max-width: 359px) {
+  .cards a { white-space: normal; overflow-wrap: anywhere; }
 }
 "##
 
@@ -275,11 +323,14 @@ function link(kind, id, whole = false) {
   return el('a', { href: `#/${kind}/${id}`, title: id }, text)
 }
 
-function table(columns, rows, caption) {
-  const cells = (row, tag) => row.map((cell, i) => el(tag, { class: columns[i].startsWith('>') ? 'number' : undefined, scope: tag === 'th' ? 'col' : undefined }, cell))
-  return el('div', { class: 'scroll' }, el('table', { 'aria-label': caption },
-    el('thead', {}, el('tr', {}, cells(columns.map((name) => name.replace('>', '')), 'th'))),
-    el('tbody', {}, rows.map((row) => el('tr', {}, cells(row, 'td'))))))
+/** A table. On a phone each row is a card, which the style sheet lays out by the name in `card`. */
+function table(columns, rows, caption, card) {
+  const names = columns.map((name) => name.replace('>', ''))
+  // Browsers forget that it is a table when it isn't laid out as one, so the roles say it.
+  const cells = (row, tag) => row.map((cell, i) => el(tag, { class: columns[i].startsWith('>') ? 'number' : undefined, scope: tag === 'th' ? 'col' : undefined, role: tag === 'th' ? 'columnheader' : 'cell', 'data-name': tag === 'td' ? names[i] : undefined }, cell))
+  return el('div', { class: 'scroll' }, el('table', { 'aria-label': caption, class: card && `cards ${card}`, role: 'table' },
+    el('thead', { role: 'rowgroup' }, el('tr', { role: 'row' }, cells(names, 'th'))),
+    el('tbody', { role: 'rowgroup' }, rows.map((row) => el('tr', { role: 'row' }, cells(row, 'td'))))))
 }
 
 const top = (title, ...rest) => el('div', { class: 'top' }, el('h2', {}, title), ...rest)
@@ -477,9 +528,9 @@ function balanceText(a) {
 }
 
 /** A list that grows with a button, by following `next`. Answers the section and how many rows it has. */
-async function list(path, name, columns, row, title, none) {
+async function list(path, name, columns, row, title, none, card = name) {
   const first = await ask(path)
-  const box = table(columns, first[name].map(row), title)
+  const box = table(columns, first[name].map(row), title, card)
   const section = el('section', {}, top(title), box)
   const empty = el('p', { class: 'empty' }, none)
   if (first[name].length === 0 && !first.next) {
@@ -532,13 +583,13 @@ async function overview() {
     }
     line.draw([...speeds])
     if (rows.parentElement.open) rows.replaceChildren(table(['Time', '>Transfers a second', '>Server load'], speeds.toReversed().map((point) => [clock(point.at), short(point.value), `${Math.round(point.load)}%`]), 'Transfers a second'))
-    servers.replaceChildren(top(status.servers.length > 1 ? 'Servers' : 'Server'), table(['Server', 'Address', 'State', '>Batches behind', '>Transfers', '>Clients', 'Up for'], serverRows(status), 'Servers'))
+    servers.replaceChildren(top(status.servers.length > 1 ? 'Servers' : 'Server'), table(['Server', 'Address', 'State', '>Batches behind', '>Transfers', '>Clients', 'Up for'], serverRows(status), 'Servers', 'servers'))
     if (!leader || busy) return
     busy = true
     try {
       const { transfers } = await ask('/v1/transfers?reversed=true&limit=15')
       while (latest.childNodes.length > 1) latest.lastChild.remove()
-      latest.append(transfers.length ? table(TRANSFERS, transfers.map(transferRow), 'Latest transfers') : el('p', { class: 'empty' }, 'No money has moved yet.'))
+      latest.append(transfers.length ? table(TRANSFERS, transfers.map(transferRow), 'Latest transfers', 'transfers') : el('p', { class: 'empty' }, 'No money has moved yet.'))
     } catch { /* The state at the top says what is wrong. */ }
     busy = false
   }
@@ -597,14 +648,14 @@ async function account(id) {
       const line = chart('Balance over time', true)
       line.draw(balances.toReversed().map((b) => ({ at: millis(b.timestamp), value: Number(worth(b)), text: worth(b).toLocaleString(), when: time(b.timestamp).textContent })))
       parts.push(el('section', {}, top('Balance over time', el('span', { class: 'quiet' }, `${credit ? 'Credits minus debits' : 'Debits minus credits'}, after each of the last ${balances.length} changes`)), line.figure,
-        el('details', {}, el('summary', {}, 'Show as a table'), table(['Time', '>Debits', '>Credits', '>Debits on hold', '>Credits on hold'], balances.map((b) => [time(b.timestamp), number(b.debits_posted), number(b.credits_posted), number(b.debits_pending), number(b.credits_pending)]), 'Balance over time'))))
+        el('details', {}, el('summary', {}, 'Show as a table'), table(['Time', '>Debits', '>Credits', '>Debits on hold', '>Credits on hold'], balances.map((b) => [time(b.timestamp), number(b.debits_posted), number(b.credits_posted), number(b.debits_pending), number(b.credits_pending)]), 'Balance over time', 'balances'))))
     }
   }
   const row = (t) => {
     const debit = t.debit_account_id === a.id
     return [time(t.timestamp), link('transfer', t.id), link('account', debit ? t.credit_account_id : t.debit_account_id), debit ? number(t.amount) : '', debit ? '' : number(t.amount), kindOf(t)]
   }
-  parts.push(await list(`/v1/accounts/${id}/transfers?limit=50`, 'transfers', ['Time', 'Transfer', 'Other account', '>Debit', '>Credit', 'Kind'], row, 'Its transfers, newest first', 'No money has moved here yet.'))
+  parts.push(await list(`/v1/accounts/${id}/transfers?limit=50`, 'transfers', ['Time', 'Transfer', 'Other account', '>Debit', '>Credit', 'Kind'], row, 'Its transfers, newest first', 'No money has moved here yet.', 'own'))
   parts.push(facts([['Ledger', `${a.ledger}`], ['Code', `${a.code}`], flagsOf(a), ...userData(a), ['Created', time(a.timestamp)]]))
   return { title: `Account ${id}`, parts }
 }
