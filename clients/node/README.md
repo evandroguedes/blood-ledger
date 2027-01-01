@@ -49,7 +49,8 @@ show how to do common things.
 ## Good to know
 
 - **Ids, amounts and timestamps are `BigInt`** (`5000n`), because they can be larger than a JavaScript number holds. You
-  can pass ordinary whole numbers up to 2^53, and a `Date` for a time. `JSON.stringify` can't write a `BigInt`: use `String(amount)`.
+  can pass ordinary whole numbers up to 2^53, and a `Date` for a time. `JSON.stringify` can't write a `BigInt`: use
+  `String(amount)`.
 - **One client per process is enough.** It uses one connection, and calls can overlap: `Promise.all` over many calls is
   fast, because the server puts them into one batch.
 - **When the connection breaks**, the client connects again and repeats what was not answered. A payment that went

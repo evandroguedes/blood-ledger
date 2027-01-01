@@ -163,7 +163,8 @@ Each one takes about 110 bytes on disk. An account without the flag has none, an
 ## Changes
 
 `changes(after, limit)` answers what happened in the ledger after the timestamp `after`, oldest first. 0 starts from the
-beginning. For the next ones, pass the last `timestamp` you got. An empty answer means that nothing else has happened yet.
+beginning. For the next ones, pass the last `timestamp` you got. An empty answer means that nothing else has happened
+yet.
 
 | Field | Meaning |
 |---|---|

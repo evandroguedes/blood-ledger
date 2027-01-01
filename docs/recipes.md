@@ -239,12 +239,13 @@ await client.createTransfers([
 ])
 ```
 
-No two may have the same timestamp, and [the other rules](reference.md#importing) are few. For repeatable imports, make the
-ids from those of the old system: then what was imported before answers `Exists`.
+No two may have the same timestamp, and [the other rules](reference.md#importing) are few. For repeatable imports, make
+the ids from those of the old system: then what was imported before answers `Exists`.
 
 ## Bring in existing balances
 
-When only the balances matter and not how they came about: accounts start at zero, so give each one its balance with a transfer from an account made for this:
+When only the balances matter and not how they came about: accounts start at zero, so give each one its balance with a
+transfer from an account made for this:
 
 ```js
 await client.createAccounts([{ id: 5, ledger: 840, code: 9 }])

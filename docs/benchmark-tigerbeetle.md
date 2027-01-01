@@ -41,9 +41,9 @@ grows until its cache is full, and it also uses the operating system's file cach
 ## With tags and past balances
 
 The table above is for transfers without `user_data`, between accounts without a history. tiger-blood could do neither
-before 2027-01-01, and it does less work when they are not used. TigerBeetle does most of the work either way. So this is
-the fairer comparison: one client, 5 million transfers in batches of 8189, with what the left column says. Medians of three
-runs on 2027-01-01, and of seven for the first number, on a machine of the same kind.
+before 2027-01-01, and it does less work when they are not used. TigerBeetle does most of the work either way. So this
+is the fairer comparison: one client, 5 million transfers in batches of 8189, with what the left column says. Medians of
+three runs on 2027-01-01, and of seven for the first number, on a machine of the same kind.
 
 | Workload | tiger-blood, transfers/s | TigerBeetle, transfers/s | Ratio | Disk, tiger-blood | Disk, TigerBeetle |
 |---|---:|---:|---:|---:|---:|

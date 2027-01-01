@@ -332,8 +332,8 @@ tiger-blood audit /var/lib/tiger-blood/main
 ```
 
 reads everything, and checks that every page is undamaged, every balance, now and in the past, is the sum of its
-transfers, every account's list of transfers is complete, and every row can be found by its id and its `user_data`. The server must be stopped, or use a copy. It
-checks about 300,000 transfers a second.
+transfers, every account's list of transfers is complete, and every row can be found by its id and its `user_data`. The
+server must be stopped, or use a copy. It checks about 300,000 transfers a second.
 
 ## Upgrading
 
@@ -342,11 +342,11 @@ Stop the server, replace the program, start it. Take a backup first.
 The files carry a version number. A program that finds another version refuses to open the ledger and leaves it as it
 is. This is version 3.
 
-**From version 2,** which was the version until 2027-01-01, a ledger is brought up to date when it is opened for the first
-time. That reads every row once to index its `user_data`. **There is no way back:** the program from
-before can't open it any more, so keep the backup. In a cluster, stop all servers before you start the first new one: old
-and new ones refuse each other. The [changes](reference.md#changes) of such a ledger go back to its beginning, but don't
-contain the holds that had expired by then.
+**From version 2,** which was the version until 2027-01-01, a ledger is brought up to date when it is opened for the
+first time. That reads every row once to index its `user_data`. **There is no way back:** the program from before can't
+open it any more, so keep the backup. In a cluster, stop all servers before you start the first new one: old and new
+ones refuse each other. The [changes](reference.md#changes) of such a ledger go back to its beginning, but don't contain
+the holds that had expired by then.
 
 Ledgers of version 1 were single files, which this program can't read.
 

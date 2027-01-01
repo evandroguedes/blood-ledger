@@ -41,8 +41,8 @@ Requests and answers look the same: a header of 24 bytes, then a body.
 | 14 | Past balances of an account | Account id (16), first timestamp or 0 (8), last timestamp or 0 (8), limit (8), 1 for newest first (8) | [Where to go on](#answers-in-parts) (8), then [balances](#balance) |
 | 15 | Changes | `after` (8), limit (8) | [Changes](#change) after that timestamp, oldest first, at most 2620 |
 
-A limit above 8190 counts as 8190, except in operations 12 to 14, which answer in parts. The events of one create request
-are all [imported](reference.md#importing), or none is.
+A limit above 8190 counts as 8190, except in operations 12 to 14, which answer in parts. The events of one create
+request are all [imported](reference.md#importing), or none is.
 
 ### Answers in parts
 
