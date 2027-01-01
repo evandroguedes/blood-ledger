@@ -187,5 +187,5 @@ blood build tiger_blood.main -o tiger-blood && (cd clients/node && node --test) 
 They cut the power at every single write, fill the disk, flip bits, drop connections, and compare the results with a
 simpler ledger that does none of that. They run whole clusters on a network that loses and reorders messages, crash
 their servers, split them, cut their power, damage their disks or take them away, and add and remove servers all the
-while. GitHub runs these around the clock with new cases ([Nonstop](../../actions/workflows/nonstop.yml)).
+while. GitHub runs these around the clock with new cases ([Nonstop](https://github.com/evandroguedes/blood-ledger/actions/workflows/nonstop.yml)).
 [More about the tests](docs/architecture.md#tests).

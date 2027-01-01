@@ -316,3 +316,48 @@ test "power loss while a replica takes over a ledger leaves the old one or the n
         }
     }
 }
+
+/// No later checkpoint writes a page that was mended and then did not change. So it must be safe on
+/// disk at once.
+test "a mended page stays mended when the power fails" (seed: u64, mut random: std.Tape) {
+    let script = provide { std.sys.MemFs, std.sys.Clock.Test } { write_script(mut random)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        for round in 0..20u64 {
+            new_disk(0, false)?
+            let page = page_key(TRANSFERS_FILE, 0)
+            let copy = std.bytes.Bytes.new()
+            let have = {
+                let db = open_tuned(PATH, .EveryBatch, ROOMY_REPLICA)?
+                defer abandon(move db)
+                for frame in script.frames { assert db.stage_frames(frame.view_of())? }
+                db.sync_staged()?
+                commit_all(mut db)?
+                db.checkpoint_now()?
+                db.offer_page(db.damage_to(page), mut copy)?
+            }
+            {
+                let db = open_tuned(PATH, .EveryBatch, ROOMY_REPLICA)?
+                defer abandon(move db)
+                // Half of the time memory still has it.
+                let known = round % 2 == 0
+                if known { db.check_page(page)? }
+                {
+                    let file = std.sys.Fs.open("$PATH/transfers", .ReadWrite)?
+                    defer std.sys.Fs.close_quiet(move file)
+                    let _ = std.sys.Fs.write_at(file, 1000, [copy.view_of()[1000] ^ 1])?
+                    std.sys.Fs.sync(file, .Stable)?
+                }
+                let found = false
+                for _ in 0..3u64 { db.scrub(64) catch { Error.Corrupt { .. } => found = true, e => fail e } }
+                assert found != known
+                if found && have is .Some(have) { assert db.mend_page(have, copy.view_of())? }
+            }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: random.pick(1000) })?
+            let db = open_tuned(PATH, .EveryBatch, ROOMY_REPLICA)?
+            defer abandon(move db)
+            db.check_page(page)?
+        }
+    }
+}
+
+priv const ROOMY_REPLICA: Tuning = Tuning { cache_pages: 256, interval: 1 << 40, replica: true, keep: 1 << 30 }
