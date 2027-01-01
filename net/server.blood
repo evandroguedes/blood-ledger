@@ -874,6 +874,8 @@ priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
     let barrier: Option<u64> = .None
     for pass in 0..2u64 {
         for i in 0..s.conns.len() {
+            // Answers keep the order of the requests, and a client may read what it has just paid.
+            if s.flight is .Some(flight) && flight.parts.any({ part => part.conn == s.conns[i].token }) { continue }
             while next_of_client(mut s.conns[i]) is .Some(header) {
                 if is_create(header, .CreateTransfers) || is_create(header, .CreateAccounts) || is_change(header) { break }
                 if s.conns[i].done + HEADER + header.len > s.conns[i].covered {

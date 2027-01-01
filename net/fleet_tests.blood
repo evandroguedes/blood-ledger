@@ -1,0 +1,353 @@
+/// Whole servers in a cluster, with all that the real program has but the process itself: they
+/// talk to each other and to their clients over a simulated network that delivers late, in
+/// pieces and sometimes not at all. Each has a machine of its own, which can lose its power in the
+/// middle of a write. world_tests.blood goes much further with what can happen to a cluster. This
+/// one is about all that lies between the replicas: connections, frames, queues and clients.
+///
+/// Every client pays, and now and then asks for what was confirmed to anyone before. Whatever
+/// it gets no answer for, or is sent away with, it asks for again at another server.
+namespace ledger_net
+
+priv const FLEET: u64 = 3
+priv const SHOPPERS: u64 = 4
+priv const FLEET_ACCOUNTS: u64 = 4
+
+/// What a client is about.
+priv struct Errand {
+    /// Whether the accounts are there. Every client creates them first.
+    opened: bool
+    /// The ids of its next payments, which it repeats until they are confirmed.
+    first: u64
+    count: u64
+    /// Payments of anyone that were confirmed before it asked for them.
+    wanted: Vec<uint.U128>
+    /// Whether it waits for answers, and since when.
+    asked: bool
+    asked_at: u64
+    /// The server it talks to.
+    server: u64
+}
+
+priv linear struct Fleet {
+    servers: Vec<Server>
+    /// Which server each of `servers` is.
+    ids: Vec<u64>
+    lines: Vec<Peer>
+    errands: Vec<Errand>
+    confirmed: Vec<uint.U128>
+    now: u64
+    failing: Vec<bool>
+    keep_mib: u64
+    events: u64
+    dice: Dice
+    // To know that the test tests something.
+    sent_away: u64
+    lost: u64
+    read: u64
+    starts: u64
+    half_way: u64
+}
+
+priv fn fleet_address(id: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((DEFAULT_PORT.to_u64() + id).to_u16()) }
+
+priv fn Fleet.say(f: Fleet, id: u64, text: str) { if TALK { let _ = dbg("${f.now} ms, server $id: $text") } }
+
+priv fn fleet_new(seed: u64, keep_mib: u64, events: u64) -> Fleet
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError }
+{
+    let f = Fleet {
+        servers: Vec.new_linear<Server>()
+        ids: []
+        lines: Vec.new_linear<Peer>()
+        errands: []
+        confirmed: []
+        now: 0
+        failing: Vec.filled(FLEET, false)
+        keep_mib
+        events
+        dice: Dice { state: std.hash.mix64(seed) | 1 }
+        sent_away: 0
+        lost: 0
+        read: 0
+        starts: 0
+        half_way: 0
+    }
+    errdefer fleet_end(move f)
+    for id in 0..FLEET {
+        Machines.at(id)
+        ledger.close(ledger.open("/data/bank")?)?
+        format_replica("/data/bank", 7, id, FLEET)?
+        f.start(id)?
+    }
+    for n in 0..SHOPPERS {
+        f.lines.push_linear(peer_new(DEFAULT_PORT)?)
+        f.errands.push(Errand { opened: false, first: (n + 1) * 1_000_000, count: 1, wanted: [], asked: false, asked_at: 0, server: 0 })
+    }
+    f
+}
+
+priv fn fleet_end(move f: Fleet) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, Machines } {
+    let Fleet { servers, lines, .. } = move f
+    Vec.drain_with<Server>(move servers, |move s: Server| {
+        Machines.at(s.replica.index())
+        ledger.abandon(s.stop())
+    })
+    Vec.drain_with<Peer>(move lines, |move p: Peer| peer_close(move p))
+}
+
+priv fn Fleet.start(mut f: Fleet, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError } {
+    Machines.at(id)
+    f.boot(id) catch {
+        std.sys.IoError { path, kind } => {
+            if !f.failing[id] { fail std.sys.IoError { path, kind } }
+            f.disk_failed(id)
+        }
+        e => fail e
+    }
+}
+
+priv fn Fleet.boot(mut f: Fleet, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.test.Asserts } fails { ledger.Error, std.sys.IoError } {
+    let (db, damage) = open_replica("/data/bank", ledger.Options { replica: true, keep_log_mib: f.keep_mib, checkpoint_events: f.events })?
+    assert damage is .None
+    let s = start(move db, ServerOptions { listen: fleet_address(id), max_clients: SHOPPERS * 2, cluster: Vec.from_fn(FLEET) { i => fleet_address(i) }, election_ms: ELECTION_MS })?
+    f.servers.push_linear(move s)
+    f.ids.push(id)
+    f.starts += 1
+    f.say(id, "STARTS")
+}
+
+priv fn Fleet.take(mut f: Fleet, id: u64) -> Server needs { Machines } fails { std.NotFound } {
+    Machines.at(id)
+    let k = f.ids.find_index({ x => x == id }) ?? f.ids.len()
+    let _ = f.ids.swap_remove(k)?
+    f.servers.swap_remove(k)?
+}
+
+priv fn Fleet.crash(mut f: Fleet, id: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, Machines } fails { std.NotFound } {
+    f.say(id, "ENDS")
+    ledger.abandon(f.take(id)?.stop())
+}
+
+priv fn Fleet.disk_failed(mut f: Fleet, id: u64) needs { Machines } {
+    if Machines.was_cut() { f.half_way += 1 }
+    Machines.power_loss(roll(mut f.dice, 1 << 40))
+    Machines.repair()
+    f.failing[id] = false
+    f.say(id, "POWER CUT")
+}
+
+/// Payment `id`, which takes from one account and gives to the next.
+priv fn fleet_payment(id: u64) -> ledger.Transfer {
+    ledger.Transfer { id: ledger.u128(id), debit_account_id: ledger.u128(id % FLEET_ACCOUNTS + 1), credit_account_id: ledger.u128((id + 1) % FLEET_ACCOUNTS + 1), amount: ledger.u128(id % 7 + 1), ledger: 1, code: 1 }
+}
+
+/// One millisecond.
+priv fn Fleet.step(mut f: Fleet, busy: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sim.ClockCtrl, std.sim.NetCtrl, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError, std.NotFound }
+{
+    f.now += 1
+    Machines.pass(MS)
+    std.sim.Env.advance_ns(MS)
+    for id in 0..FLEET {
+        if !f.ids.contains(id) { continue }
+        let s = f.take(id)?
+        let died = {
+            errdefer ledger.abandon(s.stop())
+            try {
+                // A server that has much to do takes several turns.
+                for _ in 0..roll(mut f.dice, 3) + 1 { s.turn(0)? }
+                false
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    if !f.failing[id] { fail std.sys.IoError { path, kind } }
+                    true
+                }
+                e => fail e
+            }
+        }
+        if died {
+            f.say(id, "ENDS")
+            ledger.abandon(s.stop())
+            f.disk_failed(id)
+        } else {
+            f.servers.push_linear(move s)
+            f.ids.push(id)
+        }
+    }
+    for _ in 0..SHOPPERS { f.shop(roll(mut f.dice, SHOPPERS), busy)? }
+}
+
+/// What client `n` does in a millisecond.
+priv fn Fleet.shop(mut f: Fleet, n: u64, busy: bool) needs { std.sys.Net, std.test.Asserts } fails { std.NotFound } {
+    let e = f.errands.swap_remove(n)?
+    let p = f.lines.swap_remove(n)?
+    peer_move(mut p)
+    let elsewhere = false
+    while e.asked && next_frame(p.inbox.view_of()) is .Whole { header } {
+        let body = p.inbox.view_range(HEADER, HEADER + header.len)
+        if header.status != .Ok {
+            assert header.status == .NotLeader || header.status == .DiskFailed || header.status == .TooManyClients
+            f.sent_away += 1
+            elsewhere = true
+            break
+        }
+        if header.id == 2 {
+            assert header.len == FLEET_ACCOUNTS * RESULT
+            e.opened = true
+            e.asked = false
+        } else if header.id == 0 {
+            assert header.len == e.count * RESULT
+            for i in 0..e.count {
+                let status = status_of<ledger.TransferStatus>(TRANSFER_CODES, std.bytes.load_u32_le(body, i * RESULT + 8))
+                assert status == .Some(.Created) || status == .Some(.Exists)
+                f.confirmed.push(ledger.u128(e.first + i))
+            }
+            e.first += e.count
+            e.count = 0
+        } else {
+            // All that was confirmed when it asked, and what it paid itself just before.
+            assert header.id == 1 && header.len == e.wanted.len() * ledger.RECORD
+            for i in 0..e.wanted.len() { assert ledger.load_transfer(body, i * ledger.RECORD).id == e.wanted[i] }
+            e.asked = false
+            f.read += 1
+        }
+        // In the order of the questions.
+        assert header.id != 1 || e.count == 0
+        p.inbox.consume(HEADER + header.len)
+    }
+    if p.lost { f.lost += 1 }
+    if p.lost || elsewhere || (e.asked && f.now > e.asked_at + 1500) {
+        e.asked = false
+        e.server = roll(mut f.dice, FLEET)
+        let port = (DEFAULT_PORT.to_u64() + e.server).to_u16()
+        let line = try peer_new(port)
+        match move line {
+            .Ok(fresh) => peer_close(std.mem.replace(mut p, move fresh))
+            .Err(_) => p.lost = true
+        }
+    }
+    if !p.lost && !e.asked && !e.opened {
+        let start = begin_frame(mut p.outbox, number_of(.CreateAccounts), .Ok, 2)
+        for i in 0..FLEET_ACCOUNTS { push_account(mut p.outbox, ledger.Account { id: ledger.u128(i + 1), ledger: 1, code: 1 }) }
+        end_frame(mut p.outbox, start)
+        e.asked = true
+        e.asked_at = f.now
+    } else if !p.lost && !e.asked && (e.count > 0 || (busy && roll(mut f.dice, 4) == 0)) {
+        if e.count == 0 { e.count = roll(mut f.dice, 5) + 1 }
+        e.wanted = []
+        for _ in 0..roll(mut f.dice, 6) { if f.confirmed.len() > 0 { e.wanted.push(f.confirmed[f.confirmed.len() - 1 - roll(mut f.dice, std.num.min<u64>(f.confirmed.len(), 20))]) } }
+        for i in 0..e.count { e.wanted.push(ledger.u128(e.first + i)) }
+        // The second question does not wait for the first answer.
+        push_request(mut p.outbox, 0, Vec.from_fn(e.count) { i => fleet_payment(e.first + i) })
+        let start = begin_frame(mut p.outbox, number_of(.LookupTransfers), .Ok, 1)
+        for id in e.wanted { push_id(mut p.outbox, id) }
+        end_frame(mut p.outbox, start)
+        e.asked = true
+        e.asked_at = f.now
+        peer_move(mut p)
+    }
+    f.lines.push_linear(move p)
+    f.errands.push(e)
+}
+
+priv fn Fleet.disturb(mut f: Fleet) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sim.NetCtrl, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError, std.NotFound } {
+    let a = roll(mut f.dice, FLEET)
+    let door = std.sim.Endpoint.loopback((DEFAULT_PORT.to_u64() + a).to_u16())
+    Machines.at(a)
+    match roll(mut f.dice, 12) {
+        0 | 1 => if f.ids.contains(a) { f.crash(a)? }
+        2 => {
+            if f.ids.contains(a) { f.crash(a)? }
+            f.disk_failed(a)
+        }
+        3 | 4 => {
+            Machines.cut_after(roll(mut f.dice, 40), roll(mut f.dice, 2) == 0)
+            f.failing[a] = true
+        }
+        5 | 6 | 7 => for id in 0..FLEET { if !f.ids.contains(id) { f.start(id)? } }
+        // Nobody gets in at server `a`, or nobody hears from it on what came in.
+        8 => std.sim.Env.partition_both(std.sim.Endpoint.any(), door)
+        9 => std.sim.Env.partition(door, std.sim.Endpoint.any())
+        10 => std.sim.Env.heal_all()
+        _ => f.weather()
+    }
+}
+
+priv fn Fleet.weather(mut f: Fleet) needs { std.sim.NetCtrl } {
+    let resets: [u64; 4] = [0, 0, 2000, 300]
+    let refusals: [u64; 4] = [0, 0, 9, 3]
+    let delays: [u64; 4] = [100_000, 2_000_000, 2_000_000, 30_000_000]
+    std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: roll(mut f.dice, 2) == 0, reset_one_in: resets[roll(mut f.dice, 4)], eagain_one_in: refusals[roll(mut f.dice, 4)], base_delay_ns: 1000, max_jitter_ns: delays[roll(mut f.dice, 4)] })
+}
+
+/// All is well again, and everyone gets what it waits for. Then the servers must be the same.
+priv fn Fleet.settle(mut f: Fleet)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sim.ClockCtrl, std.sim.NetCtrl, Machines, std.test.Asserts } fails { ledger.Error, std.sys.IoError, std.NotFound }
+{
+    std.sim.Env.heal_all()
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1000, max_jitter_ns: 100_000 })
+    for id in 0..FLEET {
+        Machines.at(id)
+        Machines.repair()
+        f.failing[id] = false
+        if !f.ids.contains(id) { f.start(id)? }
+    }
+    let steps: u64 = 0
+    while !f.is_settled() {
+        f.step(false)?
+        steps += 1
+        if TALK && steps % 2000 == 0 {
+            for s in f.servers.view_linear() { f.say(s.replica.index(), "leads ${s.replica.role() == .Leader}, term ${s.replica.term()}, log ends at ${s.replica.db.log_end()}, ran ${s.replica.db.applied()}, ${s.conns.len()} connections") }
+            for e in f.errands { f.say(e.server, "has a client that waits: ${e.asked}, for ${e.count} payments") }
+        }
+        assert steps < 8000
+    }
+    f.confirmed.sort()
+    let accounts: Vec<ledger.Account> = []
+    for id in 0..FLEET {
+        let s = f.take(id)?
+        {
+            errdefer ledger.abandon(s.stop())
+            assert s.replica.db.transfer_count() == f.confirmed.len()
+            let from: u64 = 0
+            while from < f.confirmed.len() {
+                let to = std.num.min(from + ledger.MAX_BATCH, f.confirmed.len())
+                assert s.replica.db.lookup_transfers(f.confirmed[from..to])?.map({ t => t.id }) == f.confirmed[from..to]
+                from = to
+            }
+            let mine = s.replica.db.accounts(100)?
+            if id == 0 { accounts = mine.clone() }
+            assert mine == accounts
+            assert s.replica.db.audit()?.problems.len() == 0
+        }
+        f.servers.push_linear(move s)
+        f.ids.push(id)
+    }
+    // And the balances are the sums of the payments.
+    let credits: Vec<u64> = Vec.filled(FLEET_ACCOUNTS, 0)
+    for id in f.confirmed { credits[small(fleet_payment(small(id)).credit_account_id) - 1] += small(fleet_payment(small(id)).amount) }
+    assert accounts.map({ a => small(a.credits_posted) }) == credits
+}
+
+priv fn Fleet.is_settled(f: Fleet) -> bool {
+    if f.ids.len() < FLEET || f.errands.any({ e => e.asked || e.count > 0 }) { return false }
+    let end = f.servers.view_linear()[0].replica.db.log_end()
+    for k in 0..FLEET {
+        let r = f.servers.view_linear()[k]
+        if r.replica.db.log_end() != end || r.replica.db.applied() != end || !r.replica.is_sound() { return false }
+    }
+    true
+}
+
+test "whole servers lose no payment while their network, their programs and their power fail" (seed: u64, mut random: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Lab, std.sys.SimFs, std.sys.Stdio.Null } {
+        std.sim.Env.seed(seed)
+        let f = fleet_new(seed, if random.pick(2) == 0 { 0 } else { 64 }, 20 + random.pick(200))?
+        defer fleet_end(move f)
+        for round in 0..25u64 {
+            if round > 0 { f.disturb()? }
+            for _ in 0..50 + roll(mut f.dice, 300) { f.step(true)? }
+        }
+        f.settle()?
+    }
+}

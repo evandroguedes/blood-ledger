@@ -5,6 +5,21 @@
 /// then does with files and with time happens there.
 namespace ledger_net
 
+/// Set this to true to read what happened in a run that failed: give `blood test` its `--seeds` and
+/// `--show-output`.
+priv const TALK: bool = false
+
+/// Random numbers that do not run out.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    d.state % sides
+}
+
 /// The time on a machine whose clock is right when the world begins. Clocks that are wrong can be
 /// behind it, and time before 1970 does not count.
 priv const DAWN: i64 = 1_000_000_000_000_000
