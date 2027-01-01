@@ -2,12 +2,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
-import { readFile } from 'node:fs/promises'
+import { access, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { POST_ALL, id } from './index.js'
 import { withServer } from './server.js'
 
-const PAGES = ['README.md', 'clients/node/README.md', 'docs/architecture.md', 'docs/operations.md', 'docs/protocol.md', 'docs/recipes.md', 'docs/reference.md']
+const PAGES = ['README.md', 'clients/node/README.md', 'clients/python/README.md', 'clients/go/README.md', 'docs/architecture.md', 'docs/operations.md', 'docs/protocol.md', 'docs/recipes.md', 'docs/reference.md']
 const read = (path) => readFile(new URL(`../../${path}`, import.meta.url), 'utf8')
 const examples = (text) => [...text.matchAll(/^```js\n(.*?)^```/gms)].map((match) => match[1])
 
@@ -88,8 +88,8 @@ test('links between the pages lead somewhere', async () => {
       if (link.startsWith('https:')) continue
       const [path, anchor] = link.split('#')
       const target = path === '' ? page : join(dirname(page), path)
-      const text = await read(target).catch(() => assert.fail(`${page} links to ${link}`))
-      if (anchor !== undefined) assert.ok(anchors(text).includes(anchor), `${page} links to ${link}`)
+      await access(new URL(`../../${target}`, import.meta.url)).catch(() => assert.fail(`${page} links to ${link}`))
+      if (anchor !== undefined) assert.ok(anchors(await read(target)).includes(anchor), `${page} links to ${link}`)
     }
   }
 })

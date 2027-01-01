@@ -4,8 +4,9 @@ What the ledger stores, what each field and flag does, and what every answer mea
 their order follow [TigerBeetle](https://docs.tigerbeetle.com/reference/), so its documentation is a good second
 explanation.
 
-Names here are as in Blood (`debit_account_id`). The Node.js client writes the same names in camelCase
-(`debitAccountId`).
+Names here are as in Blood and Python (`debit_account_id`). The other clients write the same names as their languages
+do: `debitAccountId` in Node.js and `DebitAccountID` in Go. See the pages of the clients for
+[Node.js](../clients/node/README.md), [Python](../clients/python/README.md) and [Go](../clients/go/README.md).
 
 - [Accounts](#accounts)
 - [Transfers](#transfers)
@@ -132,7 +133,7 @@ Fields that are 0 or left out don't matter.
 | `user_data_128`, `_64`, `_32` | What you put in them |
 | `ledger`, `code` | The currency, and your type number |
 | `timestamp_min`, `timestamp_max` | The first and the last timestamp that count |
-| `limit` | The most to answer. 8190 when left out, and 100 in Node.js |
+| `limit` | The most to answer. 8190 when left out, and 100 in Node.js, Python and Go |
 | `reversed` | Newest first, instead of oldest first |
 
 For the next page, ask again with the last `timestamp` you got plus one as `timestamp_min`, or minus one as
@@ -209,9 +210,9 @@ So import all accounts first, then all transfers, and then start to use the ledg
 | `account_transfers(id, limit, before)` | An account's transfers, newest first. For the next page, pass the last `timestamp` you got as `before` |
 | `query_accounts(filter)`, `query_transfers(filter)` | What has the same values as the filter. See [queries](#queries) |
 | `account_balances(id, filter)` | What an account had after each of its transfers. See [past balances](#past-balances) |
-| `changes(after, limit)` | What happened after a time. See [changes](#changes). In Node.js also `followChanges()` |
+| `changes(after, limit)` | What happened after a time. See [changes](#changes). In Node.js, Python and Go also `followChanges()`, which waits for new ones |
 | `accounts(limit, skip)` | Accounts in the order they were created |
-| `servers()`, `add_server(address)`, `remove_server(id)` (server) | The servers of [a cluster](operations.md#changing-the-servers), and changing them. In Node.js `addServer` and `removeServer` |
+| `servers()`, `add_server(address)`, `remove_server(id)` (server) | The servers of [a cluster](operations.md#changing-the-servers), and changing them. Also in the other clients |
 | `stats()` (server) | Totals since the server started. In [a cluster](operations.md#a-cluster), also which server answered, whether it leads, and how far it is |
 | `audit()` (directory only) | Reads everything and checks it, see [operations](operations.md#checking-a-ledger) |
 

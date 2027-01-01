@@ -8,8 +8,8 @@ repeats a movement it has confirmed.
 - **Scalable:** a ledger can be far larger than memory, and opens in seconds whatever its size.
 - **Replicated:** three servers keep the same ledger and go on when one of them is lost, with every transfer that was
   confirmed. Five survive the loss of two.
-- **Easy:** two kinds of records, accounts and transfers. Use it from the command line, as a server with a client for
-  Node.js, or as a library in a Blood program.
+- **Easy:** two kinds of records, accounts and transfers. Use it from the command line, as a server with clients for
+  Node.js, Python and Go, or as a library in a Blood program.
 
 > **Not for real money yet.** Blood is pre-alpha, and this ledger is new. It is built and tested to be ready when Blood
 > is. Until then, see [what to keep in mind](docs/operations.md#before-you-use-it-for-real-money).
@@ -48,7 +48,8 @@ Start a server:
 ./tiger-blood serve bank          # listens on 127.0.0.1:7171
 ```
 
-Any number of programs can use it at the same time. This one is for [Node.js](clients/node/README.md):
+Any number of programs can use it at the same time. There are clients for [Node.js](clients/node/README.md),
+[Python](clients/python/README.md) and [Go](clients/go/README.md), which can all do the same. This one is for Node.js:
 
 ```js
 import { Client, id } from 'tiger-blood-client'
@@ -188,7 +189,10 @@ server batches them for you.
 
 ```sh
 blood test                              # everything on simulated disks and networks
-blood build tiger_blood.main -o tiger-blood && (cd clients/node && node --test)    # real servers, killed again and again
+blood build tiger_blood.main -o tiger-blood      # for the next three: real servers, killed again and again
+(cd clients/node && node --test)
+(cd clients/python && python3 -m unittest)
+(cd clients/go && go test ./...)
 ```
 
 They cut the power at every single write, fill the disk, flip bits, drop connections, and compare the results with a
@@ -196,3 +200,7 @@ simpler ledger that does none of that. They run whole clusters on a network that
 their servers, split them, cut their power, damage their disks or take them away, and add and remove servers all the
 while. GitHub runs these around the clock with new cases ([Nonstop](https://github.com/evandroguedes/blood-ledger/actions/workflows/nonstop.yml)).
 [More about the tests](docs/architecture.md#tests).
+
+## License
+
+[Apache 2.0](LICENSE), the same as TigerBeetle's.
