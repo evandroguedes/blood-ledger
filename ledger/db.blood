@@ -980,6 +980,10 @@ priv fn open_root(dir: str, tuning: Tuning) -> Opened needs { std.sys.Fs } fails
     let root = std.sys.Fs.open("$dir/checkpoint", .Read)?
     state.pager.files.push_linear(OpenFile { number: CHECKPOINT_FILE, fd: move root })
     let loaded = checkpoint_load(state.pager)?
+    // Its name may not be on the disk yet: that is what the last sync of `commit` is for, and it may
+    // have failed. Power loss would then bring back the checkpoint before this one, which needs
+    // the runs that are deleted now and the pages that are overwritten.
+    sync_dir(dir)?
     remove_leftovers(dir, loaded, tuning.keep > 0)?
     checkpoint_restore(mut state, loaded)?
 
