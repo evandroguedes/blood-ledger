@@ -358,7 +358,7 @@ pub fn Db.stage_frames(mut db: Db, frames: [u8]) -> bool needs { std.sys.Fs } fa
         at += len
     }
     if found.len() == 0 { return true }
-    write_log(mut db, frames)?
+    if found.len() == 1 { write_log(mut db, frames)? } else { write_frames(mut db, frames)? }
     for staged in found { note_staged(mut db, staged) }
     true
 }
@@ -657,9 +657,22 @@ priv fn write_frame(mut db: Db, kind: FrameKind, count: u64, timestamp: u64, don
     note_staged(mut db, staged)
 }
 
-/// Writes whole frames at the end of the log.
-priv fn write_log(mut db: Db, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let written = try std.sys.Fs.write_at(db.log, db.end, bytes)
+/// Writes several frames at the end of the log. Power loss may keep any part of a write. With one
+/// frame that is easy to see, but a hole in a frame that others follow looks like damage to
+/// frames that were confirmed. So the first header is written last, when the rest is on the
+/// disk: without it nothing counts, and with it everything is there.
+priv fn write_frames(mut db: Db, frames: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_log(mut db, frames[RECORD..], RECORD)?
+    // If this fails, nobody knows what the disk has.
+    db.broken = true
+    sync_log(db)?
+    db.broken = false
+    write_log(mut db, frames[0..RECORD])?
+}
+
+/// Writes at the end of the log, or `skip` bytes after it.
+priv fn write_log(mut db: Db, bytes: [u8], skip: u64 = 0) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written = try std.sys.Fs.write_at(db.log, db.end + skip, bytes)
     if written is .Err(e) {
         // Most likely the disk is full. Without a sync nothing was promised: take it back.
         db.broken = (try std.sys.Fs.truncate(db.log, db.end)).is_err()
@@ -1154,12 +1167,12 @@ priv fn replay_log(mut db: Db, file: [u8], first: bool, is_last: bool, limit: u6
         let at = db.end
         let tail = file[at..]
         let .Some(header) = decode_frame_header(tail, db.checksum, db.sequence) else {
-            if is_last && is_torn(tail, at, .None) { break }
+            if is_last && is_torn(tail, at, db.checksum, .None) { break }
             fail Error.Corrupt { file: name, offset: at }
         }
         let len = RECORD + body_len(header.kind, header.count)
         if tail.len() < len || std.hash.xxh64(tail[RECORD..len], db.checksum) != header.body_checksum {
-            if is_last && is_torn(tail, at, .Some(len)) { break }
+            if is_last && is_torn(tail, at, db.checksum, .Some(len)) { break }
             fail Error.Corrupt { file: name, offset: at }
         }
         if header.sequence < db.applied {

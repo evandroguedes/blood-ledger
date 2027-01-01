@@ -1,0 +1,145 @@
+/// The machines that the simulated servers run on. Each has a disk and a clock of its own, so that
+/// the power can go at one and stay on at the others, one disk can be full, and no two clocks agree.
+///
+/// The test says which machine works next with `Machines.at`. Everything that the code under test
+/// then does with files and with time happens there.
+namespace ledger_net
+
+/// The time on a machine whose clock is right when the world begins. Clocks that are wrong can be
+/// behind it, and time before 1970 does not count.
+priv const DAWN: i64 = 1_000_000_000_000_000
+
+priv struct Machine {
+    disk: std.sim.SimFs
+    /// How far its clock is from the right time.
+    skew: i64
+}
+
+priv struct Room {
+    machines: Vec<Machine>
+    at: u64
+    now: u64
+}
+
+priv shareable service Machines {
+    /// From here on, machine `id` is the one that works.
+    fn at(id: u64)
+    /// Moves every clock.
+    fn pass(ns: u64)
+    /// Sets the clock of the machine at work to this far from the right time.
+    fn skew(ns: i64)
+    /// The power of the machine at work goes off: what was not synced is lost, or half lost.
+    fn power_loss(seed: u64)
+    /// The machine at work gets a new, empty disk.
+    fn new_disk()
+    /// The power goes off in the middle of whatever it does next, after this many writes and the like.
+    fn cut_after(writes: u64, before: bool)
+    /// Whether it did.
+    fn was_cut() -> bool
+    /// One write or sync fails, after this many that do not. A failed sync may forget what it was to save.
+    fn fail_after(writes: u64, forget: bool)
+    /// No file can grow.
+    fn fill()
+    /// The disk works again, and has room.
+    fn repair()
+}
+
+priv fn new_machine() -> Machine { Machine { disk: std.sim.sim_fs(WELL), skew: 0 } }
+
+priv const WELL: std.sim.SimFsFaults = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+
+priv layer Lab(): Machines, std.sim.Disk, std.sys.Clock {
+    let room: std.sync.Shared<std.sync.Mutex<Room>> = std.sync.Shared.new_mutex<Room>(Room { machines: [new_machine()], at: 0, now: 0 })
+
+    fn at(id: u64) {
+        std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| {
+            while r.machines.len() <= id { r.machines.push(new_machine()) }
+            r.at = id
+        })
+    }
+    fn pass(ns: u64) { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { r.now += ns }) }
+    fn skew(ns: i64) { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { r.machines[r.at].skew = ns }) }
+    fn power_loss(seed: u64) {
+        std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| {
+            let _ = try std.sim.sim_fs_run(mut r.machines[r.at].disk, std.sim.SimOp.CutCrash { seed })
+        })
+    }
+    fn new_disk() { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { r.machines[r.at].disk = std.sim.sim_fs(WELL) }) }
+    fn cut_after(writes: u64, before: bool) {
+        std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| {
+            let _ = try std.sim.sim_fs_run(mut r.machines[r.at].disk, std.sim.SimOp.Cut { at: writes + 1, before })
+        })
+    }
+    fn was_cut() -> bool { std.sync.Shared.with_mutex<Room, bool>(room, |mut r: Room| -> bool { r.machines[r.at].disk.cut_hit }) }
+    fn fail_after(writes: u64, forget: bool) {
+        std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| {
+            let ops = r.machines[r.at].disk.ops
+            r.machines[r.at].disk.faults = std.sim.SimFsFaults { eio_at: ops + writes + 1, space: 0, drop_dirty_on_sync_eio: forget }
+        })
+    }
+    fn fill() { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { r.machines[r.at].disk.faults = std.sim.SimFsFaults { eio_at: 0, space: 1 } }) }
+    fn repair() {
+        std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| {
+            r.machines[r.at].disk.faults = WELL
+            if !r.machines[r.at].disk.cut_hit { r.machines[r.at].disk.cut_at = 0 }
+        })
+    }
+
+    // --- The disk of the machine at work ---
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Ok(.Done)
+        std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { got = try std.sim.sim_fs_run(mut r.machines[r.at].disk, op) })
+        match got { .Ok(out) => out, .Err(e) => fail e }
+    }
+    fn crash(seed: u64) { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { std.sim.sim_fs_crash(mut r.machines[r.at].disk, seed) }) }
+    fn crash_from(mut t: std.Tape) { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { std.sim.sim_fs_crash_from(mut r.machines[r.at].disk, mut t) }) }
+    fn faults(f: std.sim.SimFsFaults) { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { r.machines[r.at].disk.faults = f }) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { r.machines[r.at].disk.faults = f })
+    }
+
+    // --- Its clock ---
+
+    fn now() -> u64 { std.sync.Shared.with_mutex<Room, u64>(room, |mut r: Room| -> u64 { r.now }) }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: std.sync.Shared.with_mutex<Room, i64>(room, |mut r: Room| -> i64 { DAWN + r.now.to_i64() + r.machines[r.at].skew }) }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { if d.ns > 0 { std.sync.Shared.with_mutex<Room, ()>(room, |mut r: Room| { r.now += d.ns.to_u64() }) } }
+}
+
+test "each machine has a disk and a clock of its own" {
+    provide { Lab, std.sys.SimFs } {
+        Machines.at(1)
+        std.sys.Fs.make_dir_all("/d")?
+        let file = std.sys.Fs.open("/d/a", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.write_at(file, 0, [1, 2, 3])?
+        Machines.skew(-5)
+        Machines.at(2)
+        assert !std.sys.Fs.exists("/d/a")? && std.time.wall_ns() == DAWN
+        Machines.pass(7)
+        Machines.at(1)
+        assert std.sys.Fs.exists("/d/a")? && std.time.wall_ns() == DAWN + 2
+
+        // A failed sync leaves the file as it was on the disk.
+        std.sys.Fs.sync(file, .Stable)?
+        Machines.fail_after(1, true)
+        let _ = std.sys.Fs.write_at(file, 0, [9])?
+        assert (try std.sys.Fs.sync(file, .Stable)).is_err()
+        Machines.repair()
+        assert std.sys.Fs.read("/d/a")? == [1, 2, 3]
+        // A full disk takes nothing more.
+        Machines.fill()
+        assert (try std.sys.Fs.write_at(file, 3, [4])).is_err()
+        Machines.repair()
+
+        // After the cut nothing works until the power is back, and what was not synced is gone.
+        Machines.cut_after(0, true)
+        assert (try std.sys.Fs.write_at(file, 0, [7])).is_err() && Machines.was_cut() && (try std.sys.Fs.sync(file, .Stable)).is_err()
+        Machines.power_loss(3)
+        assert !Machines.was_cut() && std.sys.Fs.read("/d/a")? == [1, 2, 3]
+    }
+}
