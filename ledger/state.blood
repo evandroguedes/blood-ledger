@@ -18,6 +18,8 @@ priv const ACCOUNT_SIZE: u64 = 136
 priv const ACCOUNTS_PER_PAGE: u64 = 30
 priv const TRANSFER_SIZE: u64 = 160
 priv const TRANSFERS_PER_PAGE: u64 = 25
+priv const BALANCE_SIZE: u64 = 80
+priv const BALANCES_PER_PAGE: u64 = 51
 
 /// An account as stored. Rows are numbered from zero, in the order of creation.
 @derive(Copy)
@@ -36,6 +38,16 @@ priv struct TransferRow {
     debit_older: u64
     credit_older: u64
     status: PendingStatus
+    /// The row of the balances after it, plus one: first the debit account's, then the credit
+    /// account's, of those that keep them. Zero when neither does.
+    balances: u64
+}
+
+@derive(Copy)
+priv struct BalanceRow {
+    balance: AccountBalance
+    /// The account's row.
+    owner: u64
 }
 
 /// The outcome of one event. `timestamp` is when the account or transfer was created, both for
@@ -54,12 +66,15 @@ pub struct TransferResult {
 
 priv linear struct State {
     pager: Pager
-    /// How many rows the two data files have.
+    /// How many rows each file has.
     accounts: u64
     transfers: u64
+    balances: u64
     account_index: Index
     transfer_index: Index
     expiries: Expiries
+    tags: Tags
+    expired: Expired
     last_timestamp: u64
     known: KnownAccounts
     batch: Batch
@@ -71,9 +86,12 @@ priv fn state_new(move pager: Pager) -> State {
         pager: move pager
         accounts: 0
         transfers: 0
+        balances: 0
         account_index: index_new()
         transfer_index: index_new()
         expiries: expiries_new()
+        tags: tags_new()
+        expired: expired_new()
         last_timestamp: 0
         known
         batch: Batch.default()
@@ -92,6 +110,9 @@ priv fn account_page(row: u64) -> u64 { page_key(ACCOUNTS_FILE, row / ACCOUNTS_P
 
 @inline
 priv fn transfer_page(row: u64) -> u64 { page_key(TRANSFERS_FILE, row / TRANSFERS_PER_PAGE) }
+
+@inline
+priv fn balance_page(row: u64) -> u64 { page_key(BALANCES_FILE, row / BALANCES_PER_PAGE) }
 
 @inline
 priv fn read_account(mut s: State, row: u64) -> AccountRow needs { std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -140,6 +161,7 @@ priv fn transfer_row_at(bytes: [u8], at: u64) -> TransferRow {
         debit_older: std.bytes.load_u64_le(bytes, at + 136)
         credit_older: std.bytes.load_u64_le(bytes, at + 144)
         status: match bytes[at + 152] { 0 => .None, 1 => .Pending, 2 => .Posted, 3 => .Voided, _ => .Expired }
+        balances: std.bytes.load_u64_le(bytes, at + 152) >> 8
     }
 }
 
@@ -160,7 +182,7 @@ priv fn push_transfer(mut s: State, t: TransferRow) needs { std.sys.Fs } fails {
     s.pager.frames.put_u32_le(at + 132, t.credit_row.to_u32())
     s.pager.frames.put_u64_le(at + 136, t.debit_older)
     s.pager.frames.put_u64_le(at + 144, t.credit_older)
-    s.pager.frames.put_u64_le(at + 152, status_byte(t.status).to_u64())
+    s.pager.frames.put_u64_le(at + 152, status_byte(t.status).to_u64() | t.balances << 8)
     s.transfers = row + 1
 }
 
@@ -168,6 +190,36 @@ priv fn save_status(mut s: State, row: u64, status: PendingStatus) needs { std.s
     let frame = page_load(mut s.pager, transfer_page(row))?
     page_changed(mut s.pager, frame)
     s.pager.frames.set(frame * PAGE + row % TRANSFERS_PER_PAGE * TRANSFER_SIZE + 152, status_byte(status))
+}
+
+/// Notes what the account has now, if it keeps that.
+priv fn push_balance(mut s: State, owner: u64, a: Account, timestamp: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !a.flags.history { return }
+    let row = s.balances
+    let slot = row % BALANCES_PER_PAGE
+    let frame = if slot == 0 { page_new(mut s.pager, balance_page(row))? } else { page_load(mut s.pager, balance_page(row))? }
+    page_changed(mut s.pager, frame)
+    let at = frame * PAGE + slot * BALANCE_SIZE
+    put_u128(mut s.pager.frames, at, a.debits_pending)
+    put_u128(mut s.pager.frames, at + 16, a.debits_posted)
+    put_u128(mut s.pager.frames, at + 32, a.credits_pending)
+    put_u128(mut s.pager.frames, at + 48, a.credits_posted)
+    s.pager.frames.put_u64_le(at + 64, timestamp)
+    s.pager.frames.put_u64_le(at + 72, owner)
+    s.balances = row + 1
+}
+
+priv fn read_balance(mut s: State, row: u64) -> BalanceRow needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let at = page_load(mut s.pager, balance_page(row))? * PAGE + row % BALANCES_PER_PAGE * BALANCE_SIZE
+    let bytes = s.pager.frames.view_of()
+    let balance = AccountBalance {
+        timestamp: std.bytes.load_u64_le(bytes, at + 64)
+        debits_pending: load_u128(bytes, at)
+        debits_posted: load_u128(bytes, at + 16)
+        credits_pending: load_u128(bytes, at + 32)
+        credits_posted: load_u128(bytes, at + 48)
+    }
+    BalanceRow { balance, owner: std.bytes.load_u64_le(bytes, at + 72) }
 }
 
 // --- Finding what a batch needs, before running it ---
@@ -187,6 +239,8 @@ priv struct Batch {
     account_keys: Vec<Key>
     account_rows: Vec<u64>
     pages: Vec<u64>
+    /// For each imported event: whether its timestamp belongs to a row of the other kind.
+    clashes: Vec<bool>
 }
 
 /// Remembers the rows of accounts used lately, because looking an id up in the runs is slower.
@@ -250,6 +304,11 @@ priv fn prepare_accounts(mut s: State, events: [Account]) needs { std.sys.Fs } f
     for a in events { b.keys.push(key_of(a.id)) }
     index_find_old(mut s.pager, s.account_index, b.keys, mut b.same)?
     b.pages.clear()
+    b.clashes.clear()
+    if events.len() > 0 && events[0].flags.imported {
+        for a in events { b.clashes.push(a.flags.imported && has_time(mut s, TRANSFERS_FILE, a.timestamp)?) }
+        if s.accounts > 0 { want_page(s, mut b.pages, account_page(s.accounts - 1)) }
+    }
     for row in b.same { if row != NOT_FOUND { want_page(s, mut b.pages, account_page(row)) } }
     if s.accounts % ACCOUNTS_PER_PAGE != 0 { want_page(s, mut b.pages, account_page(s.accounts)) }
     page_load_all(mut s.pager, mut b.pages)?
@@ -267,6 +326,7 @@ priv fn prepare_expiry(mut s: State, rows: Vec<u64>) needs { std.sys.Fs } fails 
         want_page(s, mut pages, account_page(old.debit_row))
         want_page(s, mut pages, account_page(old.credit_row))
     }
+    if s.balances % BALANCES_PER_PAGE != 0 { want_page(s, mut pages, balance_page(s.balances)) }
     page_load_all(mut s.pager, mut pages)?
 }
 
@@ -286,6 +346,11 @@ priv fn prepare_transfers(mut s: State, events: [Transfer]) needs { std.sys.Fs }
     index_find_old(mut s.pager, s.transfer_index, b.keys, mut b.same)?
     find_accounts(mut s, b.account_keys, mut b.account_rows)?
     b.pages.clear()
+    b.clashes.clear()
+    if events.len() > 0 && events[0].flags.imported {
+        for t in events { b.clashes.push(t.flags.imported && has_time(mut s, ACCOUNTS_FILE, t.timestamp)?) }
+        if s.transfers > 0 { want_page(s, mut b.pages, transfer_page(s.transfers - 1)) }
+    }
     for row in b.same { if row < FAILED_ID { want_page(s, mut b.pages, transfer_page(row)) } }
     if two_phase {
         for t in events { b.pending_keys.push(key_of(t.pending_id)) }
@@ -302,8 +367,17 @@ priv fn prepare_transfers(mut s: State, events: [Transfer]) needs { std.sys.Fs }
     }
     for row in b.account_rows { if row != NOT_FOUND { want_page(s, mut b.pages, account_page(row)) } }
     if s.transfers % TRANSFERS_PER_PAGE != 0 { want_page(s, mut b.pages, transfer_page(s.transfers)) }
+    if s.balances % BALANCES_PER_PAGE != 0 { want_page(s, mut b.pages, balance_page(s.balances)) }
     page_load_all(mut s.pager, mut b.pages)?
     s.batch = move b
+}
+
+/// Whether a row of `table` has this timestamp.
+priv fn has_time(mut s: State, table: u64, timestamp: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let rows = table_rows(s, table)
+    // Most often it is later than all of them.
+    if rows == 0 || row_time(mut s, table, rows - 1)? < timestamp { return false }
+    row_time(mut s, table, first_row_from(mut s, table, timestamp)?)? == timestamp
 }
 
 @inline
@@ -318,9 +392,11 @@ priv fn want_page(s: State, mut pages: Vec<u64>, page: u64) {
 priv struct Chain {
     open: bool = false
     broken: bool = false
-    /// The chain's first event, and how many rows there were before it.
+    /// The chain's first event, and how many rows, balances and tags there were before it.
     start: u64 = 0
     rows: u64 = 0
+    balances: u64 = 0
+    tags: u64 = 0
 }
 
 /// Creates accounts. The last event gets `timestamp` and earlier ones count back from it, so
@@ -336,12 +412,14 @@ priv fn create_accounts(mut s: State, events: [Account], timestamp: u64) -> Vec<
         let event = events[i]
         let now = first + i
         if event.flags.linked && !chain.open {
-            chain = Chain { open: true, start: i, rows: s.accounts }
+            chain = Chain { open: true, start: i, rows: s.accounts, tags: s.tags.recent.entries.len() }
         }
         let result = if event.flags.linked && i + 1 == events.len() {
             AccountResult { status: .LinkedEventChainOpen, timestamp: now }
         } else if chain.broken {
             AccountResult { status: .LinkedEventFailed, timestamp: now }
+        } else if event.flags.imported != events[0].flags.imported {
+            AccountResult { status: if event.flags.imported { .ImportedEventNotExpected } else { .ImportedEventExpected }, timestamp: now }
         } else {
             create_account(mut s, event, now, i)?
         }
@@ -353,6 +431,7 @@ priv fn create_accounts(mut s: State, events: [Account], timestamp: u64) -> Vec<
                     recent_remove_last(mut s.account_index.recent)
                     s.accounts -= 1
                 }
+                marks_truncate(mut s.tags.recent, chain.tags)
                 for j in chain.start..i { results[j].status = .LinkedEventFailed }
             }
             if !event.flags.linked || result.status == .LinkedEventChainOpen { chain = Chain {} }
@@ -374,12 +453,14 @@ priv fn create_transfers(mut s: State, events: [Transfer], timestamp: u64) -> Ve
         let event = events[i]
         let now = first + i
         if event.flags.linked && !chain.open {
-            chain = Chain { open: true, start: i, rows: s.transfers }
+            chain = Chain { open: true, start: i, rows: s.transfers, balances: s.balances, tags: s.tags.recent.entries.len() }
         }
         let result = if event.flags.linked && i + 1 == events.len() {
             TransferResult { status: .LinkedEventChainOpen, timestamp: now }
         } else if chain.broken {
             TransferResult { status: .LinkedEventFailed, timestamp: now }
+        } else if event.flags.imported != events[0].flags.imported {
+            TransferResult { status: if event.flags.imported { .ImportedEventNotExpected } else { .ImportedEventExpected }, timestamp: now }
         } else {
             create_transfer(mut s, event, now, i)?
         }
@@ -402,7 +483,7 @@ priv fn create_transfers(mut s: State, events: [Transfer], timestamp: u64) -> Ve
 
 /// `i` is the event's place in the batch.
 priv fn create_account(mut s: State, a: Account, now: u64, i: u64) -> AccountResult needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let status = check_account(a)
+    let status = check_account(a, now)
     if status != .Created { return AccountResult { status, timestamp: now } }
     let row = s.batch.same[i]
     if row == NOT_FOUND { row = recent_find(s.account_index.recent, s.batch.keys[i]) }
@@ -413,13 +494,24 @@ priv fn create_account(mut s: State, a: Account, now: u64, i: u64) -> AccountRes
     }
     let status = check_new_account(a)
     if status != .Created { return AccountResult { status, timestamp: now } }
+    let timestamp = now
+    if a.flags.imported {
+        timestamp = a.timestamp
+        if s.batch.clashes[i] || (s.accounts > 0 && row_time(mut s, ACCOUNTS_FILE, s.accounts - 1)? >= timestamp) {
+            return AccountResult { status: .ImportedEventTimestampMustNotRegress, timestamp: now }
+        }
+    }
     recent_add(mut s.account_index.recent, key_of(a.id), s.accounts)
-    push_account(mut s, Account { timestamp: now, ..a })?
-    AccountResult { status: .Created, timestamp: now }
+    add_tags(mut s.tags, ACCOUNT_MARK, s.accounts, a.user_data_128, a.user_data_64, a.user_data_32)
+    push_account(mut s, Account { timestamp, ..a })?
+    AccountResult { status: .Created, timestamp }
 }
 
-priv fn check_account(a: Account) -> AccountStatus {
-    if a.timestamp != 0 { return .TimestampMustBeZero }
+priv fn check_account(a: Account, now: u64) -> AccountStatus {
+    if a.flags.imported {
+        if a.timestamp == 0 || a.timestamp > MAX_TIMESTAMP { return .ImportedEventTimestampOutOfRange }
+        if a.timestamp >= now { return .ImportedEventTimestampMustNotAdvance }
+    } else if a.timestamp != 0 { return .TimestampMustBeZero }
     if a.id.is_zero() { return .IdMustNotBeZero }
     if a.id == uint.U128.MAX { return .IdMustNotBeIntMax }
     .Created
@@ -450,7 +542,7 @@ priv fn compare_account(a: Account, old: Account) -> AccountStatus {
 
 /// `i` is the event's place in the batch.
 priv fn create_transfer(mut s: State, t: Transfer, now: u64, i: u64) -> TransferResult needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let status = check_transfer_id(t)
+    let status = check_transfer_id(t, now)
     if status != .Created { return TransferResult { status, timestamp: now } }
     let row = s.batch.same[i]
     if row == NOT_FOUND { row = recent_find(s.transfer_index.recent, s.batch.keys[i]) }
@@ -461,7 +553,7 @@ priv fn create_transfer(mut s: State, t: Transfer, now: u64, i: u64) -> Transfer
         return TransferResult { status: same, timestamp: if same == .Exists { old.timestamp } else { now } }
     }
     let status = if t.flags.post_pending || t.flags.void_pending { finish_pending(mut s, t, now, i)? } else { move_money(mut s, t, now, i)? }
-    TransferResult { status, timestamp: now }
+    TransferResult { status, timestamp: if status == .Created && t.flags.imported { t.timestamp } else { now } }
 }
 
 /// The row of the transfer that event `i` names in `pending_id`.
@@ -472,8 +564,11 @@ priv fn pending_row(s: State, i: u64) -> u64 {
 }
 
 @inline
-priv fn check_transfer_id(t: Transfer) -> TransferStatus {
-    if t.timestamp != 0 { return .TimestampMustBeZero }
+priv fn check_transfer_id(t: Transfer, now: u64) -> TransferStatus {
+    if t.flags.imported {
+        if t.timestamp == 0 || t.timestamp > MAX_TIMESTAMP { return .ImportedEventTimestampOutOfRange }
+        if t.timestamp >= now { return .ImportedEventTimestampMustNotAdvance }
+    } else if t.timestamp != 0 { return .TimestampMustBeZero }
     if t.id.is_zero() { return .IdMustNotBeZero }
     if t.id == uint.U128.MAX { return .IdMustNotBeIntMax }
     .Created
@@ -555,6 +650,12 @@ priv fn move_money(mut s: State, t: Transfer, now: u64, i: u64) -> TransferStatu
     let credit = read_account(mut s, credit_row)?
     if debit.account.ledger != credit.account.ledger { return .AccountsMustHaveTheSameLedger }
     if t.ledger != debit.account.ledger { return .TransferMustHaveTheSameLedgerAsAccounts }
+    let stamp = now
+    if t.flags.imported {
+        let status = check_imported(mut s, t, debit.account, credit.account, i)?
+        if status != .Created { return status }
+        stamp = t.timestamp
+    }
     if debit.account.flags.closed { return .DebitAccountAlreadyClosed }
     if credit.account.flags.closed { return .CreditAccountAlreadyClosed }
     let amount = balanced_amount(t, debit.account, credit.account)
@@ -570,7 +671,19 @@ priv fn move_money(mut s: State, t: Transfer, now: u64, i: u64) -> TransferStatu
         credit.account.credits_posted = credit.account.credits_posted.wrapping_add(amount)
     }
     let status: PendingStatus = if t.flags.pending { .Pending } else { .None }
-    add_transfer(mut s, Transfer { amount, timestamp: now, ..t }, debit_row, debit, credit_row, credit, status)?
+    add_transfer(mut s, Transfer { amount, timestamp: stamp, ..t }, debit_row, debit, credit_row, credit, status)?
+    .Created
+}
+
+/// Whether an imported transfer comes after everything that it has to come after. The changes of a
+/// ledger are in the order of their timestamps, whatever they are.
+@cold
+priv fn check_imported(mut s: State, t: Transfer, debit: Account, credit: Account, i: u64) -> TransferStatus needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if s.batch.clashes[i] || last_expired(s.expired) >= t.timestamp { return .ImportedEventTimestampMustNotRegress }
+    if s.transfers > 0 && row_time(mut s, TRANSFERS_FILE, s.transfers - 1)? >= t.timestamp { return .ImportedEventTimestampMustNotRegress }
+    if debit.timestamp >= t.timestamp { return .ImportedEventTimestampMustPostdateDebitAccount }
+    if credit.timestamp >= t.timestamp { return .ImportedEventTimestampMustPostdateCreditAccount }
+    if t.timeout != 0 { return .ImportedEventTimeoutMustBeZero }
     .Created
 }
 
@@ -608,6 +721,12 @@ priv fn finish_pending(mut s: State, t: Transfer, now: u64, i: u64) -> TransferS
     if p.timeout != 0 && p.timestamp + timeout_ns(p) <= now { return .PendingTransferExpired }
     let debit = read_account(mut s, old.debit_row)?
     let credit = read_account(mut s, old.credit_row)?
+    let stamp = now
+    if flags.imported {
+        let status = check_imported(mut s, t, debit.account, credit.account, i)?
+        if status != .Created { return status }
+        stamp = t.timestamp
+    }
     if flags.post_pending {
         if debit.account.flags.closed { return .DebitAccountAlreadyClosed }
         if credit.account.flags.closed { return .CreditAccountAlreadyClosed }
@@ -632,7 +751,7 @@ priv fn finish_pending(mut s: State, t: Transfer, now: u64, i: u64) -> TransferS
         user_data_32: if t.user_data_32 == 0 { p.user_data_32 } else { t.user_data_32 }
         ledger: p.ledger
         code: p.code
-        timestamp: now
+        timestamp: stamp
         ..t
     }
     add_transfer(mut s, made, old.debit_row, debit, old.credit_row, credit, .None)?
@@ -697,10 +816,31 @@ priv fn add_transfer(mut s: State, t: Transfer, debit_row: u64, debit: AccountRo
     needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let row = s.transfers
+    let balances: u64 = if debit.account.flags.history || credit.account.flags.history { keep_balances(mut s, debit_row, debit.account, credit_row, credit.account, t.timestamp)? } else { 0 }
     recent_add(mut s.transfer_index.recent, key_of(t.id), row)
-    push_transfer(mut s, TransferRow { transfer: t, debit_row, credit_row, debit_older: debit.newest, credit_older: credit.newest, status })?
+    push_transfer(mut s, TransferRow { transfer: t, debit_row, credit_row, debit_older: debit.newest, credit_older: credit.newest, status, balances })?
+    add_tags(mut s.tags, TRANSFER_MARK, row, t.user_data_128, t.user_data_64, t.user_data_32)
     save_account(mut s, debit_row, AccountRow { newest: row, ..debit })?
     save_account(mut s, credit_row, AccountRow { newest: row, ..credit })?
+}
+
+/// Tags the row with its `user_data` fields that are not zero.
+@inline
+priv fn add_tags(mut tags: Tags, kind: u64, row: u64, data_128: uint.U128, data_64: u64, data_32: u32) {
+    if !data_128.is_zero() { tags_add(mut tags, mark_128(kind, data_128), row) }
+    if data_64 != 0 { tags_add(mut tags, mark_64(kind, data_64), row) }
+    if data_32 != 0 { tags_add(mut tags, mark_32(kind, data_32), row) }
+}
+
+/// Notes what both accounts have now, if they keep that. Answers `TransferRow.balances`.
+priv fn keep_balances(mut s: State, debit_row: u64, debit: Account, credit_row: u64, credit: Account, timestamp: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !debit.flags.history && !credit.flags.history { return 0 }
+    let first = s.balances
+    if debit.flags.history { tags_add(mut s.tags, history_mark(debit_row), s.balances) }
+    push_balance(mut s, debit_row, debit, timestamp)?
+    if credit.flags.history { tags_add(mut s.tags, history_mark(credit_row), s.balances) }
+    push_balance(mut s, credit_row, credit, timestamp)?
+    first + 1
 }
 
 /// Undoes the transfers that a chain made, newest first.
@@ -736,6 +876,8 @@ priv fn roll_back_transfers(mut s: State, chain: Chain) needs { std.sys.Fs } fai
         recent_remove_last(mut s.transfer_index.recent)
         s.transfers = row
     }
+    s.balances = chain.balances
+    marks_truncate(mut s.tags.recent, chain.tags)
 }
 
 // --- Pending transfers that time out ---
@@ -771,9 +913,11 @@ priv fn take_due(mut s: State, now: u64, limit: u64) -> (Vec<u64>, Key) needs { 
     (rows, last)
 }
 
-/// Expires pending transfers, giving their amounts back.
-priv fn expire(mut s: State, rows: Vec<u64>, done: Key, timestamp: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    for row in rows {
+/// Expires pending transfers, giving their amounts back. Each has a timestamp of its own, the last
+/// one `timestamp`, unless the log is from before they were `noted`.
+priv fn expire(mut s: State, rows: Vec<u64>, done: Key, timestamp: u64, noted: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for i in 0..rows.len() {
+        let row = rows[i]
         let old = read_transfer(mut s, row)?
         let debit = read_account(mut s, old.debit_row)?
         let credit = read_account(mut s, old.credit_row)?
@@ -781,6 +925,11 @@ priv fn expire(mut s: State, rows: Vec<u64>, done: Key, timestamp: u64) needs { 
         save_account(mut s, old.debit_row, debit)?
         save_account(mut s, old.credit_row, credit)?
         save_status(mut s, row, .Expired)?
+        if noted {
+            let now = timestamp + i + 1 - rows.len()
+            let balances = keep_balances(mut s, old.debit_row, debit.account, old.credit_row, credit.account, now)?
+            s.expired.recent.push(Entry { key: Key { hi: now, lo: row }, value: balances })
+        }
     }
     s.expiries.done = done
     s.last_timestamp = timestamp
@@ -809,7 +958,7 @@ priv fn account_history(mut s: State, id: uint.U128, limit: u64, before: u64) ->
     let row = read_account(mut s, owner)?.newest
     if before != 0 {
         // Jump straight to the cursor when it is one of this account's transfers.
-        let at = first_transfer_from(mut s, before)?
+        let at = first_row_from(mut s, TRANSFERS_FILE, before)?
         if at < s.transfers {
             let entry = read_transfer(mut s, at)?
             if entry.transfer.timestamp == before && (entry.debit_row == owner || entry.credit_row == owner) { row = at }
@@ -821,15 +970,4 @@ priv fn account_history(mut s: State, id: uint.U128, limit: u64, before: u64) ->
         row = if entry.debit_row == owner { entry.debit_older } else { entry.credit_older }
     }
     found
-}
-
-/// The first transfer row at or after `timestamp`. Rows are in timestamp order.
-priv fn first_transfer_from(mut s: State, timestamp: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let lo: u64 = 0
-    let hi = s.transfers
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if read_transfer(mut s, mid)?.transfer.timestamp < timestamp { lo = mid + 1 } else { hi = mid }
-    }
-    lo
 }

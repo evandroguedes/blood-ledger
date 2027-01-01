@@ -154,6 +154,8 @@ pub linear struct Server {
     priv accounts: Vec<ledger.Account>
     priv transfers: Vec<ledger.Transfer>
     priv parts: Vec<Part>
+    /// The client whose request did not fit into the last batch, or nobody.
+    priv left_out: u64
 }
 
 /// Starts listening. The server owns the ledger until `Server.stop` gives it back.
@@ -192,6 +194,7 @@ pub fn start(move db: ledger.Db, options: ServerOptions = .{}) -> Server
         accounts: []
         transfers: []
         parts: []
+        left_out: NOBODY
     }
 }
 
@@ -790,16 +793,25 @@ priv fn turn_away(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
 priv fn propose(mut s: Server, operation: Operation) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     let size: u64 = 0
     let closed = false
-    for i in 0..s.conns.len() {
+    // Imported events and others don't share a batch.
+    let imported = false
+    // Whoever did not fit into the last batch comes first, so that nobody waits forever.
+    let first_conn = s.conns.find_index({ conn => conn.token == s.left_out }) ?? 0
+    s.left_out = NOBODY
+    for k in 0..s.conns.len() {
+        let i = (first_conn + k) % s.conns.len()
         while !closed && next_of_client(mut s.conns[i]) is .Some(header) {
             if !is_create(header, operation) { break }
             let count = header.len / ledger.RECORD
-            if size + count > ledger.MAX_BATCH {
-                closed = true
-                break
-            }
             let first = s.conns[i].done + HEADER
             let body = s.conns[i].inbox.view_range(first, first + header.len)
+            let imports = count > 0 && if operation == .CreateTransfers { ledger.load_transfer(body, 0).flags.imported } else { ledger.load_account(body, 0).flags.imported }
+            if size + count > ledger.MAX_BATCH || (size > 0 && count > 0 && imports != imported) {
+                closed = true
+                s.left_out = s.conns[i].token
+                break
+            }
+            if count > 0 { imported = imports }
             let open_chain = false
             for n in 0..count {
                 if operation == .CreateTransfers {
@@ -982,6 +994,34 @@ priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Byt
             if body.len() != 16 { return false }
             let limit = std.num.min(std.bytes.load_u64_le(body, 8), ledger.MAX_BATCH)
             for a in s.replica.db.accounts(limit, std.bytes.load_u64_le(body, 0))? { push_account(mut out, a) }
+        }
+        .QueryAccounts | .QueryTransfers => {
+            if body.len() != QUERY { return false }
+            let f = load_filter(body)
+            let limit = std.num.min(f.limit, MAX_FOUND)
+            let start = out.len()
+            out.push_u64_le(0)
+            let next = s.replica.db.query_some(operation == .QueryAccounts, ledger.QueryFilter { limit, ..f }, mut out)?
+            // A full answer may not be all that was asked for.
+            if next == 0 && limit < f.limit && out.len() == start + 8 + limit * ledger.RECORD {
+                let last = std.bytes.load_u64_le(out.view_of(), out.len() - 8)
+                next = if f.reversed { last - 1 } else { last + 1 }
+            }
+            out.put_u64_le(start, next)
+        }
+        .AccountBalances => {
+            if body.len() != 48 { return false }
+            let asked = std.bytes.load_u64_le(body, 32)
+            let f = ledger.BalanceFilter { timestamp_min: std.bytes.load_u64_le(body, 16), timestamp_max: std.bytes.load_u64_le(body, 24), limit: std.num.min(asked, MAX_FOUND), reversed: std.bytes.load_u64_le(body, 40) & 1 != 0 }
+            let found = s.replica.db.account_balances(ledger.load_u128(body, 0), f)?
+            let more = f.limit < asked && found.len() == f.limit
+            out.push_u64_le(if !more { 0 } else if f.reversed { found[found.len() - 1].timestamp - 1 } else { found[found.len() - 1].timestamp + 1 })
+            for b in found { push_balance(mut out, b) }
+        }
+        .Changes => {
+            if body.len() != 16 { return false }
+            let limit = std.num.min(std.bytes.load_u64_le(body, 8), MAX_CHANGES)
+            for c in s.replica.db.changes(std.bytes.load_u64_le(body, 0), limit)? { push_change(mut out, c) }
         }
         .Stats => {
             if body.len() != 0 { return false }

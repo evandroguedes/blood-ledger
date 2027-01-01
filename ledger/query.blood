@@ -1,0 +1,448 @@
+/// Reading many rows at once: queries by fields, balances as they were, and all changes in order.
+///
+/// A query looks for rows with the same `user_data` by their tags, and for anything else by reading
+/// rows one after the other. Either may take long in a large ledger, and nothing else runs
+/// meanwhile. So a query does a limited amount of work at a time, and says where to go on.
+namespace ledger
+
+/// Which accounts or transfers to look for. Fields that are zero don't matter.
+@derive(Copy, Eq, Show)
+pub struct QueryFilter {
+    pub user_data_128: uint.U128 = uint.U128.ZERO
+    pub user_data_64: u64 = 0
+    pub user_data_32: u32 = 0
+    pub ledger: u32 = 0
+    pub code: u16 = 0
+    /// The first and the last timestamp that count.
+    pub timestamp_min: u64 = 0
+    pub timestamp_max: u64 = 0
+    /// The most to answer.
+    pub limit: u64 = MAX_BATCH
+    /// Newest first, instead of oldest first.
+    pub reversed: bool = false
+}
+
+/// Which past balances of an account to look for.
+@derive(Copy, Eq, Show)
+pub struct BalanceFilter {
+    /// The first and the last timestamp that count. Zero stands for the first and the last there are.
+    pub timestamp_min: u64 = 0
+    pub timestamp_max: u64 = 0
+    /// The most to answer.
+    pub limit: u64 = MAX_BATCH
+    /// Newest first, instead of oldest first.
+    pub reversed: bool = false
+}
+
+/// What an account had after one of its transfers was made or expired, and when that was.
+@derive(Copy, Eq, Show)
+pub struct AccountBalance {
+    pub timestamp: u64
+    pub debits_pending: uint.U128
+    pub debits_posted: uint.U128
+    pub credits_pending: uint.U128
+    pub credits_posted: uint.U128
+}
+
+/// The names are TigerBeetle's.
+@derive(Copy, Eq, Show)
+pub enum ChangeKind {
+    /// Money moved.
+    SinglePhase
+    /// An amount was reserved, and then posted, voided, or given back when its time was up.
+    TwoPhasePending
+    TwoPhasePosted
+    TwoPhaseVoided
+    TwoPhaseExpired
+}
+
+/// An account that a change is about.
+@derive(Copy, Eq, Show)
+pub struct Party {
+    pub id: uint.U128
+    pub user_data_128: uint.U128
+    pub user_data_64: u64
+    pub user_data_32: u32
+    pub code: u16
+    /// When it was created.
+    pub timestamp: u64
+    /// What it had right after the change. Only accounts with the flag `history` keep that.
+    pub balance: Option<AccountBalance>
+}
+
+/// Something that happened in the ledger.
+@derive(Copy, Eq, Show)
+pub struct Change {
+    pub kind: ChangeKind
+    /// When. Every change has another one, and later changes have larger ones.
+    pub timestamp: u64
+    /// The transfer that did it, or for `TwoPhaseExpired` the one that expired.
+    pub transfer: Transfer
+    pub debit_account: Party
+    pub credit_account: Party
+}
+
+/// How many steps a query takes at a time. A row that is read in passing is one step, and one
+/// that a tag led to is more, because it may have to come from anywhere on the disk.
+priv const QUERY_STEPS: u64 = 50_000
+priv const TAG_STEPS: u64 = 4
+/// How many rows to fetch side by side.
+priv const QUERY_GROUP: u64 = 256
+
+// --- The files of rows that can be queried ---
+
+@inline
+priv fn table_rows(s: State, table: u64) -> u64 { if table == ACCOUNTS_FILE { s.accounts } else if table == TRANSFERS_FILE { s.transfers } else { s.balances } }
+
+@inline
+priv fn table_per_page(table: u64) -> u64 { if table == ACCOUNTS_FILE { ACCOUNTS_PER_PAGE } else if table == TRANSFERS_FILE { TRANSFERS_PER_PAGE } else { BALANCES_PER_PAGE } }
+
+/// Where row `i` is, counted from the beginning of a page.
+@inline
+priv fn place_of(table: u64, i: u64) -> u64 {
+    let size = if table == ACCOUNTS_FILE { ACCOUNT_SIZE } else if table == TRANSFERS_FILE { TRANSFER_SIZE } else { BALANCE_SIZE }
+    i / table_per_page(table) * PAGE + i % table_per_page(table) * size
+}
+
+@inline
+priv fn kind_of(table: u64) -> u64 { if table == ACCOUNTS_FILE { ACCOUNT_MARK } else { TRANSFER_MARK } }
+
+@inline
+priv fn table_page(table: u64, row: u64) -> u64 { page_key(table, row / table_per_page(table)) }
+
+/// Where the row is in the frames.
+@inline
+priv fn load_row(mut s: State, table: u64, row: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    page_load(mut s.pager, table_page(table, row))? * PAGE + place_of(table, row % table_per_page(table))
+}
+
+priv fn row_time(mut s: State, table: u64, row: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let at = load_row(mut s, table, row)?
+    std.bytes.load_u64_le(s.pager.frames.view_of(), at + if table == BALANCES_FILE { 64 } else { 120 })
+}
+
+/// The first row at or after `timestamp`. Rows are in timestamp order.
+priv fn first_row_from(mut s: State, table: u64, timestamp: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let lo: u64 = 0
+    let hi = table_rows(s, table)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if row_time(mut s, table, mid)? < timestamp { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The rows from `timestamp_min` to `timestamp_max`, as the first and the one after the last.
+priv fn rows_between(mut s: State, table: u64, timestamp_min: u64, timestamp_max: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let first = if timestamp_min == 0 { 0 } else { first_row_from(mut s, table, timestamp_min)? }
+    let end = if timestamp_max == 0 || timestamp_max >= MAX_TIMESTAMP { table_rows(s, table) } else { first_row_from(mut s, table, timestamp_max + 1)? }
+    (first, end)
+}
+
+// --- Queries ---
+
+/// The fields that a filter compares are at the same places in accounts and transfers.
+@inline
+priv fn row_fits(bytes: [u8], at: u64, f: QueryFilter) -> bool {
+    (f.ledger == 0 || std.bytes.load_u32_le(bytes, at + 112) == f.ledger)
+        && (f.code == 0 || std.bytes.load_u16_le(bytes, at + 116) == f.code)
+        && (f.user_data_32 == 0 || std.bytes.load_u32_le(bytes, at + 104) == f.user_data_32)
+        && (f.user_data_64 == 0 || std.bytes.load_u64_le(bytes, at + 96) == f.user_data_64)
+        && (f.user_data_128.is_zero() || load_u128(bytes, at + 80) == f.user_data_128)
+}
+
+/// Appends the records of the rows that fit to `out`, which has `f.limit` at most when this is done.
+/// Answers 0 when that is all, or the timestamp from which to go on: the next `timestamp_min`, or
+/// `timestamp_max` when reversed.
+priv fn query_rows(mut s: State, table: u64, f: QueryFilter, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (first, end) = rows_between(mut s, table, f.timestamp_min, f.timestamp_max)?
+    if first >= end || f.limit == 0 { return 0 }
+    let marks: Vec<u64> = []
+    let kind = kind_of(table)
+    if !f.user_data_128.is_zero() { marks.push(mark_128(kind, f.user_data_128)) }
+    if f.user_data_64 != 0 { marks.push(mark_64(kind, f.user_data_64)) }
+    if f.user_data_32 != 0 { marks.push(mark_32(kind, f.user_data_32)) }
+    let next = if marks.len() == 0 { scan_rows(s, table, f, first, end, mut out)? } else { follow_tags(mut s, table, f, marks, first, end, mut out)? }
+    match next {
+        .Some(row) => row_time(mut s, table, row)?
+        .None => 0
+    }
+}
+
+/// Reads rows `first..end` and takes those that fit. They go past the memory for pages, so that what
+/// is there for transfers stays there. Answers the row to go on with, if any.
+priv fn scan_rows(s: State, table: u64, f: QueryFilter, first: u64, end: u64, mut out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let per = table_per_page(table)
+    let bytes = std.bytes.Bytes.new()
+    let low = first
+    let high = end
+    let steps: u64 = 0
+    while low < high {
+        if steps >= QUERY_STEPS { return .Some(if f.reversed { high - 1 } else { low }) }
+        // Up to 64 whole pages from one end.
+        let start = if f.reversed { std.num.max((high - 1) / per * per - std.num.min((high - 1) / per, 63) * per, low) } else { low }
+        let stop = if f.reversed { high } else { std.num.min((low / per + 64) * per, high) }
+        let page = start / per
+        bytes.clear()
+        read_current(s.pager, table, page, (stop - 1) / per - page + 1, mut bytes)?
+        for n in 0..stop - start {
+            let row = if f.reversed { stop - 1 - n } else { start + n }
+            let at = place_of(table, row - page * per)
+            if !row_fits(bytes.view_of(), at, f) { continue }
+            out.push_bytes(bytes.view_range(at, at + RECORD))
+            if out.len() >= f.limit * RECORD { return .None }
+        }
+        steps += stop - start
+        if f.reversed { high = start } else { low = stop }
+    }
+    .None
+}
+
+/// Takes the rows in `first..end` that have all of the marks, and fit.
+priv fn follow_tags(mut s: State, table: u64, f: QueryFilter, marks: Vec<u64>, first: u64, end: u64, mut out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let trails: Vec<Trail> = []
+    for mark in marks { trails.push(trail_new(mut s.tags, mark, f.reversed)) }
+    let at = if f.reversed { end - 1 } else { first }
+    let steps: u64 = 0
+    let more = true
+    let group: Vec<u64> = []
+    let pages: Vec<u64> = []
+    while more {
+        if steps >= QUERY_STEPS { return .Some(at) }
+        group.clear()
+        // No more than are still wanted, as most of them fit.
+        let want = std.num.min(QUERY_GROUP, f.limit - out.len() / RECORD)
+        while more && group.len() < want && steps < QUERY_STEPS {
+            // Each trail in turn goes to the row where the one before it is, until all are at one.
+            let agreed: u64 = 0
+            let i: u64 = 0
+            while more && agreed < trails.len() && steps < QUERY_STEPS {
+                steps += 1
+                match trail_next(mut s.pager, s.tags.runs, mut trails[i], at)? {
+                    .Some(row) => {
+                        if row < first || row >= end { more = false }
+                        agreed = if row == at { agreed + 1 } else { 1 }
+                        if more { at = row }
+                    }
+                    .None => more = false
+                }
+                i = (i + 1) % trails.len()
+            }
+            if !more || agreed < trails.len() { break }
+            group.push(at)
+            steps += TAG_STEPS
+            if f.reversed {
+                if at == first { more = false } else { at -= 1 }
+            } else {
+                at += 1
+                if at == end { more = false }
+            }
+        }
+        pages.clear()
+        for row in group { want_page(s, mut pages, table_page(table, row)) }
+        page_load_all(mut s.pager, mut pages)?
+        for row in group {
+            let place = load_row(mut s, table, row)?
+            if row_fits(s.pager.frames.view_of(), place, f) { out.push_bytes(s.pager.frames.view_range(place, place + RECORD)) }
+        }
+        if out.len() >= f.limit * RECORD { return .None }
+    }
+    .None
+}
+
+/// Runs the query until it is done.
+priv fn query_all(mut s: State, table: u64, filter: QueryFilter) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let f = filter
+    let out = std.bytes.Bytes.new()
+    loop () {
+        let next = query_rows(mut s, table, f, mut out)?
+        if next == 0 { return out }
+        if f.reversed { f.timestamp_max = next } else { f.timestamp_min = next }
+        continue()
+    }
+}
+
+/// The accounts that fit, oldest first. For more than `limit`, ask again with the last `timestamp`
+/// plus one as `timestamp_min`, or minus one as `timestamp_max` when reversed.
+pub fn Db.query_accounts(mut db: Db, filter: QueryFilter) -> Vec<Account> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let out = query_all(mut db.state, ACCOUNTS_FILE, filter)?
+    Vec.from_fn(out.len() / RECORD) { i => load_account(out.view_of(), i * RECORD) }
+}
+
+/// The transfers that fit, oldest first. For more than `limit`, see `query_accounts`.
+pub fn Db.query_transfers(mut db: Db, filter: QueryFilter) -> Vec<Transfer> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let out = query_all(mut db.state, TRANSFERS_FILE, filter)?
+    Vec.from_fn(out.len() / RECORD) { i => load_transfer(out.view_of(), i * RECORD) }
+}
+
+/// Does a limited part of a query, for a server that has others to serve. Appends the records to
+/// `out`, and answers 0 when that is all. Otherwise it answers what `timestamp_min` has to be to go
+/// on, or `timestamp_max` when reversed. The limit then has to be lower by what was found.
+pub fn Db.query_some(mut db: Db, accounts: bool, filter: QueryFilter, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let found = std.bytes.Bytes.new()
+    let next = query_rows(mut db.state, if accounts { ACCOUNTS_FILE } else { TRANSFERS_FILE }, filter, mut found)?
+    out.push_bytes(found.view_of())
+    next
+}
+
+// --- Balances as they were ---
+
+/// What the account had after each of its transfers was made or expired, oldest first. Only accounts
+/// with the flag `history` keep this.
+///
+/// For what an account had at some time, ask for that time as `timestamp_max`, with `limit: 1` and
+/// `reversed: true`.
+pub fn Db.account_balances(mut db: Db, id: uint.U128, filter: BalanceFilter = .{}) -> Vec<AccountBalance> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let found: Vec<AccountBalance> = []
+    let owner: Vec<u64> = []
+    find_accounts(mut db.state, [key_of(id)], mut owner)?
+    let owner = owner[0]
+    if owner == NOT_FOUND || filter.limit == 0 || !read_account(mut db.state, owner)?.account.flags.history { return found }
+    let (first, end) = rows_between(mut db.state, BALANCES_FILE, filter.timestamp_min, filter.timestamp_max)?
+    if first >= end { return found }
+    let trail = trail_new(mut db.state.tags, history_mark(owner), filter.reversed)
+    let at = if filter.reversed { end - 1 } else { first }
+    while found.len() < filter.limit {
+        let .Some(row) = trail_next(mut db.state.pager, db.state.tags.runs, mut trail, at)? else { break }
+        if row < first || row >= end { break }
+        let entry = read_balance(mut db.state, row)?
+        if entry.owner == owner { found.push(entry.balance) }
+        if filter.reversed {
+            if row == 0 { break }
+            at = row - 1
+        } else {
+            at = row + 1
+        }
+    }
+    found
+}
+
+@inline
+priv fn history_mark(row: u64) -> u64 { mark_of(HISTORY_MARK, 0, 0, row) }
+
+// --- Everything that happened ---
+
+/// The pending transfers that expired, by when they did. The value of an entry says where the
+/// balances after that are, as `TransferRow.balances` does.
+priv struct Expired {
+    /// In order, as they come in order.
+    recent: Vec<Entry>
+    /// Those that the checkpoint in progress is writing to a run.
+    frozen: Vec<Entry>
+    runs: Runs
+}
+
+priv fn expired_new() -> Expired { Expired { recent: [], frozen: [], runs: runs_new() } }
+
+/// When a pending transfer last expired.
+priv fn last_expired(e: Expired) -> u64 {
+    let last: u64 = 0
+    for run in e.runs.list { last = std.num.max(last, run.last.hi) }
+    for list in [e.frozen.view_of(), e.recent.view_of()] { if list.len() > 0 { last = std.num.max(last, list[list.len() - 1].key.hi) } }
+    last
+}
+
+/// The first `limit` transfers that expired after `after`.
+priv fn expired_after(mut p: Pager, e: Expired, after: u64, limit: u64) -> Vec<Entry> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let found: Vec<Entry> = []
+    let from = Key { hi: after, lo: 0xffff_ffff_ffff_ffff }
+    for run in e.runs.list {
+        if !key_less(from, run.last) { continue }
+        let source = source_of_run(mut p, run, from)?
+        let count: u64 = 0
+        while count < limit && source_peek(mut p, mut source)? is .Some(entry) {
+            found.push(entry)
+            source.at += 1
+            count += 1
+        }
+    }
+    for list in [e.frozen.view_of(), e.recent.view_of()] {
+        let first = std.slice.partition_point(list, |entry| !key_less(from, entry.key))
+        for i in first..std.num.min(first + limit, list.len()) { found.push(list[i]) }
+    }
+    found.sort_unstable()
+    found.truncate(std.num.min(limit, found.len()))
+    found
+}
+
+/// A change, before its records are read.
+@derive(Copy)
+priv struct Happened {
+    row: u64
+    expired: Option<Entry>
+}
+
+/// Up to `limit` changes after the one at `after`, oldest first. Zero starts from the beginning. For
+/// the next ones, pass the last `timestamp` you got. Changes never come late: once you have seen one,
+/// no change with an earlier timestamp appears.
+///
+/// In a ledger from before version 3, transfers that had expired before it was brought up to date
+/// are missing.
+pub fn Db.changes(mut db: Db, after: u64, limit: u64) -> Vec<Change> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken { fail Error.Broken }
+    let changes: Vec<Change> = []
+    if limit == 0 || after >= MAX_TIMESTAMP { return changes }
+    let row = first_row_from(mut db.state, TRANSFERS_FILE, after + 1)?
+    let expired = expired_after(mut db.state.pager, db.state.expired, after, limit)?
+    let taken: u64 = 0
+    let group: Vec<Happened> = []
+    let pages: Vec<u64> = []
+    loop () {
+        group.clear()
+        let want = std.num.min(QUERY_GROUP, limit - changes.len())
+        while group.len() < want {
+            let expires = if taken < expired.len() { expired[taken].key.hi } else { MAX_TIMESTAMP }
+            if row < db.state.transfers && row_time(mut db.state, TRANSFERS_FILE, row)? < expires {
+                group.push(Happened { row, expired: .None })
+                row += 1
+            } else if taken < expired.len() {
+                group.push(Happened { row: expired[taken].key.lo, expired: .Some(expired[taken]) })
+                taken += 1
+            } else { break }
+        }
+        if group.len() == 0 { return changes }
+        pages.clear()
+        for h in group { want_page(db.state, mut pages, transfer_page(h.row)) }
+        page_load_all(mut db.state.pager, mut pages)?
+        pages.clear()
+        for h in group {
+            let t = read_transfer(mut db.state, h.row)?
+            want_page(db.state, mut pages, account_page(t.debit_row))
+            want_page(db.state, mut pages, account_page(t.credit_row))
+            let balances = if h.expired is .Some(entry) { entry.value } else { t.balances }
+            if balances != 0 { want_page(db.state, mut pages, balance_page(balances - 1)) }
+        }
+        page_load_all(mut db.state.pager, mut pages)?
+        for h in group { changes.push(read_change(mut db.state, h)?) }
+        continue()
+    }
+}
+
+priv fn read_change(mut s: State, h: Happened) -> Change needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let t = read_transfer(mut s, h.row)?
+    let f = t.transfer.flags
+    let (timestamp, balances) = match h.expired {
+        .Some(entry) => (entry.key.hi, entry.value)
+        .None => (t.transfer.timestamp, t.balances)
+    }
+    let kind: ChangeKind = if h.expired is .Some(_) { .TwoPhaseExpired } else if f.pending { .TwoPhasePending } else if f.post_pending { .TwoPhasePosted } else if f.void_pending { .TwoPhaseVoided } else { .SinglePhase }
+    let debit = read_account(mut s, t.debit_row)?.account
+    let credit = read_account(mut s, t.credit_row)?.account
+    Change {
+        kind
+        timestamp
+        transfer: t.transfer
+        debit_account: read_party(mut s, debit, balances)?
+        credit_account: read_party(mut s, credit, if debit.flags.history { balances + 1 } else { balances })?
+    }
+}
+
+/// `balances` is where the account's are, plus one, if it keeps them.
+priv fn read_party(mut s: State, a: Account, balances: u64) -> Party needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let balance: Option<AccountBalance> = if a.flags.history { .Some(read_balance(mut s, balances - 1)?.balance) } else { .None }
+    Party { id: a.id, user_data_128: a.user_data_128, user_data_64: a.user_data_64, user_data_32: a.user_data_32, code: a.code, timestamp: a.timestamp, balance }
+}

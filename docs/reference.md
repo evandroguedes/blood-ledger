@@ -11,6 +11,10 @@ Names here are as in Blood (`debit_account_id`). The Node.js client writes the s
 - [Transfers](#transfers)
 - [Two-phase transfers](#two-phase-transfers)
 - [Linked events](#linked-events)
+- [Queries](#queries)
+- [Past balances](#past-balances)
+- [Changes](#changes)
+- [Importing](#importing)
 - [Calls](#calls)
 - [Results for transfers](#results-for-transfers)
 - [Results for accounts](#results-for-accounts)
@@ -27,9 +31,9 @@ An account is four running totals. Only transfers change them.
 | `debits_pending`, `credits_pending` | u128 | What pending transfers have reserved |
 | `ledger` | u32 | The currency or asset, such as 840 for US dollars. Money only moves between accounts of the same ledger. Not 0 |
 | `code` | u16 | Your number for the kind of account: cash, customer, fees. Not 0 |
-| `user_data_128`, `_64`, `_32` | | Yours to use, for example for the id of a customer |
+| `user_data_128`, `_64`, `_32` | | Yours to use, for example for the id of a customer. [Find accounts](#queries) by them |
 | `flags` | | See below |
-| `timestamp` | u64 | When the account was created, in nanoseconds since 1970. Set by the ledger: send 0 |
+| `timestamp` | u64 | When the account was created, in nanoseconds since 1970. Set by the ledger: send 0, unless the account is [imported](#importing) |
 
 There is no `balance` field. A balance is one total minus the other, and which way round depends on the account:
 
@@ -42,6 +46,8 @@ There is no `balance` field. A balance is one total minus the other, and which w
 | `debits_must_not_exceed_credits` | Refuse transfers that would take debits, posted plus pending, past `credits_posted`. For customers who can't overdraw |
 | `credits_must_not_exceed_debits` | The reverse, for example for a cash box |
 | `linked` | This account and the next one in the batch are created together or not at all |
+| `history` | Keep the balances after every transfer. See [past balances](#past-balances). Can't be turned on later |
+| `imported` | The account comes from elsewhere, with its own `timestamp`. See [importing](#importing) |
 | `closed` | Refuse every transfer except voiding a pending one |
 
 An account can't be changed or deleted.
@@ -61,9 +67,9 @@ opposite one.
 | `code` | u16 | Your number for why the money moved. Not 0 |
 | `pending_id` | u128 | Only with `post_pending` and `void_pending`: the transfer to finish |
 | `timeout` | u32 | Only with `pending`: seconds until it expires. 0 means never |
-| `user_data_128`, `_64`, `_32` | | Yours to use, for example for an order number |
+| `user_data_128`, `_64`, `_32` | | Yours to use, for example for an order number. [Find transfers](#queries) by them |
 | `flags` | | See below |
-| `timestamp` | u64 | When the transfer was created, in nanoseconds since 1970. Unique, and in the order in which the ledger ran them. Send 0 |
+| `timestamp` | u64 | When the transfer was created, in nanoseconds since 1970. Unique, and in the order in which the ledger ran them. Send 0, unless the transfer is [imported](#importing) |
 
 | Transfer flag | Meaning |
 |---|---|
@@ -73,6 +79,7 @@ opposite one.
 | `balancing_debit` | Move at most `amount`: as much as the debit account has (its credits minus its debits) |
 | `balancing_credit` | Move at most `amount`: as much as the credit account is owed (its debits minus its credits) |
 | `closing_debit`, `closing_credit` | Close that account. Needs `pending`. Voiding the transfer opens the account again |
+| `imported` | The transfer happened elsewhere, with its own `timestamp`. See [importing](#importing) |
 
 ### Ids and retries
 
@@ -115,6 +122,81 @@ it for payments with a fee, or for exchanges between currencies.
 When one event of a chain fails, it gets its own result and every other one gets `LinkedEventFailed`. A batch that ends
 within a chain gets `LinkedEventChainOpen` for its last event, and that chain fails.
 
+## Queries
+
+`query_transfers(filter)` and `query_accounts(filter)` find what has the same values as the filter in these fields.
+Fields that are 0 or left out don't matter.
+
+| Field | Meaning |
+|---|---|
+| `user_data_128`, `_64`, `_32` | What you put in them |
+| `ledger`, `code` | The currency, and your type number |
+| `timestamp_min`, `timestamp_max` | The first and the last timestamp that count |
+| `limit` | The most to answer. 8190 when left out, and 100 in Node.js |
+| `reversed` | Newest first, instead of oldest first |
+
+For the next page, ask again with the last `timestamp` you got plus one as `timestamp_min`, or minus one as
+`timestamp_max` when `reversed`.
+
+**Queries with a `user_data` field are fast,** however large the ledger is, because those are indexed. With several, all
+must match, and the ledger follows all their indexes at the same time. **Queries without one read every row between
+the two timestamps,** about 20 million a second while they fit in the machine's memory, so give them a time. Either way
+the server does a small part at a time and serves others in between.
+
+Fields that are 0 are not indexed and cost nothing. Each other one costs about 28 bytes on disk, and
+[some speed](benchmark-tigerbeetle.md#with-tags-and-past-balances).
+
+## Past balances
+
+An account with the flag `history` keeps what it had after each of its transfers. `account_balances(id, filter)` answers
+that, oldest first: a `timestamp` and the four totals for each. The filter has `timestamp_min`, `timestamp_max`, `limit`
+and `reversed`, which mean the same as in [queries](#queries).
+
+For what it had at one moment, ask for the last one until then: that moment as `timestamp_max`, with `limit` 1 and
+`reversed`. No answer means that it had nothing yet.
+
+There is also one for each pending transfer that expires, so the pending totals are right at any time. This differs from
+TigerBeetle, which leaves those out.
+
+Each one takes about 110 bytes on disk. An account without the flag has none, and always answers an empty list.
+
+## Changes
+
+`changes(after, limit)` answers what happened in the ledger after the timestamp `after`, oldest first. 0 starts from the
+beginning. For the next ones, pass the last `timestamp` you got. An empty answer means that nothing else has happened
+yet.
+
+| Field | Meaning |
+|---|---|
+| `kind` | `SinglePhase`, `TwoPhasePending`, `TwoPhasePosted`, `TwoPhaseVoided`, or `TwoPhaseExpired` |
+| `timestamp` | When. Every change has another one |
+| `transfer` | The transfer that did it. For `TwoPhaseExpired`, the pending transfer whose time was up |
+| `debit_account`, `credit_account` | Their `id`, `user_data`, `code` and `timestamp`, and their `balance` right after the change, if they have the flag `history` |
+
+**Nothing is missed and nothing comes late.** Once you have seen a change, no earlier one appears. So a program only has
+to store the last timestamp that it has dealt with, in the same step as its own work, and goes on from there after a
+restart. If it stores it in a step of its own, it may see the last changes twice after a crash.
+
+New accounts are not in the list, as in TigerBeetle. TigerBeetle has the balances of every account there, and here only
+those with `history` have them.
+
+`tiger-blood changes LEDGER --follow` prints them as JSON, one per line, in the form of TigerBeetle's messages.
+
+## Importing
+
+To bring in what happened before, give accounts and transfers the flag `imported` and their own `timestamp`, in
+nanoseconds since 1970. All other rules apply as always. In addition:
+
+- **All events of a batch are imported, or none is.**
+- **Oldest first.** Each timestamp must be later than that of the last account, or for a transfer, of the last transfer.
+  The ledger adds to the end, so it can't take in the past once new transfers were made.
+- **Every timestamp is unique,** also between accounts and transfers, and lies in the past.
+- **A transfer comes after its accounts:** they need earlier timestamps.
+- **No `timeout`.** A pending transfer can be imported, and posted or voided by another one later.
+
+So import all accounts first, then all transfers, and then start to use the ledger. When several have the same time, add
+1, 2, 3 nanoseconds. An import that was interrupted can start again from the beginning: what is there answers `Exists`.
+
 ## Calls
 
 | Call | Answer |
@@ -125,6 +207,9 @@ within a chain gets `LinkedEventChainOpen` for its last event, and that chain fa
 | `lookup_transfers([id, ...])` | The transfers, in the same order, without those that don't exist |
 | `pending_status(id)` | Where a two-phase transfer stands |
 | `account_transfers(id, limit, before)` | An account's transfers, newest first. For the next page, pass the last `timestamp` you got as `before` |
+| `query_accounts(filter)`, `query_transfers(filter)` | What has the same values as the filter. See [queries](#queries) |
+| `account_balances(id, filter)` | What an account had after each of its transfers. See [past balances](#past-balances) |
+| `changes(after, limit)` | What happened after a time. See [changes](#changes). In Node.js also `followChanges()` |
 | `accounts(limit, skip)` | Accounts in the order they were created |
 | `servers()`, `add_server(address)`, `remove_server(id)` (server) | The servers of [a cluster](operations.md#changing-the-servers), and changing them. In Node.js `addServer` and `removeServer` |
 | `stats()` (server) | Totals since the server started. In [a cluster](operations.md#a-cluster), also which server answered, whether it leads, and how far it is |
@@ -192,11 +277,22 @@ The numbers are those on the [wire](protocol.md), and the same as TigerBeetle's.
 | `ExistsWithDifferentUserData128`, `...64`, `...32` | 41, 42, 43 |
 | `ExistsWithDifferentTimeout`, `ExistsWithDifferentCode`, `ExistsWithDifferentLedger` | 44, 45, 67 |
 
+**It can't be [imported](#importing) like this**
+
+| Status | Number | Meaning |
+|---|---:|---|
+| `ImportedEventExpected`, `ImportedEventNotExpected` | 56, 57 | The first event of the batch is imported and this one isn't, or the other way round |
+| `ImportedEventTimestampOutOfRange` | 58 | 0, or not below 2^63 |
+| `ImportedEventTimestampMustNotAdvance` | 59 | It is not in the past |
+| `ImportedEventTimestampMustNotRegress` | 60 | It is not later than that of the last transfer that was made or expired, or an account has it |
+| `ImportedEventTimestampMustPostdateDebitAccount`, `...CreditAccount` | 61, 62 | The account is not older than the transfer |
+| `ImportedEventTimeoutMustBeZero` | 63 | |
+
 **The transfer makes no sense.** Look at your program: the same transfer can never succeed.
 
 | Status | Number | Meaning |
 |---|---:|---|
-| `TimestampMustBeZero` | 3 | The ledger sets the time |
+| `TimestampMustBeZero` | 3 | The ledger sets the time, unless the event is `imported` |
 | `IdMustNotBeZero`, `IdMustNotBeIntMax` | 5, 6 | |
 | `FlagsAreMutuallyExclusive` | 7 | For example `post_pending` with `void_pending`, or with `pending` |
 | `DebitAccountIdMustNotBeZero`, `...IntMax` | 8, 9 | |
@@ -233,6 +329,8 @@ When several apply, the ledger answers the first one it checks, in the order of 
 | `ExistsWithDifferentFlags` | 15 | This id belongs to another account |
 | `ExistsWithDifferentUserData128`, `...64`, `...32` | 16, 17, 18 | |
 | `ExistsWithDifferentLedger`, `ExistsWithDifferentCode` | 19, 20 | |
+| `ImportedEventExpected`, `ImportedEventNotExpected` | 22, 23 | See [importing](#importing), and the same for transfers |
+| `ImportedEventTimestampOutOfRange`, `...MustNotAdvance`, `...MustNotRegress` | 24, 25, 26 | |
 
 ## Limits
 
@@ -245,5 +343,7 @@ When several apply, the ledger answers the first one it checks, in the order of 
 
 ## Not included from TigerBeetle
 
-Replication, the `history` and `imported` flags, balance history, change data capture, and queries by `user_data`,
-`code` or time.
+- **Sending changes to a message broker** by itself. Here your program [asks for them](#changes).
+- **An index for every field.** TigerBeetle has one for `ledger`, `code`, `amount` and more. Here only `user_data` is
+  indexed, and other queries read the rows.
+- **Filters in the list of an account's transfers,** by `user_data`, `code` or side.

@@ -8,7 +8,8 @@ first comment says more.
                          │                │    │                  │
               net/replica.blood           │    └──▶ checkpoint    ├─ pager.blood    pages in memory
                          │   log.blood ◀──┘         .blood        ├─ index.blood    find rows by id
-       the other servers of a cluster                             └─ expiry.blood   timeouts
+       the other servers of a cluster                             ├─ tags.blood     and by user_data
+                                                                  └─ expiry.blood   timeouts
                                                                         └─ runs.blood   sorted files
 ```
 
@@ -35,12 +36,13 @@ A ledger is a directory:
 | `log-N` | Batches that are not in a checkpoint yet ([log.blood](../ledger/log.blood)) |
 | `accounts` | One row of 136 bytes per account, in the order of creation: the account, and its newest transfer |
 | `transfers` | One row of 160 bytes per transfer: the transfer, its two accounts' rows, whether it is still pending, and the next older transfer of each account |
-| `run-N` | Sorted lists that find a row by id, and pending transfers by the time they expire ([runs.blood](../ledger/runs.blood)) |
+| `balances` | One row of 80 bytes for each past balance of an account with `history`, in the order of time |
+| `run-N` | Sorted lists that find a row by id or by `user_data`, and pending transfers by the time they expire ([runs.blood](../ledger/runs.blood)) |
 | `checkpoint` | The root: says which of all this counts ([checkpoint.blood](../ledger/checkpoint.blood)) |
 | `lock` | Held by the program that has the ledger open |
 
-`accounts` and `transfers` are made of pages of 4 KiB. Every page ends in a checksum that also covers which file and
-page it is, so a damaged or misplaced page is noticed when it is read ([pager.blood](../ledger/pager.blood)).
+`accounts`, `transfers` and `balances` are made of pages of 4 KiB. Every page ends in a checksum that also covers which
+file and page it is, so a damaged or misplaced page is noticed when it is read ([pager.blood](../ledger/pager.blood)).
 
 ## Memory
 
@@ -55,6 +57,30 @@ everything in the runs, and nothing is read at all.
 
 An account's history needs no index of its own. Each transfer remembers the previous transfer of both its accounts, so
 the history is a list to walk along, newest first.
+
+## Queries
+
+Rows are in the order of their timestamps, so a time leads to a row by halving, and a range of time is a range of rows
+([query.blood](../ledger/query.blood)). That is all that a query by time, `ledger` or `code` uses: it reads the rows
+in between.
+
+Every `user_data` field that is not 0 gets a **tag** ([tags.blood](../ledger/tags.blood)): a hash of the field and its
+value, and the row. Tags are kept like ids, with the newest in memory and the rest in sorted runs. All rows with one
+value are next to each other there, in the order of time. A query follows the tags of each field that it asks for, and
+skips ahead to where the others are, until all agree on a row. Then it reads the row itself, so two values with the same
+hash do no harm. Adding a tag to those in memory is only adding to a list. The table that finds them there is brought up
+to date when a query needs it, so a program that only writes doesn't pay for it.
+
+**Past balances** have a tag too, for their account. Each transfer also knows which ones it led to, which is how the
+list of changes has the balances of that moment.
+
+**Changes** need nothing of their own, because transfers never change and are in order. Only holds that expire are not
+transfers, so they have a run, sorted by time, and the two are put together when somebody asks. Every expired hold has
+its own timestamp for this. An imported transfer must be later than everything in the list, so nothing ever appears in
+the middle of it.
+
+A query does a limited amount of work at a time, and then says where to go on. So one that looks at a billion rows
+doesn't hold up payments.
 
 ## Checkpoints
 
@@ -146,15 +172,15 @@ Servers that ran the same log hold the same rows in the same places, so they can
 ([heal.blood](../net/heal.blood), [repair.blood](../ledger/repair.blood)). Runs are different on each, because they
 depend on when each took its checkpoints.
 
-- **A damaged page** of `accounts` or `transfers`: the server asks the others for it. They may be at another place in
-  the log, where the page holds something else. So a copy comes with the range of the log in which it did not change, and
-  is only taken when that overlaps with the range in which the damaged one did not. Until then the server runs nothing.
-  A batch that meets a damaged page has changed nothing yet, and waits too: all pages are read before the first event
-  runs.
+- **A damaged page** of `accounts`, `transfers` or `balances`: the server asks the others for it. They may be at another
+  place in the log, where the page holds something else. So a copy comes with the range of the log in which it did not
+  change, and is only taken when that overlaps with the range in which the damaged one did not. Until then the server
+  runs nothing. A batch that meets a damaged page has changed nothing yet, and waits too: all pages are read before the
+  first event runs.
 - **Anything else, or too far behind:** the server takes over the leader's last checkpoint
   ([snapshot.blood](../ledger/snapshot.blood)). The leader pins it: pages that the next checkpoints overwrite are kept
-  aside, and its runs and logs are not deleted. The server first asks for the checksums of the pages of `accounts` and
-  `transfers`, then for the pages that it has not, and for all runs. What arrives becomes its own next checkpoint, put in
+  aside, and its runs and logs are not deleted. The server first asks for the checksums of the pages of these three
+  files, then for the pages that it has not, and for all runs. What arrives becomes its own next checkpoint, put in
   force by the same rename as any other, so a crash on the way does no harm. Its log goes on meanwhile. So it still
   confirms frames, and its vote still counts.
 - **When the log itself is damaged,** or the ledger does not open, the server has forgotten what it confirmed. It is then
@@ -185,11 +211,13 @@ of Raft's authors, with one server at a time:
 
 ## Tests
 
-`blood test` runs everything here except the last three, in less than a minute.
+`blood test` runs everything here except the last four, in less than a minute.
 
-- **The rules**, one by one ([rules_tests.blood](../ledger/rules_tests.blood)).
+- **The rules**, one by one ([rules_tests.blood](../ledger/rules_tests.blood),
+  [features_tests.blood](../ledger/features_tests.blood)).
 - **Random batches** on two ledgers: one with as little memory as possible, frequent checkpoints and reopening, one that
-  does none of it. They must agree on everything ([random_tests.blood](../ledger/random_tests.blood)).
+  does none of it. They must agree on everything, and random queries must find what reading every row finds
+  ([random_tests.blood](../ledger/random_tests.blood)).
 - **Power loss** at every single write, sync and rename, on a simulated disk that loses or tears whatever was not
   synced. After each, the ledger must open and hold exactly the confirmed batches, or one more. The same with disks
   that are full or fail ([power_tests.blood](../ledger/power_tests.blood)).
@@ -208,15 +236,17 @@ of Raft's authors, with one server at a time:
   confirmed before it, and in the end all servers must hold the same ledger
   ([world_tests.blood](../net/world_tests.blood)). Other tests check the rules one by one, with messages made by hand
   ([replica_tests.blood](../net/replica_tests.blood)).
-- **The book:** the clients of these clusters send every kind of transfer, and each answer and balance must be what
-  a second, much simpler program says, which has only the form of the records in common with the ledger
-  ([book_tests.blood](../net/book_tests.blood)).
+- **The book:** the clients of these clusters send every kind of transfer, and each answer, balance, past balance and
+  change must be what a second, much simpler program says, which has only the form of the records in common with the
+  ledger ([book_tests.blood](../net/book_tests.blood)).
 - **Whole servers** in a cluster, with their connections, queues and clients, on a simulated network and with
   simulated power cuts ([fleet_tests.blood](../net/fleet_tests.blood)).
 - **The real thing:** the Node.js tests kill a running server again and again while clients pay. Every payment must
   arrive exactly once ([client.test.js](../clients/node/client.test.js)). The same with a cluster of three, whose
   leader is killed each time, with servers that are replaced by new ones, and with files that are damaged between runs
   ([cluster.test.js](../clients/node/cluster.test.js)).
+- **The version before:** a ledger that it made opens, with everything in it
+  ([client.test.js](../clients/node/client.test.js)).
 - **The documentation:** every example in [the recipes](recipes.md) runs
   ([docs.test.js](../clients/node/docs.test.js)).
 - **Nonstop:** GitHub runs the random tests around the clock, always with new cases

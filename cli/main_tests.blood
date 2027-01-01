@@ -67,3 +67,34 @@ test "an address is told from a directory" {
     for text in ["127.0.0.1:7171", "[::1]:80", "ledger.internal:7171"] { assert is_address(text) }
     for text in ["bank", "./bank:1", "/data/bank", "C:", "bank:x"] { assert !is_address(text) }
 }
+
+test "past balances, search and changes show what the library has" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, Machine } {
+        std.sim.Env.advance(std.time.seconds(20_000 * 86_400))
+        cmd("account /b 1 --user-data-64 7")?
+        cmd("account /b 2 --history")?
+        cmd("transfer /b 100 --debit 1 --credit 2 --amount 5000 --user-data-32 9")?
+        std.sim.Env.advance(std.time.seconds(2 * 86_400))
+        cmd("transfer /b 340282366920938463463374607431768211400 --debit 2 --credit 1 --amount 1500 --user-data-128 12345678901234567890 --pending")?
+        let said = std.sys.Stdio.Capture.stdout_text()?.len()
+        cmd("balances /b 2")?
+        cmd("balances /b 2 --at 2024-10-05")?
+        cmd("search /b --user-data-32 9")?
+        cmd("search /b --until 2024-10-03")?
+        cmd("search /b --accounts --user-data-64 7")?
+        cmd("changes /b")?
+        let text = std.sys.Stdio.Capture.stdout_text()?[said..].clone()
+        let lines = text.lines().map { line => line.trim().clone() }
+        assert lines.len() == 3 + 2 + 2 + 1 + 2 + 2
+        assert lines[1].starts_with("2024-10-06T") && lines[1].ends_with(" 0     5000            1500                0")
+        assert lines[2].starts_with("2024-10-04T") && lines[4].starts_with(lines[2][..40])
+        assert lines[6].starts_with("100      1       2    5000  Transfer")
+        assert lines[7] == "TRANSFER  DEBIT  CREDIT  AMOUNT  KIND  TIME"
+        assert lines[9].starts_with("1       1     1    5000")
+        assert lines[11].contains("\"type\":\"two_phase_pending\",\"ledger\":1,\"transfer\":{\"id\":\"340282366920938463463374607431768211400\",\"amount\":1500,")
+        assert lines[11].contains("\"user_data_128\":\"12345678901234567890\"") && lines[11].contains("\"debit_account\":{\"id\":2,\"debits_pending\":1500,\"debits_posted\":0,")
+        for line in ["balances /b 1", "balances /b 9", "changes /b --follow", "search /b --from yesterday"] {
+            assert try { cmd(line)?; false } catch { Failure { .. } => true, e => fail e }
+        }
+    }
+}

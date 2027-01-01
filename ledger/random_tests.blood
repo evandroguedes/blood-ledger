@@ -9,11 +9,12 @@ priv const MANY: u64 = 3000
 /// No checkpoint ever, and room for everything in memory: the storage does as little as possible.
 priv const LAZY: Tuning = Tuning { cache_pages: 4096, interval: 1_000_000 }
 
-/// Even accounts may not overdraw, so some transfers fail for lack of money.
+/// Even accounts may not overdraw, so some transfers fail for lack of money. Two keep their balances.
 priv fn random_accounts() -> Vec<Account> {
     let accounts: Vec<Account> = []
     for i in 1..=ACCOUNTS {
-        accounts.push(Account { id: u128(i), ledger: 1, code: 1, flags: AccountFlags { debits_must_not_exceed_credits: i % 2 == 0 } })
+        let flags = AccountFlags { debits_must_not_exceed_credits: i % 2 == 0, history: i % 3 == 0 }
+        accounts.push(Account { id: u128(i), ledger: 1, code: 1, flags, user_data_128: u128(i % 2), user_data_64: i % 3, user_data_32: (i % 4).to_u32() })
     }
     accounts
 }
@@ -24,6 +25,7 @@ priv fn random_transfer(mut random: std.Tape, next_id: u64) -> Transfer {
     let fresh = random.pick(10) != 0
     let id = u128(if fresh { next_id } else { random.pick(next_id) + 1 })
     let linked = random.pick(4) == 0
+    let (user_data_128, user_data_64, user_data_32) = (u128(random.pick(3) * 7), random.pick(3), random.pick(4).to_u32())
     let kind = random.pick(10)
     if kind < 3 {
         let post = random.pick(2) == 0
@@ -32,6 +34,9 @@ priv fn random_transfer(mut random: std.Tape, next_id: u64) -> Transfer {
             id
             pending_id: u128(random.pick(next_id) + 1)
             amount: if post { amount } else { uint.U128.ZERO }
+            user_data_128
+            user_data_64
+            user_data_32
             flags: TransferFlags { linked, post_pending: post, void_pending: !post }
         }
     }
@@ -41,6 +46,9 @@ priv fn random_transfer(mut random: std.Tape, next_id: u64) -> Transfer {
         debit_account_id: u128(random.pick(ACCOUNTS) + 1)
         credit_account_id: u128(random.pick(ACCOUNTS) + 1)
         amount: u128(random.pick(50))
+        user_data_128
+        user_data_64
+        user_data_32
         timeout: if pending && random.pick(2) == 0 { (random.pick(20) + 1).to_u32() } else { 0 }
         ledger: 1
         code: 1
@@ -62,6 +70,14 @@ priv fn random_batch(mut random: std.Tape, mut next_id: u64, big: bool) -> Vec<T
         next_id += 1
     }
     batch
+}
+
+/// The same transfers as if they had happened elsewhere, just after `last`. Some may come too early.
+priv fn as_imported(batch: [Transfer], last: u64) -> Vec<Transfer> {
+    Vec.from_fn(batch.len()) { i =>
+        let t = batch[i]
+        Transfer { flags: TransferFlags { imported: i != 7, ..t.flags }, timeout: if i == 5 { t.timeout } else { 0 }, timestamp: if i % 4 == 3 { std.num.max(last, 1001) - 1000 } else { last + 100 + i * 10 }, ..t }
+    }
 }
 
 /// Adds the accounts that make a ledger big.
@@ -93,6 +109,7 @@ test "a batch leaves what its created transfers alone would leave" (seed: u64, m
             let batch = random_batch(mut random, mut next_id, false)
             db.expire_pending()?
             plain.expire_pending()?
+            if random.pick(4) == 0 { batch = as_imported(batch, db.state.last_timestamp) }
             let results = db.create_transfers(batch)?
             assert results.len() == batch.len()
             for i in 0..batch.len() {
@@ -107,6 +124,7 @@ test "a batch leaves what its created transfers alone would leave" (seed: u64, m
                 let .Some(b) = plain.account(u128(i))? else { assert false; return }
                 assert Account { timestamp: 0, ..a } == Account { timestamp: 0, ..b }
                 assert ids(db.account_transfers(u128(i), 1000)?) == ids(plain.account_transfers(u128(i), 1000)?)
+                assert db.account_balances(u128(i))?.map { b => AccountBalance { timestamp: 0, ..b } } == plain.account_balances(u128(i))?.map { b => AccountBalance { timestamp: 0, ..b } }
                 if a.flags.debits_must_not_exceed_credits { assert !a.debits_posted.wrapping_add(a.debits_pending).gt(a.credits_posted) }
             }
         }
@@ -121,16 +139,26 @@ priv struct Summary {
     transfers: Vec<Option<Transfer>>
     statuses: Vec<Option<PendingStatus>>
     history: Vec<Vec<u64>>
+    balances: Vec<Vec<AccountBalance>>
+    tagged: Vec<Vec<u64>>
+    changes: Vec<Change>
     last_timestamp: u64
 }
 
 priv fn summary(mut db: Db, transfers: u64) -> Summary needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let s = Summary { accounts: db.accounts(MANY)?, transfers: [], statuses: [], history: [], last_timestamp: db.state.last_timestamp }
+    let s = Summary { accounts: db.accounts(MANY)?, transfers: [], statuses: [], history: [], balances: [], tagged: [], changes: db.changes(0, 10_000)?, last_timestamp: db.state.last_timestamp }
     for id in 1..=transfers {
         s.transfers.push(db.transfer(u128(id))?)
         s.statuses.push(db.pending_status(u128(id))?)
     }
-    for id in 1..=ACCOUNTS { s.history.push(ids(db.account_transfers(u128(id), 1000)?)) }
+    for id in 1..=ACCOUNTS {
+        s.history.push(ids(db.account_transfers(u128(id), 1000)?))
+        s.balances.push(db.account_balances(u128(id))?)
+    }
+    for n in 1..4u32 {
+        s.tagged.push(ids(db.query_transfers(QueryFilter { user_data_32: n })?))
+        s.tagged.push(db.query_accounts(QueryFilter { user_data_32: n, user_data_64: 1 })?.map { a => a.id.low_u64() })
+    }
     s
 }
 
@@ -154,6 +182,7 @@ test "checkpoints, merges, small memory and reopening change nothing" (seed: u64
         for _ in 0..60u64 {
             std.sys.Clock.Test.advance(std.time.nanos((random.pick(3) + 1) * NS_PER_SECOND))
             let batch = random_batch(mut random, mut next_id, big)
+            if random.pick(4) == 0 { batch = as_imported(batch, db.state.last_timestamp) }
             assert db.create_transfers(batch)? == lazy.create_transfers(batch)?
             if random.pick(5) == 0 {
                 db.expire_pending()?
@@ -167,7 +196,74 @@ test "checkpoints, merges, small memory and reopening change nothing" (seed: u64
         }
         assert summary(mut db, next_id)? == summary(mut lazy, next_id)?
         assert is_sound(mut db)?
+        for _ in 0..20u64 { check_queries(mut db, mut random)? }
     }
+}
+
+/// Compares the answers to random questions with what reading everything says.
+priv fn check_queries(mut db: Db, mut random: std.Tape) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let all = db.query_transfers(QueryFilter {})?
+    assert all.len() == db.transfer_count()
+    let accounts = db.query_accounts(QueryFilter {})?
+    assert accounts == db.accounts(MAX_BATCH)?
+    if all.len() == 0 { return }
+    let changes = db.changes(0, 10_000)?
+    for i in 1..changes.len() { assert changes[i - 1].timestamp < changes[i].timestamp }
+    let made = changes.filter { c => c.kind != .TwoPhaseExpired }
+    assert made.map { c => c.transfer } == all
+    let expired = changes.filter { c => c.kind == .TwoPhaseExpired }.map { c => c.transfer.id.low_u64() }
+    let gone: Vec<u64> = []
+    for t in all { if db.pending_status(t.id)? == .Some(PendingStatus.Expired) { gone.push(t.id.low_u64()) } }
+    expired.sort()
+    gone.sort()
+    assert expired == gone
+    // In pieces, they are the same.
+    let (seen, last): (Vec<Change>, u64) = ([], 0)
+    let step = random.pick(30) + 1
+    loop () {
+        let next = db.changes(last, step)?
+        if next.len() == 0 { break }
+        last = next[next.len() - 1].timestamp
+        for c in next { seen.push(c) }
+        continue()
+    }
+    assert seen == changes
+
+    let f = QueryFilter {
+        user_data_128: if random.pick(2) == 0 { u128(random.pick(3) * 7) } else { uint.U128.ZERO }
+        user_data_64: if random.pick(2) == 0 { random.pick(4) } else { 0 }
+        user_data_32: if random.pick(2) == 0 { random.pick(5).to_u32() } else { 0 }
+        ledger: random.pick(3).to_u32()
+        code: random.pick(3).to_u16()
+        timestamp_min: if random.pick(2) == 0 { all[random.pick(all.len())].timestamp + random.pick(2) } else { 0 }
+        timestamp_max: if random.pick(2) == 0 { all[random.pick(all.len())].timestamp - random.pick(2) } else { 0 }
+        limit: if random.pick(2) == 0 { random.pick(12) } else { MAX_BATCH }
+        reversed: random.pick(2) == 0
+    }
+    let fit = all.filter { t => fits(f, t.user_data_128, t.user_data_64, t.user_data_32, t.ledger, t.code, t.timestamp) }
+    if f.reversed { fit.reverse() }
+    fit.truncate(std.num.min(fit.len(), f.limit))
+    assert db.query_transfers(f)? == fit
+    let fit = accounts.filter { a => fits(f, a.user_data_128, a.user_data_64, a.user_data_32, a.ledger, a.code, a.timestamp) }
+    if f.reversed { fit.reverse() }
+    fit.truncate(std.num.min(fit.len(), f.limit))
+    assert db.query_accounts(f)? == fit
+
+    // Balances, by what the changes say.
+    let id = u128(random.pick(ACCOUNTS) + 1)
+    let kept: Vec<AccountBalance> = []
+    for c in changes {
+        for p in [c.debit_account, c.credit_account] { if p.id == id && p.balance is .Some(b) && fits(QueryFilter { timestamp_min: f.timestamp_min, timestamp_max: f.timestamp_max }, id, 0, 0, 0, 0, b.timestamp) { kept.push(b) } }
+    }
+    if f.reversed { kept.reverse() }
+    kept.truncate(std.num.min(kept.len(), f.limit))
+    assert db.account_balances(id, .{ limit: f.limit, timestamp_min: f.timestamp_min, timestamp_max: f.timestamp_max, reversed: f.reversed })? == kept
+}
+
+priv fn fits(f: QueryFilter, data_128: uint.U128, data_64: u64, data_32: u32, ledger: u32, code: u16, timestamp: u64) -> bool {
+    (f.user_data_128.is_zero() || f.user_data_128 == data_128) && (f.user_data_64 == 0 || f.user_data_64 == data_64) && (f.user_data_32 == 0 || f.user_data_32 == data_32)
+        && (f.ledger == 0 || f.ledger == ledger) && (f.code == 0 || f.code == code)
+        && timestamp >= f.timestamp_min && (f.timestamp_max == 0 || timestamp <= f.timestamp_max)
 }
 
 /// Closes the ledger properly, or drops it as a crash of the program would, and opens it again.

@@ -38,6 +38,28 @@ Size, measured the same way for both:
 Memory is the server's peak resident memory. TigerBeetle allocates all of its memory when it starts. tiger-blood's
 grows until its cache is full, and it also uses the operating system's file cache, which is not in this number.
 
+## With tags and past balances
+
+The table above is for transfers without `user_data`, between accounts without a history. tiger-blood could do neither
+before 2027-01-01, and it does less work when they are not used. TigerBeetle does most of the work either way. So this
+is the fairer comparison: one client, 5 million transfers in batches of 8189, with what the left column says. Medians of
+three runs on 2027-01-01, and of seven for the first number, on a machine of the same kind.
+
+| Workload | tiger-blood, transfers/s | TigerBeetle, transfers/s | Ratio | Disk, tiger-blood | Disk, TigerBeetle |
+|---|---:|---:|---:|---:|---:|
+| Neither | **741,000** | 465,000 | 1.6 | 1.0 GB | 5.9 GB |
+| All three `user_data` fields in every transfer | **573,000** | 358,000 | 1.6 | 1.4 GB | 7.7 GB |
+| Every account keeps its past balances | **582,000** | 446,000 | 1.3 | 2.0 GB | 6.8 GB |
+| Both | **377,000** | 359,000 | 1.05 | 2.3 GB | 8.6 GB |
+
+With both, the two are about as fast: three runs of tiger-blood took between 359,000 and 398,000 a second, and three of
+TigerBeetle between 332,000 and 364,000.
+
+**What came with them costs next to nothing when it is not used.** The version before and this one took turns, four runs
+each. The medians are 765,000 before and 737,000 now with one client, 804,000 and 811,000 with four, and 430,000 and
+410,000 in a cluster of three. So it may be up to 5% slower, or not at all: the runs of one version differ by more than
+that. Counted in processor instructions, the same work takes 2% more.
+
 ## What was equal
 
 - **The machine:** a cloud virtual machine with 4 cores (Xeon, 2.3 GHz), 16 GB of memory and ext4. Only one ledger ran
@@ -54,17 +76,17 @@ grows until its cache is full, and it also uses the operating system's file cach
 ## What is not equal
 
 - **TigerBeetle indexes more.** It keeps indexes over a transfer's accounts, amount, code, ledger and more, and a
-  record of each balance change, so that it can answer queries that tiger-blood can't. This can't be turned off. It
-  costs time and explains much of the disk use.
-- **TigerBeetle protects against more.** For example, a server of a cluster repairs damaged data from the others.
-  tiger-blood notices damage and stops.
+  record of each balance change for every account. This can't be turned off. It costs time and explains much of the disk
+  use. tiger-blood indexes `user_data` and keeps past balances, but only where they are
+  [used](#with-tags-and-past-balances).
 - **TigerBeetle is ready for real money.** It has years of testing behind it. tiger-blood is new, and its language is
   pre-alpha.
 - **The cluster ran on one machine.** Three servers and the client shared 4 cores and one disk. TigerBeetle uses more
   processor time, so this hurts it more. On three machines with a network between them, the result may differ.
 - **This is a small virtual machine,** not the fast local disks and larger memory that TigerBeetle recommends. We have
   not measured on such a machine.
-- **Transfers were simple:** accounts chosen evenly, no limits, no holds, and no queries at the same time.
+- **Transfers were simple:** accounts chosen evenly, no limits, no holds, and no queries at the same time. tiger-blood
+  puts off some work for the newest tags until somebody queries them, and here nobody does.
 - **We made this,** and we made one of the two. Please run it yourself.
 
 As a check on the load generator, TigerBeetle's own `tigerbeetle benchmark` was run on this machine with one client,
@@ -114,6 +136,39 @@ tb	1	1 1000000 40000000 8189 1 growing	115792	345.448	68.875	110.850	405.033	310
 blood	1	1 1000000 40000000 8189 1 growing	258915	154.491	25.710	145.379	211.460	1170	137.22	7664
 ```
 
+On 2027-01-01, with and without tags and past balances:
+
+```text
+blood	1	1 10000 5000000 8189 1 growing plain	730503	6.845	10.378	25.173	36.584	843	5.68	995
+blood	1	1 10000 5000000 8189 1 growing plain	754319	6.628	9.798	25.654	44.952	843	5.4	996
+blood	1	1 10000 5000000 8189 1 growing plain	905877	5.520	8.192	21.030	33.169	843	4.48	994
+blood	1	1 10000 5000000 8189 1 growing plain	601809	8.308	12.138	32.831	57.473	843	6.45	993
+blood	1	1 10000 5000000 8189 1 growing plain	731861	6.832	10.023	23.749	34.954	843	5.64	993
+blood	1	1 10000 5000000 8189 1 growing plain	766500	6.523	9.486	24.244	33.523	843	5.43	993
+blood	1	1 10000 5000000 8189 1 growing plain	741336	6.745	10.068	24.540	38.941	843	5.45	993
+tb	1	1 10000 5000000 8189 1 growing plain	495273	10.095	13.424	33.419	45.971	3100	11.79	6019
+tb	1	1 10000 5000000 8189 1 growing plain	404353	12.365	17.690	39.224	51.280	3100	13.85	6019
+tb	1	1 10000 5000000 8189 1 growing plain	464677	10.760	15.407	32.425	42.213	3100	12.5	6019
+blood	1	1 10000 5000000 8189 1 growing tags	572524	8.733	12.032	36.007	53.068	878	7.7	1400
+blood	1	1 10000 5000000 8189 1 growing tags	524124	9.540	13.056	41.191	71.330	878	8.33	1401
+blood	1	1 10000 5000000 8189 1 growing tags	578914	8.637	12.475	35.127	47.366	878	7.54	1401
+tb	1	1 10000 5000000 8189 1 growing tags	393269	12.714	16.247	43.372	47.050	3100	14.53	7912
+tb	1	1 10000 5000000 8189 1 growing tags	350544	14.264	18.082	56.020	83.508	3100	15.79	7910
+tb	1	1 10000 5000000 8189 1 growing tags	358343	13.953	17.199	50.194	61.299	3100	15.95	7912
+blood	1	1 10000 5000000 8189 1 growing history	582483	8.584	12.350	35.794	167.500	1116	7.35	2060
+blood	1	1 10000 5000000 8189 1 growing history	555972	8.993	12.329	37.171	170.184	1116	7.5	2046
+blood	1	1 10000 5000000 8189 1 growing history	602820	8.294	11.523	33.492	107.968	1116	7.25	2044
+tb	1	1 10000 5000000 8189 1 growing history	457772	10.922	14.866	33.919	37.822	3100	12.78	6916
+tb	1	1 10000 5000000 8189 1 growing history	387075	12.917	16.372	42.547	51.427	3100	15.01	6916
+tb	1	1 10000 5000000 8189 1 growing history	446190	11.206	14.638	36.747	40.279	3100	12.84	6916
+blood	1	1 10000 5000000 8189 1 growing both	376950	13.264	17.655	50.236	80.845	1171	12	2399
+blood	1	1 10000 5000000 8189 1 growing both	358947	13.930	19.845	53.341	82.996	1171	12.51	2400
+blood	1	1 10000 5000000 8189 1 growing both	398137	12.558	16.737	48.740	88.252	1171	11.23	2408
+tb	1	1 10000 5000000 8189 1 growing both	359399	13.912	16.560	48.637	54.207	3100	15.74	8811
+tb	1	1 10000 5000000 8189 1 growing both	364138	13.731	16.310	49.915	59.719	3100	15.7	8811
+tb	1	1 10000 5000000 8189 1 growing both	331885	15.065	17.993	54.233	95.301	3100	16.67	8810
+```
+
 ## Run it yourself
 
 You need Linux on x86-64, Clang, `libdeflate-dev`, and from TigerBeetle 0.18.2: the program from its
@@ -127,6 +182,7 @@ clang -O2 -march=native -I DIRECTORY_OF_THE_HEADER bench/load.c -o load \
 
 # Repeats, servers, clients, accounts, transfers, batch, requests under way, ids:
 BLOOD=./tiger-blood TB=./tigerbeetle LOAD=./load bench/run.sh new-directory 3 1 1 10000 5000000 8189 1 growing
+# Add tags, history or both for the second table.
 ```
 
 The first line of the table takes about a minute and 7 GB of disk, and the last about 15 minutes and 40 GB.

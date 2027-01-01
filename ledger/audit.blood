@@ -11,7 +11,7 @@ pub struct Audit {
 }
 
 priv const MAX_PROBLEMS: u64 = 10
-/// How many accounts one pass over the transfers checks. Each needs 72 bytes of memory.
+/// How many accounts one pass over the transfers checks. Each needs 88 bytes of memory.
 priv const AUDIT_ACCOUNTS: u64 = 500_000
 
 /// What the transfers seen so far say about one account.
@@ -22,6 +22,9 @@ priv struct Tally {
     credits_pending: uint.U128 = uint.U128.ZERO
     credits_posted: uint.U128 = uint.U128.ZERO
     newest: u64 = NO_ROW
+    /// How many transfers it has, and how many of them noted its balances.
+    transfers: u64 = 0
+    kept: u64 = 0
 }
 
 /// Reads every account and transfer and checks that
@@ -29,17 +32,22 @@ priv struct Tally {
 /// - every page is undamaged,
 /// - every account's balances are exactly the sum of its transfers,
 /// - every account's list of transfers is complete,
-/// - every account and transfer can be found by its id.
+/// - every account and transfer can be found by its id,
+/// - every account with `history` has its balances after each transfer,
+/// - every `user_data` and every balance has its tag, and there are no other tags.
 ///
 /// Takes one pass over all transfers for every 500,000 accounts.
 pub fn Db.audit(mut db: Db) -> Audit needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if db.broken { fail Error.Broken }
     let found = Audit { accounts: db.state.accounts, transfers: db.state.transfers, problems: [] }
+    // The sums of the tags that there should be, and of those that there are. Their order differs.
+    let wanted = tags_of_accounts(db.state)?.wrapping_add(tags_of_expired(mut db.state)?)
     let first: u64 = 0
     while first == 0 || first < db.state.accounts {
-        audit_accounts(mut db.state, first, std.num.min(first + AUDIT_ACCOUNTS, db.state.accounts), mut found)?
+        audit_accounts(mut db.state, first, std.num.min(first + AUDIT_ACCOUNTS, db.state.accounts), mut wanted, mut found)?
         first += AUDIT_ACCOUNTS
     }
+    if sum_tags(mut db.state)? != wanted { note(mut found, "the tags are not those of the accounts and transfers") }
     found
 }
 
@@ -48,7 +56,7 @@ priv fn note(mut found: Audit, problem: str) {
 }
 
 /// Checks accounts `first..end` against all transfers. The first pass checks the ids too.
-priv fn audit_accounts(mut s: State, first: u64, end: u64, mut found: Audit) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn audit_accounts(mut s: State, first: u64, end: u64, mut wanted: u64, mut found: Audit) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let tallies = Vec.filled(end - first, Tally {})
     let buffer = std.bytes.Bytes.new()
     let keys: Vec<Key> = []
@@ -60,13 +68,31 @@ priv fn audit_accounts(mut s: State, first: u64, end: u64, mut found: Audit) nee
         keys.clear()
         for i in 0..stop - row {
             let t = transfer_row_at(buffer.view_of(), i / TRANSFERS_PER_PAGE * PAGE + i % TRANSFERS_PER_PAGE * TRANSFER_SIZE)
-            if first == 0 { keys.push(key_of(t.transfer.id)) }
+            if first == 0 {
+                keys.push(key_of(t.transfer.id))
+                wanted = wanted.wrapping_add(sum_of_fields(TRANSFER_MARK, row + i, t.transfer.user_data_128, t.transfer.user_data_64, t.transfer.user_data_32))
+            }
             if t.debit_row >= s.accounts || t.credit_row >= s.accounts {
                 note(mut found, "transfer ${t.transfer.id} has an account that does not exist")
                 continue
             }
             if t.debit_row >= first && t.debit_row < end { tally_debit(mut tallies[t.debit_row - first], t, row + i, mut found) }
             if t.credit_row >= first && t.credit_row < end { tally_credit(mut tallies[t.credit_row - first], t, row + i, mut found) }
+            if t.balances == 0 { continue }
+            let at = t.balances - 1
+            for owner in [t.debit_row, t.credit_row] {
+                if at >= s.balances { break }
+                let kept = read_balance(mut s, at)?
+                if kept.owner != owner || kept.balance.timestamp != t.transfer.timestamp { continue }
+                if first == 0 { wanted = wanted.wrapping_add(sum_of_tag(history_mark(owner), at)) }
+                at += 1
+                if owner < first || owner >= end { continue }
+                let sum = tallies[owner - first]
+                if kept.balance.debits_posted != sum.debits_posted || kept.balance.credits_posted != sum.credits_posted {
+                    note(mut found, "the balances noted after transfer ${t.transfer.id} are not the sum of the transfers until then")
+                }
+                tallies[owner - first].kept += 1
+            }
         }
         if first == 0 {
             let rows = find_transfers(mut s, keys)?
@@ -84,6 +110,7 @@ priv fn audit_accounts(mut s: State, first: u64, end: u64, mut found: Audit) nee
         let same = a.account.debits_pending == sum.debits_pending && a.account.debits_posted == sum.debits_posted && a.account.credits_pending == sum.credits_pending && a.account.credits_posted == sum.credits_posted
         if !same { note(mut found, "the balances of account ${a.account.id} are not the sum of its transfers") }
         if a.newest != sum.newest { note(mut found, "the list of transfers of account ${a.account.id} is incomplete") }
+        if sum.kept != (if a.account.flags.history { sum.transfers } else { 0 }) { note(mut found, "the past balances of account ${a.account.id} are incomplete") }
         keys.push(key_of(a.account.id))
         if keys.len() == 1000 || i + 1 == tallies.len() {
             let rows: Vec<u64> = []
@@ -99,6 +126,7 @@ priv fn audit_accounts(mut s: State, first: u64, end: u64, mut found: Audit) nee
 priv fn tally_debit(mut sum: Tally, t: TransferRow, row: u64, mut found: Audit) {
     if t.debit_older != sum.newest { note(mut found, "transfer ${t.transfer.id} is not in the list of its debit account") }
     sum.newest = row
+    sum.transfers += 1
     if t.status == .Pending { sum.debits_pending = sum.debits_pending.wrapping_add(t.transfer.amount) }
     if !t.transfer.flags.pending && !t.transfer.flags.void_pending { sum.debits_posted = sum.debits_posted.wrapping_add(t.transfer.amount) }
 }
@@ -106,6 +134,70 @@ priv fn tally_debit(mut sum: Tally, t: TransferRow, row: u64, mut found: Audit) 
 priv fn tally_credit(mut sum: Tally, t: TransferRow, row: u64, mut found: Audit) {
     if t.credit_older != sum.newest { note(mut found, "transfer ${t.transfer.id} is not in the list of its credit account") }
     sum.newest = row
+    sum.transfers += 1
     if t.status == .Pending { sum.credits_pending = sum.credits_pending.wrapping_add(t.transfer.amount) }
     if !t.transfer.flags.pending && !t.transfer.flags.void_pending { sum.credits_posted = sum.credits_posted.wrapping_add(t.transfer.amount) }
+}
+
+@inline
+priv fn sum_of_tag(mark: u64, row: u64) -> u64 { std.hash.mix64(mark ^ std.hash.mix64(row)) }
+
+priv fn sum_of_fields(kind: u64, row: u64, data_128: uint.U128, data_64: u64, data_32: u32) -> u64 {
+    let sum: u64 = 0
+    if !data_128.is_zero() { sum = sum.wrapping_add(sum_of_tag(mark_128(kind, data_128), row)) }
+    if data_64 != 0 { sum = sum.wrapping_add(sum_of_tag(mark_64(kind, data_64), row)) }
+    if data_32 != 0 { sum = sum.wrapping_add(sum_of_tag(mark_32(kind, data_32), row)) }
+    sum
+}
+
+/// The sum of the tags that the accounts should have.
+priv fn tags_of_accounts(s: State) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let sum: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    let row: u64 = 0
+    while row < s.accounts {
+        let stop = std.num.min(row + 64 * ACCOUNTS_PER_PAGE, s.accounts)
+        buffer.clear()
+        read_current(s.pager, ACCOUNTS_FILE, row / ACCOUNTS_PER_PAGE, (stop - row + ACCOUNTS_PER_PAGE - 1) / ACCOUNTS_PER_PAGE, mut buffer)?
+        for i in 0..stop - row {
+            let a = load_account(buffer.view_of(), place_of(ACCOUNTS_FILE, i))
+            sum = sum.wrapping_add(sum_of_fields(ACCOUNT_MARK, row + i, a.user_data_128, a.user_data_64, a.user_data_32))
+        }
+        row = stop
+    }
+    sum
+}
+
+/// The sum of the tags for the balances after transfers expired.
+priv fn tags_of_expired(mut s: State) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let sum: u64 = 0
+    let from: u64 = 0
+    loop () {
+        let entries = expired_after(mut s.pager, s.expired, from, 1000)?
+        for entry in entries {
+            if entry.value == 0 { continue }
+            // One account keeps its balances, or both do.
+            for row in entry.value - 1..std.num.min(entry.value + 1, s.balances) {
+                let kept = read_balance(mut s, row)?
+                if kept.balance.timestamp == entry.key.hi { sum = sum.wrapping_add(sum_of_tag(history_mark(kept.owner), row)) }
+            }
+        }
+        if entries.len() == 0 { return sum }
+        from = entries[entries.len() - 1].key.hi
+        continue()
+    }
+}
+
+/// The sum of the tags that there are.
+priv fn sum_tags(mut s: State) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let sum: u64 = 0
+    for list in [s.tags.frozen.entries.view_of(), s.tags.recent.entries.view_of()] { for tag in list { sum = sum.wrapping_add(sum_of_tag(tag.mark, tag.row)) } }
+    for run in s.tags.runs.list {
+        let source = source_of_run(mut s.pager, run, Key { hi: 0, lo: 0 })?
+        while source_peek(mut s.pager, mut source)? is .Some(entry) {
+            sum = sum.wrapping_add(sum_of_tag(entry.key.hi, entry.key.lo))
+            source.at += 1
+        }
+    }
+    sum
 }

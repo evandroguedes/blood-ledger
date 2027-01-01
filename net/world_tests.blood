@@ -333,6 +333,7 @@ priv fn World.transfer(w: World, id: u64) -> ledger.Transfer {
     let d = Dice { state: std.hash.mix64(w.salt ^ id) | 1 }
     let kind = roll(mut d, 12)
     let linked = roll(mut d, 6) == 0
+    let user_data_32 = roll(mut d, 4).to_u32()
     // Now and then somebody uses an id again.
     if kind == 0 && id > 9 { return w.transfer(id - 1 - roll(mut d, 8)) }
     if kind < 4 && id > 1 {
@@ -341,6 +342,7 @@ priv fn World.transfer(w: World, id: u64) -> ledger.Transfer {
             id: ledger.u128(id)
             pending_id: ledger.u128(id - 1 - roll(mut d, std.num.min<u64>(id - 1, 12)))
             amount: if !post { uint.U128.ZERO } else if roll(mut d, 2) == 0 { ledger.POST_ALL } else { ledger.u128(roll(mut d, 30)) }
+            user_data_32
             flags: ledger.TransferFlags { linked, post_pending: post, void_pending: !post }
         }
     }
@@ -353,6 +355,7 @@ priv fn World.transfer(w: World, id: u64) -> ledger.Transfer {
         credit_account_id: ledger.u128((debit + 1 + roll(mut d, WORLD_ACCOUNTS - 1)) % WORLD_ACCOUNTS + 1)
         amount: ledger.u128(roll(mut d, 50))
         timeout
+        user_data_32
         ledger: 1
         code: 1
         flags: ledger.TransferFlags { linked, pending, balancing_debit: roll(mut d, 8) == 0, closing_debit: timeout > 0 && roll(mut d, 12) == 0 }
@@ -363,7 +366,7 @@ priv fn World.transfers(w: World, batch: Batch) -> Vec<ledger.Transfer> { Vec.fr
 
 /// Every second one may not owe anything.
 priv fn world_accounts() -> Vec<ledger.Account> {
-    Vec.from_fn(WORLD_ACCOUNTS) { i => ledger.Account { id: ledger.u128(i + 1), ledger: 1, code: 1, flags: ledger.AccountFlags { debits_must_not_exceed_credits: i % 2 == 1 } } }
+    Vec.from_fn(WORLD_ACCOUNTS) { i => ledger.Account { id: ledger.u128(i + 1), ledger: 1, code: 1, flags: ledger.AccountFlags { debits_must_not_exceed_credits: i % 2 == 1, history: keeps_balances(i + 1) } } }
 }
 
 /// Keeps what is new in the server's log, and enters what was committed into the book.
@@ -390,7 +393,7 @@ priv fn World.read_log(mut w: World, mut r: Replica) needs { std.sys.Fs, std.tes
     for i in 0..way.len() {
         let .Some(frame) = w.frames.remove(way[way.len() - 1 - i]) else { return assert false }
         let verdicts = book_enter(mut w.book, frame.view_of())
-        if std.bytes.load_u64_le(frame.view_of(), 32) == 3 { w.tally.expired += std.bytes.load_u64_le(frame.view_of(), 40) }
+        if std.bytes.load_u64_le(frame.view_of(), 32) == 6 { w.tally.expired += std.bytes.load_u64_le(frame.view_of(), 40) }
         w.tally.made += verdicts.count({ v => v == .Made })
         w.tally.refused += verdicts.count({ v => v == .Burnt || v == .Refused })
         w.verdicts.push(verdicts)
@@ -775,7 +778,7 @@ priv fn World.damage(mut w: World, a: u64) needs { std.sys.Fs, Machines } fails 
     for entry in std.sys.Fs.list(w.path(a))? {
         let name = entry.name.clone()
         // The server reads its root and its logs only when it starts.
-        let hit = if name.starts_with("run-") || name == "accounts" || name == "transfers" { roll(mut w.dice, 3) == 0 } else { !up && (name.starts_with("log-") || name == "checkpoint") && roll(mut w.dice, 4) == 0 }
+        let hit = if name.starts_with("run-") || name == "accounts" || name == "transfers" || name == "balances" { roll(mut w.dice, 3) == 0 } else { !up && (name.starts_with("log-") || name == "checkpoint") && roll(mut w.dice, 4) == 0 }
         if !hit { continue }
         let file = std.sys.Fs.open("${w.path(a)}/$name", .ReadWrite)?
         defer std.sys.Fs.close_quiet(move file)
@@ -877,6 +880,7 @@ priv fn World.check(mut w: World) needs { std.sys.Fs, Machines, std.test.Asserts
                 if k + 30 > ids.len() || k % 16 == id { assert r.db.pending_status(ids[k])? == .Some(w.book.transfers[k].status) }
             }
             assert book_agrees(w.book, r.db.accounts(100)?)
+            assert book_remembers(w.book, mut r.db, id + ids.len())?
             assert r.db.audit()?.problems.len() == 0
         }
         w.put(id, move r)

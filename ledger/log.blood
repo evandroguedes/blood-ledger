@@ -13,15 +13,19 @@ priv const SECTOR: u64 = 512
 priv const MAX_FRAME: u64 = RECORD + MAX_BATCH * RECORD
 priv const LOG_MAGIC: u64 = 0x0000_474f_4c4c_4442 // "BDLLOG"
 priv const FRAME_MAGIC: u64 = 0x454d_4152_4644_4c42 // "BLDFRAME"
-/// The version of all file formats together.
-priv const VERSION: u64 = 2
+/// The version of all file formats together, and the oldest that this program still reads.
+priv const VERSION: u64 = 3
+priv const OLDEST_VERSION: u64 = 2
 
 @derive(Copy, Eq)
 priv enum FrameKind {
     Accounts
     Transfers
-    /// The rows of pending transfers that expired, 8 bytes each.
+    /// The rows of pending transfers that expired, 8 bytes each. Each has a timestamp of its own, as
+    /// transfers do.
     Expire
+    /// The same before version 3, when all of a frame had one timestamp.
+    ExpireTogether
     /// Nothing happens. A replica that starts to lead begins with one.
     Nothing
     /// Which servers the cluster has from here on. The ledger only keeps it in its log: what it
@@ -49,16 +53,15 @@ priv struct FrameHeader {
 @inline
 priv fn body_len(kind: FrameKind, count: u64) -> u64 {
     match kind {
-        .Expire => count * 8
+        .Expire | .ExpireTogether => count * 8
         .Nothing => 0
         _ => count * RECORD
     }
 }
 
-/// How far the clock must move for a frame: every event of a batch has a timestamp of its own,
-/// but expiring is one event.
+/// How far the clock must move for a frame: every event has a timestamp of its own.
 @inline
-priv fn steps_of(kind: FrameKind, count: u64) -> u64 { if kind == .Accounts || kind == .Transfers { count } else { 1 } }
+priv fn steps_of(kind: FrameKind, count: u64) -> u64 { if kind == .Accounts || kind == .Transfers || kind == .Expire { count } else { 1 } }
 
 /// `seed` is the checksum of the frame before `sequence`, and `term` is that frame's term.
 priv fn encode_log_header(number: u64, sequence: u64, seed: u64, term: u64) -> std.bytes.Bytes {
@@ -75,6 +78,8 @@ priv fn encode_log_header(number: u64, sequence: u64, seed: u64, term: u64) -> s
     out
 }
 
+priv fn is_known(version: u64) -> bool { version >= OLDEST_VERSION && version <= VERSION }
+
 @derive(Copy)
 priv struct LogHeader {
     number: u64
@@ -90,7 +95,7 @@ priv struct LogHeader {
 priv fn decode_log_header(file: [u8]) -> Option<LogHeader> {
     if file.len() < RECORD { return .None }
     let checksum = std.bytes.load_u64_le(file, RECORD - 8)
-    if std.bytes.load_u64_le(file, 0) != LOG_MAGIC || std.bytes.load_u64_le(file, 8) != VERSION { return .None }
+    if std.bytes.load_u64_le(file, 0) != LOG_MAGIC || !is_known(std.bytes.load_u64_le(file, 8)) { return .None }
     if checksum != std.hash.xxh64(file[0..RECORD - 8], 0) { return .None }
     .Some(LogHeader { number: std.bytes.load_u64_le(file, 16), sequence: std.bytes.load_u64_le(file, 24), seed: std.bytes.load_u64_le(file, 32), term: std.bytes.load_u64_le(file, 40), chained: std.bytes.load_u64_le(file, 48) == 1, checksum })
 }
@@ -103,7 +108,7 @@ priv fn seal_frame(mut out: std.bytes.Bytes, seed: u64, sequence: u64, timestamp
     out.put_u64_le(8, body)
     out.put_u64_le(16, sequence)
     out.put_u64_le(24, timestamp)
-    out.put_u64_le(32, match kind { .Accounts => 1, .Transfers => 2, .Expire => 3, .Nothing => 4, .Servers => 5 })
+    out.put_u64_le(32, match kind { .Accounts => 1, .Transfers => 2, .ExpireTogether => 3, .Nothing => 4, .Servers => 5, .Expire => 6 })
     out.put_u64_le(40, count)
     put_key(mut out, 48, done)
     out.put_u64_le(64, term)
@@ -127,9 +132,10 @@ priv fn parse_frame_header(header: [u8]) -> Option<FrameHeader> {
     let kind: FrameKind = match std.bytes.load_u64_le(header, 32) {
         1 => .Accounts
         2 => .Transfers
-        3 => .Expire
+        3 => .ExpireTogether
         4 => .Nothing
         5 => .Servers
+        6 => .Expire
         _ => return .None
     }
     let count = std.bytes.load_u64_le(header, 40)

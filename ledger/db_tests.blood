@@ -57,7 +57,7 @@ test "after a checkpoint the log starts over" {
         }
         let names = std.sys.Fs.list(PATH)?.map { entry => entry.name.clone() }
         names.sort()
-        assert names == ["accounts", "checkpoint", "lock", "log-2", "run-3", "run-4", "transfers"]
+        assert names == ["accounts", "balances", "checkpoint", "lock", "log-2", "run-3", "run-4", "transfers"]
         assert count_transfers()? == 4
     }
 }

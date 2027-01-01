@@ -21,7 +21,9 @@ priv fn take_over(mut taker: Db, mut giver: Db) needs { std.sys.Fs } fails { Err
 priv fn lead(mut leader: Db, mut random: std.Tape, mut next_id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError } {
     std.sys.Clock.Test.advance(std.time.nanos((random.pick(3) + 1) * NS_PER_SECOND))
     if leader.stage_expiry(1)? == .Staged { let _ = leader.commit_next()? }
-    leader.stage_transfers(random_batch(mut random, mut next_id, next_id % 3 == 0), 1)?
+    let batch = random_batch(mut random, mut next_id, next_id % 3 == 0)
+    if random.pick(4) == 0 { batch = as_imported(batch, leader.state.last_timestamp) }
+    leader.stage_transfers(batch, 1)?
     leader.sync_staged()?
     let _ = leader.commit_next()?
 }
@@ -76,7 +78,7 @@ test "a replica takes over the ledger of another that goes on meanwhile" (seed: 
             // Damaged beyond opening, or open and told to begin anew.
             if random.pick(2) == 0 { taker.start_over()? } else {
                 abandon(std.mem.replace(mut taker, open_tuned("/other", .Never, ROOMY)?))
-                for name in ["checkpoint", "accounts", "transfers"] { flip("/follower/$name", mut random)? }
+                for name in ["checkpoint", "accounts", "transfers", "balances"] { flip("/follower/$name", mut random)? }
                 start_over("/follower")?
                 abandon(std.mem.replace(mut taker, open_tuned("/follower", .EveryBatch, taking)?))
             }
@@ -145,7 +147,7 @@ test "a damaged page is found and mended with a copy that fits" (seed: u64, mut 
         // Nothing is in memory after opening it again, so every page is read from disk.
         b.checkpoint_now()?
         reopen_replica(mut b, "/follower", tuning, true)?
-        let file = if random.pick(3) == 0 { "accounts" } else { "transfers" }
+        let file = ["accounts", "transfers", "transfers", "balances"][random.pick(4)]
         flip("/follower/$file", mut random)?
 
         let mended: u64 = 0
