@@ -262,7 +262,7 @@ test "a batch that meets a damaged page changes nothing, and runs once it is men
 }
 
 /// Takes over what is in "/giver", next to the ledger that `receive` of replica_tests.blood made.
-priv fn take_all(variant: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+priv fn take_all(variant: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let giver = open_tuned("/data/giver", .EveryBatch, cramped(0))?
     defer abandon(move giver)
     let taker = open_tuned(PATH, .EveryBatch, cramped(variant))?

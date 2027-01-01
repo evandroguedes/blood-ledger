@@ -237,7 +237,7 @@ pub fn Db.next_piece(mut db: Db) -> Option<Piece> needs { std.sys.Fs } fails { E
     piece
 }
 
-priv fn find_piece(mut p: Pager, mut r: Receiving) -> Option<Piece> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn find_piece(mut p: Pager, mut r: Receiving) -> Option<Piece> needs { std.sys.Fs } fails { std.sys.IoError } {
     loop () {
         if r.file >= 2 && r.file - 2 >= r.runs.len() { return .None }
         let number = if r.file < 2 { r.file } else { r.runs[r.file - 2].file }

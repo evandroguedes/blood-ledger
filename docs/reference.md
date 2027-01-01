@@ -126,6 +126,7 @@ within a chain gets `LinkedEventChainOpen` for its last event, and that chain fa
 | `pending_status(id)` | Where a two-phase transfer stands |
 | `account_transfers(id, limit, before)` | An account's transfers, newest first. For the next page, pass the last `timestamp` you got as `before` |
 | `accounts(limit, skip)` | Accounts in the order they were created |
+| `servers()`, `add_server(address)`, `remove_server(id)` (server) | The servers of [a cluster](operations.md#changing-the-servers), and changing them. In Node.js `addServer` and `removeServer` |
 | `stats()` (server) | Totals since the server started. In [a cluster](operations.md#a-cluster), also which server answered, whether it leads, and how far it is |
 | `audit()` (directory only) | Reads everything and checks it, see [operations](operations.md#checking-a-ledger) |
 
