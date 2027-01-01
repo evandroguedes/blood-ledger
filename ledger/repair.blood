@@ -1,0 +1,196 @@
+/// Damage, and what the replicas of a cluster do about it.
+///
+/// Disks lose and change data without saying so. Every page has a checksum, so the ledger notices
+/// when it reads one. A ledger on its own can only report it. A replica can ask the others: they
+/// hold the same rows in the same places.
+///
+/// They may be at another point of the log, though, and then the page may hold something else
+/// there. So every copy of a page comes with the sequences between which it did not change, and
+/// it fits where those overlap with the sequences between which the damaged page did not.
+///
+///     in `accounts` or `transfers`    another replica has a copy that fits: `offer_page`, `mend_page`
+///     anywhere else                   take over the whole ledger of another: snapshot.blood
+///
+/// Pages that nobody asks for could be damaged for years, until the good copies are gone too. So
+/// `scrub` reads everything, a little at a time.
+namespace ledger
+
+/// A page somewhere on the disk.
+@derive(Copy, Eq)
+priv struct Place {
+    file: u64
+    page: u64
+}
+
+/// A page of `accounts` or `transfers`, and the first and last sequence at which it was as the
+/// disk of this replica should have it.
+@derive(Copy, Eq, Show)
+pub struct Damage {
+    pub page: u64
+    pub low: u64
+    pub high: u64
+}
+
+/// The most bytes that `Db.offer_page` adds.
+pub const PAGE_BYTES: u64 = 4096
+
+/// What is known about damage that was found at `offset` of `file`. `.None` when no single page
+/// of another replica can mend it.
+pub fn Db.damage_at(db: Db, file: str, offset: u64) -> Option<Damage> {
+    let number = match file {
+        "accounts" => ACCOUNTS_FILE
+        "transfers" => TRANSFERS_FILE
+        _ => return .None
+    }
+    if db.receiving is .Some(_) { return .None }
+    .Some(span_of(db, page_key(number, offset / PAGE)))
+}
+
+/// Since when the page on disk should be as it is. Only for a page that is not in memory: one that
+/// changed since the last checkpoint is.
+priv fn span_of(db: Db, key: u64) -> Damage {
+    let low = if in_root(db, key) { db.root.meta.sequence } else { db.applied }
+    Damage { page: key, low, high: db.applied }
+}
+
+/// Whether the page belongs to the checkpoint in force.
+priv fn in_root(db: Db, key: u64) -> bool {
+    let file = key >> 32
+    file <= TRANSFERS_FILE && (key & 0xffff_ffff) < pages_of(db.root.meta)[file]
+}
+
+/// Appends a copy of the page to `out` that did not change between two sequences, and answers
+/// those. `.None` when this replica has none that fits what is wanted.
+pub fn Db.offer_page(mut db: Db, want: Damage, mut out: std.bytes.Bytes) -> Option<Damage> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken || db.receiving is .Some(_) { return .None }
+    let key = want.page
+    let file = key >> 32
+    let page = key & 0xffff_ffff
+    let rows = if file == ACCOUNTS_FILE { (db.state.accounts, ACCOUNTS_PER_PAGE) } else { (db.state.transfers, TRANSFERS_PER_PAGE) }
+    if file > TRANSFERS_FILE || page * rows.1 >= rows.0 { return .None }
+    let root = db.root.meta.sequence
+    let frame = page_find(db.state.pager, key)
+    if frame == NO_FRAME || db.state.pager.flags[frame] & (DIRTY | HELD) == 0 {
+        let have = span_of(db, key)
+        if have.low > want.high || have.high < want.low { return .None }
+        read_pages(db.state.pager, file, page, 1, mut out)?
+        return .Some(have)
+    }
+    // It changed since the checkpoint. What memory has is right for now only.
+    if db.applied >= want.low && db.applied <= want.high {
+        page_seal(mut db.state.pager, frame)
+        out.push_bytes(db.state.pager.frames.view_range(frame * PAGE, frame * PAGE + PAGE))
+        return .Some(Damage { page: key, low: db.applied, high: db.applied })
+    }
+    // And the disk has it as of the checkpoint, unless the next one is being copied over it.
+    let applying = match db.checkpoint {
+        .Some(c) => c.stage == .Apply
+        .None => false
+    }
+    if applying || !in_root(db, key) || root < want.low || root > want.high { return .None }
+    read_pages(db.state.pager, file, page, 1, mut out)?
+    .Some(Damage { page: key, low: root, high: root })
+}
+
+/// Puts another replica's copy of a page in the place of the damaged one. Answers false when it
+/// does not fit.
+pub fn Db.mend_page(mut db: Db, have: Damage, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = have.page
+    if db.broken || db.receiving is .Some(_) || key >> 32 > TRANSFERS_FILE || bytes.len() != PAGE || !page_is_good(bytes, key) { return false }
+    // Memory has it: then nobody needs the one on disk before the next checkpoint writes it anew.
+    if page_find(db.state.pager, key) != NO_FRAME { return true }
+    let want = span_of(db, key)
+    if have.low > want.high || have.high < want.low { return false }
+    // This is what the disk should have all along, so it may go straight to its place. A crash in
+    // the middle leaves it damaged, as it was.
+    file_write(db.state.pager, key >> 32, (key & 0xffff_ffff) * PAGE, bytes)?
+    true
+}
+
+/// Reads the page, to see whether it is well. Fails when it is not.
+pub fn Db.check_page(mut db: Db, page: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = page_load(mut db.state.pager, page)?
+}
+
+/// Reads the next `pages` pages of the checkpoint from disk, starting over after the last. Fails
+/// when one is damaged. The next call then goes on after it.
+pub fn Db.scrub(mut db: Db, pages: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.broken || db.receiving is .Some(_) { return }
+    let at = db.scrubbed
+    let (number, end) = scrub_file(db.root, at.file) ?? {
+        db.scrubbed = Place { file: 0, page: 0 }
+        return
+    }
+    if at.page >= end {
+        db.scrubbed = Place { file: at.file + 1, page: 0 }
+        return
+    }
+    let count = std.num.min(pages, end - at.page)
+    db.scrubbed.page = at.page + count
+    let bytes = std.bytes.Bytes.new()
+    let fine = try {
+        read_pages(db.state.pager, number, at.page, count, mut bytes)?
+        true
+    } catch {
+        Error.Corrupt { .. } => false
+        e => fail e
+    }
+    if fine { return }
+    for page in at.page..at.page + count {
+        // While it is in memory, the next checkpoint may write it, and nobody reads it from disk.
+        if number <= TRANSFERS_FILE && page_find(db.state.pager, page_key(number, page)) != NO_FRAME { continue }
+        db.scrubbed.page = page + 1
+        bytes.clear()
+        read_pages(db.state.pager, number, page, 1, mut bytes)?
+    }
+}
+
+/// The files of a checkpoint, one after the other: which it is and how many pages it has.
+priv fn scrub_file(root: Root, i: u64) -> Option<(u64, u64)> {
+    if i <= TRANSFERS_FILE { return .Some((i, pages_of(root.meta)[i])) }
+    if i - 2 >= root.runs.len() { return .None }
+    let run = root.runs[i - 2]
+    .Some((run.file, run_pages(run.entries)))
+}
+
+// --- A ledger that does not open ---
+
+/// Makes an empty ledger of one that is too damaged to open, for a replica that will get
+/// everything from the others. The rows stay where they are, so that only what is damaged or
+/// missing has to come over the network. All else goes to the directory `damaged` within.
+pub fn start_over(dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked
+        e => fail e
+    }
+    set_aside(dir)?
+}
+
+/// The same for a ledger that is open.
+pub fn Db.start_over(mut db: Db) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    db.broken = true
+    set_aside(db.dir)?
+    db.reload()?
+}
+
+priv fn set_aside(dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let names = ledger_files(dir)?
+    if !names.contains("damaged") { std.sys.Fs.make_dir_all("$dir/damaged")? }
+    // Without a checkpoint the ledger does not open, so a crash in the middle leads back to here.
+    names.sort()
+    for name in names {
+        if name != "checkpoint" && !name.starts_with("run-") && !name.starts_with("log-") { continue }
+        // What was set aside first is worth more than what came after.
+        if std.sys.Fs.exists("$dir/damaged/$name")? { std.sys.Fs.remove("$dir/$name")? } else { std.sys.Fs.rename("$dir/$name", "$dir/damaged/$name")? }
+        if name == "checkpoint" { sync_dir(dir)? }
+    }
+    create_ledger(dir, true)?
+}
+
+/// Deletes what `start_over` set aside, once it is of no more use.
+pub fn Db.forget_damaged(db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${db.dir}/damaged"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}

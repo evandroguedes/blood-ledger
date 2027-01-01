@@ -38,6 +38,21 @@ priv struct Meta {
     last_timestamp: u64
     /// `Expiries.done`.
     done: Key
+    /// The checksum and the term of the frame before `sequence`. Both are zero in checkpoints from
+    /// before they were kept.
+    sum: u64
+    term: u64
+}
+
+/// The checkpoint in force: what it says, and the runs that it lists.
+priv struct Root {
+    meta: Meta
+    runs: Vec<RunEntry>
+}
+
+/// How many pages of `accounts` and of `transfers` belong to a checkpoint.
+priv fn pages_of(meta: Meta) -> [u64; 2] {
+    [(meta.accounts + ACCOUNTS_PER_PAGE - 1) / ACCOUNTS_PER_PAGE, (meta.transfers + TRANSFERS_PER_PAGE - 1) / TRANSFERS_PER_PAGE]
 }
 
 @derive(Copy, Eq)
@@ -60,6 +75,8 @@ priv struct Checkpoint {
     meta: Meta
     /// The pages copied into the file, in order.
     pages: Vec<u64>
+    /// The runs that it lists, once it is committed.
+    runs: Vec<RunEntry>
     stage: Stage
     /// Which user of runs `Sort` and `Write` are at.
     tree: u64
@@ -78,7 +95,8 @@ priv struct Checkpoint {
 }
 
 /// Freezes the present state and copies its changed pages.
-priv fn checkpoint_begin(mut s: State, sequence: u64, log: u64) -> Checkpoint needs { std.sys.Fs } fails { std.sys.IoError } {
+/// `sum` and `term` are of the frame before `sequence`.
+priv fn checkpoint_begin(mut s: State, sequence: u64, log: u64, sum: u64, term: u64) -> Checkpoint needs { std.sys.Fs } fails { std.sys.IoError } {
     let accounts_end = (s.accounts + ACCOUNTS_PER_PAGE - 1) / ACCOUNTS_PER_PAGE
     let transfers_end = (s.transfers + TRANSFERS_PER_PAGE - 1) / TRANSFERS_PER_PAGE
     // Pages that the last checkpoint does not know may go straight to their place.
@@ -96,8 +114,9 @@ priv fn checkpoint_begin(mut s: State, sequence: u64, log: u64) -> Checkpoint ne
     let entries = s.account_index.frozen.entries.len() + s.transfer_index.frozen.entries.len() + expiries.len()
     let steps = 8 + entries / SORT_ENTRIES + entries / SEGMENT_ENTRIES + pages.len() / COPY_PAGES
     Checkpoint {
-        meta: Meta { sequence, log, accounts: s.accounts, transfers: s.transfers, last_timestamp: s.last_timestamp, done: s.expiries.done }
+        meta: Meta { sequence, log, accounts: s.accounts, transfers: s.transfers, last_timestamp: s.last_timestamp, done: s.expiries.done, sum, term }
         pages: move pages
+        runs: []
         stage: .Sort
         tree: ACCOUNT_IDS
         expiries: move expiries
@@ -146,7 +165,8 @@ priv fn checkpoint_step(mut s: State, mut c: Checkpoint) -> bool needs { std.sys
         .Write => write_step(mut s, mut c)?
         .Commit => {
             c.garbage = std.mem.take(mut s.pager.garbage)
-            commit(mut s.pager, c.meta, c.pages, run_list(s))?
+            c.runs = run_list(s)
+            commit(mut s.pager, c.meta, c.pages, c.runs)?
             c.stage = .Apply
         }
         .Apply => return apply_step(mut s.pager, mut c)?
@@ -268,7 +288,7 @@ priv fn commit(mut p: Pager, meta: Meta, pages: Vec<u64>, runs: Vec<RunEntry>) n
         at += RUN_SIZE
     }
     let body = std.hash.xxh64(out.view_range(0, at), 0)
-    let fields = [CHECKPOINT_MAGIC, VERSION, pages.len(), runs.len(), meta.sequence, meta.log, meta.accounts, meta.transfers, meta.last_timestamp, meta.done.hi, meta.done.lo, p.next_file, body]
+    let fields = [CHECKPOINT_MAGIC, VERSION, pages.len(), runs.len(), meta.sequence, meta.log, meta.accounts, meta.transfers, meta.last_timestamp, meta.done.hi, meta.done.lo, p.next_file, body, meta.sum, meta.term]
     for i in 0..fields.len() { out.put_u64_le(at + i * 8, fields[i]) }
     out.put_u64_le(at + RECORD - 8, std.hash.xxh64(out.view_range(at, at + RECORD - 8), 0))
     file_write(p, CHECKPOINT_FILE, pages.len() * PAGE, out.view_of())?
@@ -291,7 +311,7 @@ priv fn apply_step(mut p: Pager, mut c: Checkpoint) -> bool needs { std.sys.Fs }
     c.copied = end
     if end < c.pages.len() { return false }
     apply_finish(mut p)
-    for file in c.garbage { file_remove(mut p, file)? }
+    for file in c.garbage { drop_run(mut p, file)? }
     true
 }
 
@@ -305,6 +325,7 @@ priv fn copy_pages(mut p: Pager, pages: Vec<u64>, from: u64, end: u64) needs { s
     for n in from..end {
         let at = (n - from) * PAGE
         if at + PAGE > got || !page_is_good(bytes.view_range(at, at + PAGE), pages[n]) { fail Error.Corrupt { file: "checkpoint", offset: n * PAGE } }
+        save_pinned(mut p, pages[n])?
         if n + 1 == end || pages[n + 1] != pages[n] + 1 {
             file_write(p, pages[n] >> 32, (pages[first] & 0xffff_ffff) * PAGE, bytes.view_range((first - from) * PAGE, at + PAGE))?
             first = n + 1
@@ -346,7 +367,7 @@ priv fn checkpoint_load(p: Pager) -> Loaded needs { std.sys.Fs } fails { Error, 
         fail Error.Corrupt { file: "checkpoint", offset: size - RECORD }
     }
     let fields: Vec<u64> = []
-    for i in 0..13u64 { fields.push(std.bytes.load_u64_le(footer, i * 8)) }
+    for i in 0..15u64 { fields.push(std.bytes.load_u64_le(footer, i * 8)) }
     if fields[0] != CHECKPOINT_MAGIC || fields[1] != VERSION { fail Error.NotALedger }
     let pages = fields[2]
     let runs = fields[3]
@@ -366,7 +387,7 @@ priv fn checkpoint_load(p: Pager) -> Loaded needs { std.sys.Fs } fails { Error, 
         entries.push(RunEntry { tree: word >> 32, level: word & 0xffff_ffff, file: std.bytes.load_u64_le(view, at + 8), entries: std.bytes.load_u64_le(view, at + 16), last: load_key(view, at + 24) })
     }
     Loaded {
-        meta: Meta { sequence: fields[4], log: fields[5], accounts: fields[6], transfers: fields[7], last_timestamp: fields[8], done: Key { hi: fields[9], lo: fields[10] } }
+        meta: Meta { sequence: fields[4], log: fields[5], accounts: fields[6], transfers: fields[7], last_timestamp: fields[8], done: Key { hi: fields[9], lo: fields[10] }, sum: fields[13], term: fields[14] }
         pages: move keys
         runs: move entries
         next_file: fields[11]
@@ -388,7 +409,7 @@ priv fn checkpoint_restore(mut s: State, loaded: Loaded) needs { std.sys.Fs } fa
     s.last_timestamp = meta.last_timestamp
     s.expiries.done = meta.done
     s.pager.next_file = loaded.next_file
-    s.pager.fixed = [(s.accounts + ACCOUNTS_PER_PAGE - 1) / ACCOUNTS_PER_PAGE, (s.transfers + TRANSFERS_PER_PAGE - 1) / TRANSFERS_PER_PAGE]
+    s.pager.fixed = pages_of(meta)
     for entry in loaded.runs {
         let run = run_open(mut s.pager, entry.file, entry.level, entry.entries, entry.last)?
         match entry.tree {

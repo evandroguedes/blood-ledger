@@ -242,7 +242,35 @@ priv fn find_accounts(mut s: State, keys: Vec<Key>, mut rows: Vec<u64>) needs { 
     }
 }
 
-/// Fills in `s.batch` and brings the pages it refers to into memory.
+/// Fills in `s.batch` for a batch of accounts and brings the pages it refers to into memory. Nothing
+/// has changed when this fails, so that a batch that meets a damaged page can run later.
+priv fn prepare_accounts(mut s: State, events: [Account]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let b = std.mem.take(mut s.batch)
+    b.keys.clear()
+    for a in events { b.keys.push(key_of(a.id)) }
+    index_find_old(mut s.pager, s.account_index, b.keys, mut b.same)?
+    b.pages.clear()
+    for row in b.same { if row != NOT_FOUND { want_page(s, mut b.pages, account_page(row)) } }
+    if s.accounts % ACCOUNTS_PER_PAGE != 0 { want_page(s, mut b.pages, account_page(s.accounts)) }
+    page_load_all(mut s.pager, mut b.pages)?
+    s.batch = move b
+}
+
+/// The same for the rows of pending transfers that are to expire.
+priv fn prepare_expiry(mut s: State, rows: Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let pages: Vec<u64> = []
+    for row in rows { want_page(s, mut pages, transfer_page(row)) }
+    page_load_all(mut s.pager, mut pages)?
+    pages.clear()
+    for row in rows {
+        let old = read_transfer(mut s, row)?
+        want_page(s, mut pages, account_page(old.debit_row))
+        want_page(s, mut pages, account_page(old.credit_row))
+    }
+    page_load_all(mut s.pager, mut pages)?
+}
+
+/// The same for a batch of transfers.
 priv fn prepare_transfers(mut s: State, events: [Transfer]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let b = std.mem.take(mut s.batch)
     b.keys.clear()
@@ -273,6 +301,7 @@ priv fn prepare_transfers(mut s: State, events: [Transfer]) needs { std.sys.Fs }
         }
     }
     for row in b.account_rows { if row != NOT_FOUND { want_page(s, mut b.pages, account_page(row)) } }
+    if s.transfers % TRANSFERS_PER_PAGE != 0 { want_page(s, mut b.pages, transfer_page(s.transfers)) }
     page_load_all(mut s.pager, mut b.pages)?
     s.batch = move b
 }
@@ -295,18 +324,13 @@ priv struct Chain {
 }
 
 /// Creates accounts. The last event gets `timestamp` and earlier ones count back from it, so
-/// `timestamp` must be at least `last_timestamp + events.len()`.
+/// `timestamp` must be at least `last_timestamp + events.len()`. `prepare_accounts` comes first.
 priv fn create_accounts(mut s: State, events: [Account], timestamp: u64) -> Vec<AccountResult>
     needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let results = Vec.with_capacity<AccountResult>(events.len())
     let first = timestamp - events.len() + 1
     recent_reserve(mut s.account_index.recent, events.len())
-    let b = std.mem.take(mut s.batch)
-    b.keys.clear()
-    for a in events { b.keys.push(key_of(a.id)) }
-    index_find_old(mut s.pager, s.account_index, b.keys, mut b.same)?
-    s.batch = move b
     let chain = Chain {}
     for i in 0..events.len() {
         let event = events[i]
@@ -338,13 +362,12 @@ priv fn create_accounts(mut s: State, events: [Account], timestamp: u64) -> Vec<
     results
 }
 
-/// Creates transfers. `timestamp` works as in `create_accounts`.
+/// Creates transfers. `timestamp` works as in `create_accounts`. `prepare_transfers` comes first.
 priv fn create_transfers(mut s: State, events: [Transfer], timestamp: u64) -> Vec<TransferResult>
     needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let results = Vec.with_capacity<TransferResult>(events.len())
     let first = timestamp - events.len() + 1
-    prepare_transfers(mut s, events)?
     recent_reserve(mut s.transfer_index.recent, events.len())
     let chain = Chain {}
     for i in 0..events.len() {
