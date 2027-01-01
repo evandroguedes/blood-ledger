@@ -238,7 +238,7 @@ pub fn Server.turn(mut s: Server, wait_ns: u64)
     let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(if s.work_left { 0 } else { pause }))?
     let start = std.sys.Clock.now()
     if s.ready.len() == 0 {
-        s.work_left = s.replica.db.tick()?
+        s.work_left = s.replica.work()?
         for conn in mut s.conns {
             // Quiet clients need no room for a big batch.
             if conn.inbox.is_empty() && conn.outbox.is_empty() {
@@ -635,12 +635,12 @@ priv fn is_create(header: Header, operation: Operation) -> bool {
 }
 
 /// A server that does not lead answers nothing but how it is doing, and says who leads.
-priv fn turn_away(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error } {
+priv fn turn_away(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     let leader = leader_address(s)
     for i in 0..s.conns.len() {
         while next_of_client(mut s.conns[i]) is .Some(header) {
             if header.operation == .Some(.Stats) {
-                run_read(mut s, i, header)?
+                let _ = run_read(mut s, i, header)?
             } else {
                 let start = begin_frame(mut s.conns[i].outbox, header.number, .NotLeader, header.id)
                 s.conns[i].outbox.push_str(leader)
@@ -769,7 +769,8 @@ priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
                     s.conns[i].covered = s.conns[i].inbox.len()
                 }
                 if !s.replica.can_read(s.conns[i].barrier)? { break }
-                run_read(mut s, i, header)?
+                // One that met damage waits until that is mended.
+                if !run_read(mut s, i, header)? { break }
                 request_done(mut s, i, header)
             }
         }
@@ -777,7 +778,8 @@ priv fn run_reads(mut s: Server) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
     }
 }
 
-priv fn run_read(mut s: Server, i: u64, header: Header) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error } {
+/// Answers the request, or answers false when it must be tried again later.
+priv fn run_read(mut s: Server, i: u64, header: Header) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     let first = s.conns[i].done + HEADER
     let body = s.conns[i].inbox.view_range(first, first + header.len)
     let out = std.mem.take(mut s.conns[i].outbox)
@@ -786,6 +788,12 @@ priv fn run_read(mut s: Server, i: u64, header: Header) needs { std.sys.Fs, std.
         if answer(mut s, header, body, mut out)? { .Ok } else { .BadRequest }
     } catch {
         ledger.Error.Corrupt { file, offset } => {
+            if s.replica.count() > 1 {
+                out.truncate(start)
+                s.conns[i].outbox = move out
+                s.replica.hurt(file, offset)?
+                return false
+            }
             std.sys.Stdio.eprintln("the ledger is damaged: file $file at byte $offset")
             .Damaged
         }
@@ -802,6 +810,7 @@ priv fn run_read(mut s: Server, i: u64, header: Header) needs { std.sys.Fs, std.
     }
     end_frame(mut out, start)
     s.conns[i].outbox = move out
+    true
 }
 
 /// Pushes the answer's body to `out`, or answers false when the request makes no sense.
@@ -842,7 +851,7 @@ priv fn answer(mut s: Server, header: Header, body: [u8], mut out: std.bytes.Byt
             let t = s.totals
             let clients = s.conns.count({ conn => conn.peer == NOBODY })
             let role: u64 = match s.replica.role() {
-                .Follower => if s.replica.is_joining() { 3 } else { 0 }
+                .Follower => if s.replica.is_joining() { 3 } else if !s.replica.is_sound() { 4 } else { 0 }
                 .Candidate => 1
                 .Leader => 2
             }

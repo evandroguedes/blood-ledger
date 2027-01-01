@@ -46,6 +46,9 @@ pub fn Db.damage_at(db: Db, file: str, offset: u64) -> Option<Damage> {
     .Some(span_of(db, page_key(number, offset / PAGE)))
 }
 
+/// The same for a page that was found before.
+pub fn Db.damage_to(db: Db, page: u64) -> Damage { span_of(db, page) }
+
 /// Since when the page on disk should be as it is. Only for a page that is not in memory: one that
 /// changed since the last checkpoint is.
 priv fn span_of(db: Db, key: u64) -> Damage {
@@ -112,6 +115,16 @@ pub fn Db.check_page(mut db: Db, page: u64) needs { std.sys.Fs } fails { Error, 
     let _ = page_load(mut db.state.pager, page)?
 }
 
+/// For a page that is damaged on disk and well in memory: puts it on disk again. When it changed
+/// since the last checkpoint, that takes a new one, and nothing may be pinned.
+pub fn Db.rewrite_page(mut db: Db, page: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = page_find(db.state.pager, page)
+    if frame == NO_FRAME { return }
+    if db.state.pager.flags[frame] & (DIRTY | HELD) != 0 { return db.checkpoint_now()? }
+    page_seal(mut db.state.pager, frame)
+    file_write(db.state.pager, page >> 32, (page & 0xffff_ffff) * PAGE, db.state.pager.frames.view_range(frame * PAGE, frame * PAGE + PAGE))?
+}
+
 /// Reads the next `pages` pages of the checkpoint from disk, starting over after the last. Fails
 /// when one is damaged. The next call then goes on after it.
 pub fn Db.scrub(mut db: Db, pages: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -137,11 +150,17 @@ pub fn Db.scrub(mut db: Db, pages: u64) needs { std.sys.Fs } fails { Error, std.
     }
     if fine { return }
     for page in at.page..at.page + count {
-        // While it is in memory, the next checkpoint may write it, and nobody reads it from disk.
-        if number <= TRANSFERS_FILE && page_find(db.state.pager, page_key(number, page)) != NO_FRAME { continue }
         db.scrubbed.page = page + 1
         bytes.clear()
-        read_pages(db.state.pager, number, page, 1, mut bytes)?
+        read_pages(db.state.pager, number, page, 1, mut bytes) catch {
+            Error.Corrupt { file, offset } => {
+                // What is in memory as well is no loss.
+                let key = page_key(number, page)
+                if number > TRANSFERS_FILE || page_find(db.state.pager, key) == NO_FRAME { fail Error.Corrupt { file, offset } }
+                db.rewrite_page(key)?
+            }
+            e => fail e
+        }
     }
 }
 

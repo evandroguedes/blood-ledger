@@ -2,7 +2,8 @@
 /// It delays, loses, repeats and reorders their messages, cuts servers off from each other, and
 /// crashes and restarts them, in a different way for every seed. Now and then a server loses its
 /// disk, and a newcomer with an empty one takes its place: never more than a minority at a time,
-/// counting a newcomer until it has caught up. Meanwhile a client keeps asking whoever leads for
+/// counting a newcomer until it has caught up. Or some bits of its disk change, whether it runs or
+/// not, and it must notice and mend that with the help of the others. Meanwhile a client keeps asking whoever leads for
 /// transfers and for balances.
 ///
 /// Whatever happens, these must hold:
@@ -96,11 +97,16 @@ priv linear struct World {
     disks: Vec<u64>
     /// Servers that took the place of another and have not caught up.
     fresh: Vec<bool>
+    /// For how many more milliseconds of work each server may have damage that it has not found.
+    damaged: Vec<u64>
+    events: u64
+    /// How many bits were changed.
+    hits: u64
 }
 
 priv fn World.path(w: World, id: u64) -> str { "/world/server-$id-${w.disks[id]}" }
 
-priv fn world_new(count: u64, seed: u64, keep_mib: u64) -> World needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
+priv fn world_new(count: u64, seed: u64, keep_mib: u64, events: u64 = 262_144) -> World needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     let w = World {
         live: Vec.new_linear<Replica>()
         ids: []
@@ -125,6 +131,9 @@ priv fn world_new(count: u64, seed: u64, keep_mib: u64) -> World needs { std.sys
         keep_mib
         disks: Vec.filled(count, 0)
         fresh: Vec.filled(count, false)
+        damaged: Vec.filled(count, 0)
+        events
+        hits: 0
     }
     errdefer world_end(move w)
     for id in 0..count {
@@ -143,7 +152,8 @@ priv fn world_end(move w: World) needs { std.sys.Fs } {
 priv fn World.is_up(w: World, id: u64) -> bool { w.ids.contains(id) }
 
 priv fn World.start(mut w: World, id: u64) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
-    let db = ledger.open(w.path(id), ledger.Options { replica: true, keep_log_mib: w.keep_mib })?
+    let (db, damage) = open_replica(w.path(id), ledger.Options { replica: true, keep_log_mib: w.keep_mib, checkpoint_events: w.events })?
+    if damage is .Some(_) { w.fresh[id] = true }
     let r = Replica.start(move db, ReplicaOptions { election_ms: ELECTION_MS, seed: w.dice.roll(1 << 40) }, w.now)?
     w.live.push_linear(move r)
     w.ids.push(id)
@@ -237,8 +247,9 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
     assert !w.known[applied] || w.sums[applied] == sum
     w.sums[applied] = sum
     w.known[applied] = true
-    assert r.committed() == applied && applied <= r.db.log_end()
-    if !r.is_joining() { w.fresh[id] = false }
+    assert applied <= r.db.log_end() && (r.committed() == applied || !r.is_sound())
+    w.fresh[id] = r.is_joining()
+    if w.damaged[id] > 0 && r.is_sound() && !r.is_joining() { w.damaged[id] -= 1 }
 
     if r.role() == .Leader {
         while w.leaders.len() <= r.term() { w.leaders.push(NOBODY) }
@@ -283,7 +294,14 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
             // It answers now: with everything that was confirmed before the question.
             let from = read.confirmed.saturating_sub(12)
             let ids = Vec.from_fn(read.confirmed - from) { n => ledger.u128(w.confirmed[from + n]) }
-            assert r.db.lookup_transfers(ids)?.len() == ids.len()
+            let found = r.db.lookup_transfers(ids) catch {
+                ledger.Error.Corrupt { file, offset } => {
+                    r.hurt(file, offset)?
+                    return
+                }
+                e => fail e
+            }
+            assert found.len() == ids.len()
             w.answered += 1
         }
         let _ = w.reads.swap_remove(k) catch { std.NotFound {} => return }
@@ -340,8 +358,9 @@ priv fn World.step(mut w: World, busy: bool) needs { std.sys.Fs, std.sys.Clock, 
 priv fn World.disturb(mut w: World) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     let a = w.dice.roll(w.count)
     let b = (a + 1 + w.dice.roll(w.count - 1)) % w.count
-    match w.dice.roll(14) {
-        13 => if w.fresh[a] || w.fresh.count({ fresh => fresh }) < w.count / 2 { w.replace(a)? }
+    match w.dice.roll(if w.events < 1000 { 17 } else { 14 }) {
+        14 | 15 | 16 => w.damage(a)?
+        13 => if w.troubled(a) < w.count / 2 { w.replace(a)? }
         0 | 1 => if w.is_up(a) { w.crash(a)? }
         2 | 3 | 4 => for id in 0..w.count {
             if !w.is_up(id) && w.dice.roll(2) == 0 { w.start(id)? }
@@ -369,13 +388,43 @@ priv fn World.disturb(mut w: World) needs { std.sys.Fs } fails { ledger.Error, s
     }
 }
 
+/// How many servers besides `a` may have lost something that the cluster counts on.
+priv fn World.troubled(w: World, a: u64) -> u64 {
+    let troubled: u64 = 0
+    for id in 0..w.count { if id != a && (w.fresh[id] || w.damaged[id] > 0) { troubled += 1 } }
+    troubled
+}
+
+/// Changes a few bits on the disk of server `a`, unless so many others have trouble with theirs
+/// that the cluster could not help it.
+priv fn World.damage(mut w: World, a: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.troubled(a) >= w.count / 2 { return }
+    w.damaged[a] = 4000
+    let up = w.is_up(a)
+    for entry in std.sys.Fs.list(w.path(a))? {
+        let name = entry.name.clone()
+        // The server reads its root and its logs only when it starts.
+        let hit = if name.starts_with("run-") || name == "accounts" || name == "transfers" { w.dice.roll(3) == 0 } else { !up && (name.starts_with("log-") || name == "checkpoint") && w.dice.roll(4) == 0 }
+        if !hit { continue }
+        let file = std.sys.Fs.open("${w.path(a)}/$name", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.sys.Fs.size(file)?
+        if size == 0 { continue }
+        let at = w.dice.roll(size)
+        let byte = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(file, at, 1, mut byte)?
+        let _ = std.sys.Fs.write_at(file, at, [byte.view_of()[0] ^ (1u8 << w.dice.roll(8).to_u8())])?
+        w.hits += 1
+    }
+}
+
 /// Whether the cluster is at rest with nothing left to do.
 priv fn World.is_settled(mut w: World) -> bool {
     if w.flights.len() > 0 || w.again.len() > 0 || w.reads.len() > 0 || w.live.len() < w.count { return false }
     let end = w.live.view_linear()[0].db.log_end()
     for k in 0..w.live.len() {
         let r = w.live.view_linear()[k]
-        if r.db.log_end() != end || r.db.applied() != end { return false }
+        if r.db.log_end() != end || r.db.applied() != end || !r.is_sound() || r.is_joining() { return false }
     }
     true
 }
@@ -389,7 +438,8 @@ priv fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Cl
         if !w.is_up(id) { w.start(id)? }
     }
     let steps: u64 = 0
-    while !w.is_settled() {
+    // And they get the time to find all damage.
+    while !w.is_settled() || w.damaged.any({ left => left > 0 }) {
         w.step(false)?
         // The client still has to ask again for what was lost.
         for id in 0..w.count {
@@ -412,7 +462,7 @@ priv fn World.settle(mut w: World) needs { std.sys.Fs, std.sys.Clock, std.sys.Cl
             w.put(id, move r)
         }
         steps += 1
-        assert steps < 5000
+        assert steps < 9000
     }
 }
 
@@ -454,7 +504,8 @@ test "three servers agree on every batch while all is well" {
 test "a cluster loses nothing and never disagrees, whatever fails" (seed: u64, mut random: std.Tape) {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let count = if random.pick(3) == 0 { 5 } else { 3 }
-        let w = world_new(count, seed, 64)?
+        // Without old logs, whoever was away needs the whole ledger.
+        let w = world_new(count, seed, if random.pick(2) == 0 { 0 } else { 64 }, 20 + random.pick(200))?
         defer world_end(move w)
         for round in 0..40u64 {
             if round > 0 { w.disturb()? }

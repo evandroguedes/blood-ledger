@@ -48,6 +48,9 @@ pub struct Options {
     /// How much of the log to keep after a checkpoint has made it useless here, in MiB, for other
     /// replicas that fell behind.
     pub keep_log_mib: u64 = 0
+    /// How many events there are between checkpoints, roughly. Fewer make the log shorter and
+    /// opening after a crash faster, and cost more writing.
+    pub checkpoint_events: u64 = 262_144
 }
 
 /// How often things happen. Tests use small numbers to make everything happen often.
@@ -154,7 +157,7 @@ pub linear struct Db {
 /// Opens the ledger in the directory `path`, creating it when there is none.
 pub fn open(path: str, options: Options = .{}) -> Db needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let cache_mib = std.num.max<u64>(options.cache_mib, 128)
-    open_tuned(path, options.sync, Tuning { cache_pages: cache_mib * 256, interval: 262_144, replica: options.replica, keep: options.keep_log_mib << 20 })?
+    open_tuned(path, options.sync, Tuning { cache_pages: cache_mib * 256, interval: std.num.max<u64>(options.checkpoint_events, 1), replica: options.replica, keep: options.keep_log_mib << 20 })?
 }
 
 /// Closes the ledger. When there is much to replay, takes a checkpoint first, so that opening it

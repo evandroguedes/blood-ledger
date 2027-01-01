@@ -204,7 +204,10 @@ pub fn run(command: Command)
                 }
             }
             let options = ledger_net.ServerOptions { listen: address, max_clients, cluster: servers, election_ms: election_timeout }
-            let db = ledger.open(path, ledger.Options { cache_mib: cache, replica: member is .Some(_), keep_log_mib: if member is .Some(_) { keep_log } else { 0 } })?
+            let how = ledger.Options { cache_mib: cache, replica: member is .Some(_), keep_log_mib: if member is .Some(_) { keep_log } else { 0 } }
+            if member is .None { return ledger_net.serve(ledger.open(path, how)?, options)? }
+            let (db, damage) = ledger_net.open_replica(path, how)?
+            if damage is .Some(where) { std.sys.Stdio.eprintln("the ledger is damaged: $where. Starts over, and gets what is missing from the other servers") }
             ledger_net.serve(move db, options)?
         }
         .Format { path, replica, replicas, cluster_id } => {
@@ -363,7 +366,7 @@ priv fn role_text(s: ledger_net.Stats) -> str {
     match s.role {
         .Leader => "leader"
         .Candidate => "asks for votes"
-        .Follower => if s.joining { "catches up" } else if s.leader < s.servers { "follows ${s.leader}" } else { "has no leader" }
+        .Follower => if s.joining { "catches up" } else if s.healing { "heals" } else if s.leader < s.servers { "follows ${s.leader}" } else { "has no leader" }
     }
 }
 

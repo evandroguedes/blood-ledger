@@ -69,6 +69,12 @@ priv const APPEND_REPLY: u16 = 24
 /// A server that takes the place of another asks where the cluster is, and is told.
 priv const JOIN: u16 = 25
 priv const JOIN_REPLY: u16 = 26
+/// A server asks for a good copy of a damaged page, and gets one.
+priv const PAGE: u16 = 27
+priv const PAGE_REPLY: u16 = 28
+/// A server asks for a piece of the leader's whole ledger, and gets it.
+priv const TAKE: u16 = 29
+priv const GIVE: u16 = 30
 priv const PENDING: [ledger.PendingStatus; 5] = [.None, .Pending, .Posted, .Voided, .Expired]
 
 @derive(Copy)
