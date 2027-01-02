@@ -13,7 +13,7 @@
 /// - No two servers ever run different batches at the same place in the log.
 /// - No term has two leaders.
 /// - A batch that a leader confirmed is never lost.
-/// - A leader that answers a read knows every batch that was confirmed before the read came.
+/// - A leader that answers a read knows every batch that was committed before the read came.
 /// - Every answer and every balance is what a much simpler book says (book_tests.blood), which
 ///   enters the batches one after the other in the order of the log.
 /// - Once the network is whole again and the servers are up, they all end with the same ledger.
@@ -67,8 +67,9 @@ priv struct Read {
     /// Which start of that server it was asked of.
     life: u64
     barrier: u64
-    /// How many transfers were confirmed when it was asked.
+    /// How many transfers were confirmed when it was asked, and how many frames were committed.
     confirmed: u64
+    entered: u64
 }
 
 /// How often things happened, to know that a test tests something.
@@ -118,6 +119,8 @@ priv linear struct World {
     last_sum: u64
     /// What the book says about the events of each frame.
     verdicts: Vec<Vec<Verdict>>
+    /// The accounts in the book before each frame, and after the last.
+    balances: Vec<Vec<BookAccount>>
     /// Makes the transfers of every world different.
     salt: u64
     // The client.
@@ -185,6 +188,7 @@ priv fn world_new(count: u64, seed: u64, keep_mib: u64, events: u64 = 262_144) -
         entered: 0
         last_sum: 0
         verdicts: []
+        balances: [[]]
         salt: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
         next_id: 1
         has_accounts: false
@@ -397,6 +401,7 @@ priv fn World.read_log(mut w: World, mut r: Replica) needs { std.sys.Fs, std.tes
         w.tally.made += verdicts.count({ v => v == .Made })
         w.tally.refused += verdicts.count({ v => v == .Burnt || v == .Refused })
         w.verdicts.push(verdicts)
+        w.balances.push(w.book.accounts.clone())
     }
     w.entered = r.db.applied()
     w.last_sum = way[0]
@@ -521,7 +526,10 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
             continue
         }
         if read.life == w.lives[id] && r.role() == .Leader {
-            // It answers now: with everything that was confirmed before the question.
+            // It answers now: with everything that was committed before the question. There may be
+            // more by now. The others confirmed that it leads after the question came, but that
+            // can have been a while ago, and since then they may have gone on with another leader.
+            assert r.db.applied() >= read.entered
             let from = read.confirmed.saturating_sub(12)
             let ids = Vec.from_fn(read.confirmed - from) { n => ledger.u128(w.confirmed[from + n]) }
             let found = r.db.lookup_transfers(ids) catch {
@@ -539,7 +547,7 @@ priv fn World.observe(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs,
                 }
                 e => fail e
             }
-            assert w.entered == r.db.applied() && book_agrees(w.book, accounts)
+            assert book_agrees(w.balances[r.db.applied()], accounts)
             w.tally.compared += 1
             w.answered += 1
         }
@@ -602,7 +610,7 @@ priv fn World.ask(mut w: World, mut r: Replica, id: u64) needs { std.sys.Fs, Mac
     if r.role() != .Leader { return }
     if roll(mut w.dice, 3) == 0 && w.reads.count({ read => read.server == id }) < 3 {
         let barrier = r.read_barrier()?
-        w.reads.push(Read { server: id, life: w.lives[id], barrier, confirmed: w.confirmed.len() })
+        w.reads.push(Read { server: id, life: w.lives[id], barrier, confirmed: w.confirmed.len(), entered: w.entered })
         return
     }
     if roll(mut w.dice, 4) == 0 && w.wish(mut r, id)? { return }
@@ -879,7 +887,7 @@ priv fn World.check(mut w: World) needs { std.sys.Fs, Machines, std.test.Asserts
             for k in 0..ids.len() {
                 if k + 30 > ids.len() || k % 16 == id { assert r.db.pending_status(ids[k])? == .Some(w.book.transfers[k].status) }
             }
-            assert book_agrees(w.book, r.db.accounts(100)?)
+            assert book_agrees(w.book.accounts, r.db.accounts(100)?)
             assert book_remembers(w.book, mut r.db, id + ids.len())?
             assert r.db.audit()?.problems.len() == 0
         }

@@ -195,12 +195,12 @@ priv fn small(x: uint.U128) -> u64 {
     low
 }
 
-/// Whether the ledger has the accounts as the book does.
-priv fn book_agrees(b: Book, accounts: Vec<ledger.Account>) -> bool {
-    if accounts.len() != b.accounts.len() { return false }
+/// Whether the ledger has the accounts as the book does, or did.
+priv fn book_agrees(book: Vec<BookAccount>, accounts: Vec<ledger.Account>) -> bool {
+    if accounts.len() != book.len() { return false }
     for i in 0..accounts.len() {
         let a = accounts[i]
-        let mine = b.accounts[i]
+        let mine = book[i]
         let theirs = BookAccount { debits_pending: small(a.debits_pending), debits_posted: small(a.debits_posted), credits_pending: small(a.credits_pending), credits_posted: small(a.credits_posted), limited: a.flags.debits_must_not_exceed_credits, closed: a.flags.closed }
         if theirs != mine { return false }
     }

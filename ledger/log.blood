@@ -176,6 +176,10 @@ pub fn frame_info(bytes: [u8]) -> Option<FrameInfo> {
 /// reached the disk and so reads as zeros, or several frames whose first header was not written yet
 /// (see `write_frames`). Such a frame was never confirmed to anyone. Anything else is damage to
 /// data that was. `seed` is the checksum of the frame before.
+///
+/// Zeros count only where the frame cannot have had them itself. Without a good header that is the
+/// header alone: what follows it may be several frames, which were safe before the header was
+/// written, or of which the last was cut short after this one was confirmed.
 priv fn is_torn(tail: [u8], at: u64, seed: u64, frame_len: Option<u64>) -> bool {
     if tail.len() > MAX_FRAME { return false }
     if frame_len is .Some(want) {
@@ -186,13 +190,24 @@ priv fn is_torn(tail: [u8], at: u64, seed: u64, frame_len: Option<u64>) -> bool 
     } else if is_unfinished(tail[0..RECORD], seed) {
         return true
     }
+    let end = if frame_len is .Some(_) { tail.len() - blank_end(tail) } else { RECORD }
     let from: u64 = 0
-    while from < tail.len() {
+    while from < end {
         let to = std.num.min(from + SECTOR - (at + from) % SECTOR, tail.len())
         if is_zero(tail[from..to]) { return true }
         from = to
     }
     false
+}
+
+/// How many bytes at the end of this frame are zeros in any case: the timestamp of the last account
+/// or transfer, which only imported ones bring along. It can be all that the last sector has of it.
+priv fn blank_end(frame: [u8]) -> u64 {
+    let .Some(header) = parse_frame_header(frame) else { return 0 }
+    if header.count == 0 || (header.kind != .Accounts && header.kind != .Transfers) { return 0 }
+    let last = frame.len() - RECORD
+    let imported = if header.kind == .Accounts { load_account(frame, last).flags.imported } else { load_transfer(frame, last).flags.imported }
+    if imported { 0 } else { 8 }
 }
 
 /// Whether the writing of this header ended before its last byte. The checksum at its end, lowest
