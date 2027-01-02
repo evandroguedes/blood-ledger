@@ -155,6 +155,58 @@ test "a flipped bit anywhere in the log is reported, never dropped" {
     }
 }
 
+test "a flipped bit in the log is reported even where the frame after it was cut short" {
+    provide { std.sys.MemFs } {
+        write_sample()?
+        // The writing of a fourth transfer got no further than the length of the file.
+        let whole = std.sys.Fs.read("/data/bank/log-1")?
+        for _ in 0..768u64 { whole.push(0) }
+        for at in 768..1280u64 {
+            let bad = whole.clone()
+            bad[at] = bad[at] ^ 4
+            std.sys.Fs.write("/data/bank/log-1", bad)?
+            assert is_corrupt("log-1:${at / 256 * 256}")
+        }
+        std.sys.Fs.write("/data/bank/log-1", whole)?
+        assert count_transfers()? == 3
+    }
+}
+
+/// An expiry makes the log 8 bytes longer, and the last sector then has only the timestamp of the
+/// last transfer.
+priv fn write_odd_log(last: Transfer) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError } {
+    let db = open_tuned(PATH, .EveryBatch, CALM)?
+    defer close(move db)?
+    let _ = db.create_accounts(two_accounts())?
+    let _ = db.create_transfers([Transfer { flags: TransferFlags { pending: true }, timeout: 60, ..payment(1) }])?
+    std.sys.Clock.Test.advance(std.time.seconds(61))
+    db.expire_pending()?
+    let _ = db.create_transfers(Vec.from_fn(4) { i => Transfer { id: u128(i + 2), ..last } })?
+}
+
+test "zeros that belong at the end of the log are no sign that it was cut short" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        write_odd_log(payment(0))?
+        let whole = std.sys.Fs.read("/data/bank/log-1")?
+        assert whole.len() == 1544 && whole.len() % SECTOR == 8
+        for at in 904..1544u64 {
+            let bad = whole.clone()
+            bad[at] = bad[at] ^ 4
+            std.sys.Fs.write("/data/bank/log-1", bad)?
+            assert is_corrupt("log-1:904")
+        }
+    }
+    // An imported transfer has something there, and then zeros do mean that it never arrived.
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        write_odd_log(Transfer { timestamp: 7, flags: TransferFlags { imported: true }, ..payment(0) })?
+        let torn = std.sys.Fs.read("/data/bank/log-1")?
+        assert torn.len() == 1544 && torn[1536] == 7
+        torn[1536] = 0
+        std.sys.Fs.write("/data/bank/log-1", torn)?
+        assert count_transfers()? == 1 && std.sys.Fs.read("/data/bank/log-1")?.len() == 904
+    }
+}
+
 /// Damages one byte in one of the files of a ledger with several checkpoints behind it. The
 /// ledger must say so, unless the byte did not matter: then everything must read as before.
 test "damage in any file is reported or harmless, never wrong data" (seed: u64, mut random: std.Tape) {

@@ -336,6 +336,9 @@ priv fn Replica.question(mut r: Replica, kind: u64, a: u64, b: u64, c: u64, page
 
 priv fn on_give(mut r: Replica, r#from: u64, tag: u64, serial: u64, good: bool, data: [u8]) needs { std.sys.Fs } fails { ledger.Error, std.sys.IoError } {
     if r#from != r.healing.giver || tag != r.healing.tag || serial != r.healing.serial || r.healing.kind == DONE { return }
+    // It took so long that the log has caught up meanwhile, maybe with another leader. What comes
+    // now can be from long before what has run here.
+    if !r.healing.whole && !r.healing.behind && !r.db.is_receiving() { r.healing.giver = NOBODY; return }
     // The leader has let go of what it was giving: begin again.
     if !good { r.healing.giver = NOBODY; return }
     let fine = try {

@@ -213,7 +213,7 @@ depend on when each took its checkpoints.
 
 One case looks like something else: when power fails, the last frame of the log may be half written, and is dropped
 because nobody was told that it was saved. Damage that turns a whole sector of a confirmed last frame into zeros can't
-be told from that. A server that catches up writes many frames at once. It writes the header of the first one last,
+be told from that. Zeros that the frame had anyway, or that follow it, prove nothing. A server that catches up writes many frames at once. It writes the header of the first one last,
 after a sync of all the rest, so that power loss cannot leave a hole with whole frames behind it, which would look like
 damage.
 

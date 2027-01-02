@@ -376,3 +376,34 @@ test "what a replica must not forget survives damage in one place, and comes fro
         assert load_membership("/m")? == .Some(Membership { cluster: 5, index: 1, term: 8, voted: NOBODY, joining: true, roster: first_roster(3) })
     }
 }
+
+test "a replica that has caught up does not take an older ledger that it once asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let r = lone_start()?
+        defer ledger.abandon(r.stop())
+        let frames = frames_of([1, 1, 1, 2])?
+        // Server 2 leads, and its log does not go back to the beginning.
+        let _ = tell(mut r, APPEND, [1, 2, 3, 0, 0, 1, BEHIND], [], 2)?
+        r.tick(MS)?
+        let asked = last_said(mut r, 2)
+        assert asked[0] == TAKE.to_u64() && asked[5] == DESCRIBE
+        // Its answer takes long. Meanwhile server 1 leads, and has the log.
+        assert tell(mut r, APPEND, [2, 1, 0, 0, 4, 1, 0], frames, 1)?[3] == ACCEPTED
+        assert r.db.applied() == 4
+        let other = ledger.open("/other", ledger.Options { replica: true })?
+        defer ledger.abandon(move other)
+        assert other.stage_frames(frames[0].view_of())?
+        other.sync_staged()?
+        let _ = other.commit_next()?
+        let seats = std.bytes.Bytes.new()
+        push_seats(mut seats, first_roster(3))
+        let answer = std.bytes.Bytes.new()
+        answer.push_u64_le(0)
+        answer.push_u64_le(seats.len())
+        answer.push_bytes(seats.view_of())
+        other.pin(1, mut answer)?
+        let _ = tell(mut r, GIVE, [1, 2, asked[3], asked[4], 1], [answer], 2)?
+        assert !r.db.is_receiving() && r.is_sound() && r.db.applied() == 4
+        assert !r.take_notes().any({ note => note.contains("has the ledger of") })
+    }
+}

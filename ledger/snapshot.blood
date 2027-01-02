@@ -207,7 +207,8 @@ pub fn Db.receive(mut db: Db, description: [u8]) -> bool needs { std.sys.Fs } fa
     let fresh = db.receiving is .None
     if fresh {
         db.unpin()?
-        db.keep_from = NO_FRAME_HELD
+        // The log here goes on from that ledger. The checkpoint that ends now must not delete it.
+        db.keep_from = meta.sequence
         // A checkpoint that is in force must get all of its pages to their places. One that is not
         // is given up, and what it has written is overwritten or deleted.
         let applying = match db.checkpoint {

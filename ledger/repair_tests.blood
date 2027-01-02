@@ -263,6 +263,47 @@ test "a batch that meets a damaged page changes nothing, and runs once it is men
     }
 }
 
+/// The checkpoint that was being taken when it began would delete the log from before it. But the
+/// ledger that comes is older, and without that log everything after it would be lost.
+test "a replica that takes over an older ledger keeps its own log from there on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let tuning = Tuning { cache_pages: 256, interval: 1 << 40, replica: true }
+        let a = open_tuned("/leader", .EveryBatch, tuning)?
+        defer abandon(move a)
+        let b = open_tuned("/follower", .EveryBatch, tuning)?
+        defer abandon(move b)
+        a.stage_accounts(two_accounts(), 1)?
+        a.stage_transfers([payment(1)], 1)?
+        commit_all(mut a)?
+        follow(mut b, mut a, 1 << 16)?
+        commit_all(mut b)?
+        let about = std.bytes.Bytes.new()
+        a.pin(2, mut about)?
+        for id in 2..6u64 {
+            a.stage_transfers([payment(id)], 1)?
+            commit_all(mut a)?
+        }
+        follow(mut b, mut a, 1 << 16)?
+        commit_all(mut b)?
+        // The pages of this checkpoint are on the way to their places.
+        begin_checkpoint(mut b, true)?
+        loop () {
+            let .Some(c) = std.mem.replace(mut b.checkpoint, .None) else { assert false; return }
+            let c = c
+            assert !step(mut b, mut c)?
+            let applying = c.stage is .Apply
+            b.checkpoint = .Some(c)
+            if applying { break }
+        }
+        assert b.log_begins() <= 2 && b.receive(about.view_of())?
+        while hand_over(mut b, a)? {}
+        b.finish_receiving()?
+        assert b.log_end() == 6
+        commit_all(mut b)?
+        assert summary(mut b, 6)? == summary(mut a, 6)? && is_sound(mut b)?
+    }
+}
+
 /// Takes over what is in "/giver", next to the ledger that `receive` of replica_tests.blood made.
 priv fn take_all(variant: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let giver = open_tuned("/data/giver", .EveryBatch, cramped(0))?
